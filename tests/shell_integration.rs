@@ -3176,6 +3176,12 @@ fn compound_pipe_into_function_redirected_from_cli() {
     assert_eq!(out, "file:a\n");
 }
 
+// On Windows the main thread's stack is only 1 MiB (#406), so the CLI spawns
+// a worker thread with 8 MiB. On Unix the main thread's stack is already large
+// and no extra thread is needed; `ulimit -s` works as expected. The Windows CI
+// job exercises the spawned-thread path — there is no Unix-side counterpart
+// because the fix is simply to stay on the main thread.
+
 #[test]
 fn compound_pipe_into_function_piped_from_cli() {
     let out = compound_pipe_into_function_cli(
