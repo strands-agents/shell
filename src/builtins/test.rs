@@ -9,40 +9,63 @@ pub fn builtin_test<'a>(
     proc: &'a mut Process,
     args: &'a [String],
 ) -> Pin<Box<dyn Future<Output = CommandResult> + 'a>> {
+    run_test(os, proc, args, "test")
+}
+
+/// `[` is `test` with a required closing `]`. Under the name `test`, `]` is
+/// an ordinary word.
+pub fn builtin_bracket<'a>(
+    os: &'a dyn Kernel,
+    proc: &'a mut Process,
+    args: &'a [String],
+) -> Pin<Box<dyn Future<Output = CommandResult> + 'a>> {
+    run_test(os, proc, args, "[")
+}
+
+fn run_test<'a>(
+    os: &'a dyn Kernel,
+    proc: &'a mut Process,
+    args: &'a [String],
+    name: &'static str,
+) -> Pin<Box<dyn Future<Output = CommandResult> + 'a>> {
     Box::pin(async move {
-        let bracket = args.last().is_some_and(|a| a == "]");
-        let args = if bracket {
-            &args[..args.len() - 1]
-        } else {
-            args
-        };
-        let result = match eval(args, os, proc).await {
-            Ok(result) => result == Some(true),
-            Err(operand) => {
-                let name = if bracket { "[" } else { "test" };
-                proc.err_msg(&format!(
-                    "strands-shell: {name}: {operand}: integer expression expected"
-                ));
+        let args = match args.split_last() {
+            _ if name == "test" => args,
+            Some((last, rest)) if last == "]" => rest,
+            _ => {
+                proc.err_msg("strands-shell: [: missing `]'");
                 return Ok(2);
             }
         };
-        Ok(if result { 0 } else { 1 })
+        match eval(args, os, proc).await {
+            Ok(result) => Ok(if result == Some(true) { 0 } else { 1 }),
+            Err(message) => {
+                proc.err_msg(&format!("strands-shell: {name}: {message}"));
+                Ok(2)
+            }
+        }
     })
 }
 
-/// A test's truth value, or the operand an integer operator could not read.
+/// A test's truth value, or the usage error that makes it exit 2.
 type Eval = Result<bool, String>;
 
 /// Evaluate by POSIX's argument-count rules, so `( -n -eq )` reads `-eq` as
-/// the operand of `-n` and `( -eq )` as a comparison, as bash does. Longer
-/// expressions go to the parser. `None` is an expression the parser couldn't
-/// read whole, so `!` can't turn it true.
+/// the operand of `-n` and `( -eq )` as a comparison, as bash does. With
+/// three arguments a binary operator in the middle wins, even when the left
+/// operand is `!` or `(`. Longer expressions go to the parser. `None` is an
+/// expression that isn't well formed but stays a quiet false, so `!` can't
+/// turn it true.
 fn eval<'a>(
     args: &'a [String],
     os: &'a dyn Kernel,
     proc: &'a Process,
 ) -> Pin<Box<dyn Future<Output = Result<Option<bool>, String>> + 'a>> {
     Box::pin(async move {
+        // Also checked after `!` or `(` peel words off, as in `! ! ( !`.
+        if let Some(operand) = missing_unary_operator(args) {
+            return Err(format!("{operand}: unary operator expected"));
+        }
         let result = match args {
             [] => Ok(false),
             [arg] => Ok(!arg.is_empty()),
@@ -64,16 +87,35 @@ fn eval<'a>(
             [open, rest @ .., close] if open == "(" && close == ")" && rest.len() == 2 => {
                 return eval(rest, os, proc).await;
             }
-            // Bash reports any other form of three or fewer as a syntax error.
-            _ if args.len() <= 3 => return Ok(None),
-            _ => {
-                let mut pos = 0;
-                let result = parse_or(args, &mut pos, os, proc).await?;
-                return Ok((pos == args.len()).then_some(result));
+            // Any other form of three or fewer is malformed: an error when
+            // the parser leaves words over, otherwise a quiet false.
+            _ if args.len() <= 3 => {
+                parse_whole(args, os, proc).await?;
+                return Ok(None);
             }
+            _ => return parse_whole(args, os, proc).await,
         };
         result.map(Some)
     })
+}
+
+/// Run the parser over all of `args`. Words left over, such as a binary
+/// operator with no right operand, are an error. The parser also stops after
+/// an operator it does not implement, which stays a quiet false (`None`).
+async fn parse_whole(
+    args: &[String],
+    os: &dyn Kernel,
+    proc: &Process,
+) -> Result<Option<bool>, String> {
+    let mut pos = 0;
+    let result = parse_or(args, &mut pos, os, proc).await?;
+    if pos == args.len() {
+        Ok(Some(result))
+    } else if is_unsupported_unary_op(&args[pos - 1]) {
+        Ok(None)
+    } else {
+        Err("too many arguments".to_string())
+    }
 }
 
 /// A binary test; an integer operator rejects an operand that isn't one.
@@ -81,9 +123,29 @@ async fn binary(left: &str, op: &str, right: &str, os: &dyn Kernel, proc: &Proce
     if matches!(op, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
         && let Some(bad) = [left, right].into_iter().find(|s| integer(s).is_none())
     {
-        return Err(bad.to_string());
+        return Err(format!("{bad}: integer expression expected"));
     }
     Ok(eval_binary(left, op, right, os, proc).await)
+}
+
+/// Bash reads two arguments as a unary operator and its operand, so a first
+/// word that is not one, as in `[ x = ]`, is a usage error. Returns that word.
+/// Also covers the same pair after a leading `!`.
+fn missing_unary_operator(args: &[String]) -> Option<&str> {
+    match args {
+        [bang, first, _] if bang == "!" && !is_binary_op(first) => {
+            missing_unary_operator(&args[1..])
+        }
+        [first, _] if first != "!" && !is_unary_op(first) && !is_unsupported_unary_op(first) => {
+            Some(first.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Unary operators bash knows but this shell does not implement.
+fn is_unsupported_unary_op(s: &str) -> bool {
+    matches!(s, "-v" | "-R" | "-N" | "-o")
 }
 
 fn parse_or<'a>(

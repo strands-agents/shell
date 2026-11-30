@@ -16,3 +16,4 @@ set -- x y; if [ ! "$@" ]; then echo "not-two-args: taken"; else echo "not-two-a
 if [ \( a b \) ]; then echo "paren-two-words: taken"; else echo "paren-two-words: not taken"; fi
 if [ ! x -a ]; then echo "not-dangling-and: taken"; else echo "not-dangling-and: not taken"; fi
 if [ ! ! \( ! ]; then echo "not-unclosed-paren: taken"; else echo "not-unclosed-paren: not taken"; fi
+[ ! ! \( ! ]; echo "not-not-unclosed-paren: $?"
