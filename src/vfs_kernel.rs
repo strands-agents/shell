@@ -877,7 +877,7 @@ impl Kernel for VfsKernel {
         };
         let method_upper = method.to_uppercase();
         for cred in &self.creds {
-            if !url_matches_prefix(&parsed, &cred.url) || leaves_path_scope(&parsed, &cred.url) {
+            if !url_matches_prefix(&parsed, &cred.url) {
                 continue;
             }
             if !cred.methods.is_empty() && !cred.methods.contains(&method_upper) {
@@ -1484,34 +1484,33 @@ fn url_matches_prefix(url: &url::Url, prefix: &str) -> bool {
     if pre == "/" || pre.is_empty() {
         return true;
     }
-    if req == pre {
-        return true;
-    }
     let boundary = pre.strip_suffix('/').unwrap_or(pre);
-    req.starts_with(boundary) && req.as_bytes().get(boundary.len()) == Some(&b'/')
+    let inside = req == pre
+        || (req.starts_with(boundary) && req.as_bytes().get(boundary.len()) == Some(&b'/'));
+    inside && !leaves_path_scope(req)
 }
 
-/// Whether a server could read `url` as leaving the path of the credential bound
-/// to `prefix`. The URL parser keeps `/alpha/..%2Fbeta` as one segment under
-/// `/alpha/`, but a server that decodes `%2F` or `%5C` before it resolves dot
-/// segments serves `/beta`. A server that strips `;` parameters from a segment
-/// before it resolves dot segments, as Tomcat and Spring do, also serves
-/// `/alpha/..;/beta` as `/beta`. A credential bound to a whole host has no path
-/// to leave.
-fn leaves_path_scope(url: &url::Url, prefix: &str) -> bool {
-    let bound_to_path = url::Url::parse(prefix).is_ok_and(|p| !matches!(p.path(), "" | "/"));
-    if !bound_to_path {
-        return false;
+/// Check each decoding stage because intermediaries can decode a path more than
+/// once. Inspect bytes so non-UTF-8 filenames retain their original boundaries.
+fn leaves_path_scope(path: &str) -> bool {
+    use std::borrow::Cow;
+
+    let mut bytes = Cow::Borrowed(path.as_bytes());
+    // Bound work on deeply nested escapes. Ordinary encoded filenames stabilize
+    // after one or two passes, including filenames containing a literal percent.
+    for _ in 0..8 {
+        if bytes
+            .split(|&b| matches!(b, b'/' | b'\\'))
+            .any(|segment| segment.split(|&b| b == b';').next() == Some(b".."))
+        {
+            return true;
+        }
+        match Cow::from(percent_encoding::percent_decode(&bytes)) {
+            Cow::Borrowed(_) => return false,
+            Cow::Owned(decoded) => bytes = Cow::Owned(decoded),
+        }
     }
-    let decoded = url
-        .path()
-        .to_ascii_lowercase()
-        .replace("%2e", ".")
-        .replace("%2f", "/")
-        .replace("%5c", "/");
-    decoded
-        .split('/')
-        .any(|segment| segment.split(';').next() == Some(".."))
+    true
 }
 
 /// Check if an IP address is private/loopback/link-local/IMDS.
@@ -2117,6 +2116,48 @@ mod url_safety_tests {
             "http://h.example.com/v1",
             "http://h.example.com/v1"
         ));
+    }
+
+    #[test]
+    fn path_grants_apply_to_ordinary_resources() {
+        use crate::os::Kernel;
+        use crate::vfs_config::{CredKind, ResolvedCred};
+
+        let prefix = "http://127.0.0.1/catalog";
+        let credential = ResolvedCred {
+            url: prefix.into(),
+            methods: vec!["GET".into()],
+            kind: CredKind::Bearer,
+            api_key: "test-value".into(),
+            param: None,
+        };
+        let mut kernel = super::VfsKernel::new(super::Vfs::new(), vec![credential]);
+        kernel.allowed_url_prefixes.push(prefix.into());
+        // An ordinary space encoded beyond the inspection limit.
+        let deeply_encoded = format!("/catalog/book%{}20list", "25".repeat(8));
+        for (path, granted) in [
+            ("/catalog", true),
+            ("/catalog/book%20list%3Bedition?discount=10%25", true),
+            ("/catalogue", false),
+            ("/catalog/discount%2520name", true),
+            ("/catalog/50%25", true),
+            (deeply_encoded.as_str(), false),
+        ] {
+            let url = format!("http://127.0.0.1{path}");
+            assert_eq!(kernel.check_url(&url).is_ok(), granted, "{path}");
+            assert_eq!(
+                !kernel.resolve_credential(&url, "GET").is_empty(),
+                granted,
+                "{path}"
+            );
+            assert!(kernel.resolve_credential(&url, "POST").is_empty());
+        }
+        let host = "http://127.0.0.1";
+        kernel.allowed_url_prefixes = vec![host.into()];
+        kernel.creds[0].url = host.into();
+        let url = format!("{host}{deeply_encoded}");
+        assert!(kernel.check_url(&url).is_ok());
+        assert!(!kernel.resolve_credential(&url, "GET").is_empty());
     }
 
     #[test]
