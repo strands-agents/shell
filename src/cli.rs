@@ -69,6 +69,25 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    // The executor recurses deeply for nested constructs, and the main thread's
+    // stack is only 1 MiB on Windows (#406). Run on a thread with the 8 MiB
+    // stack Linux gives its main thread, so every platform gets the same room.
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let worker = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(STACK_SIZE)
+        .spawn(move || run_on_current_thread(args))
+        .expect("failed to spawn the shell thread");
+    match worker.join() {
+        Ok(code) => code,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Stack size of the thread that runs the CLI.
+const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+fn run_on_current_thread(args: Vec<std::ffi::OsString>) -> i32 {
     let cli = Cli::parse_from(args);
 
     if let Some(subcmd) = &cli.subcmd {
