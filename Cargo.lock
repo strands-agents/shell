@@ -1628,6 +1628,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "percent-encoding",
  "pyo3",
  "regex",
  "reqwest",
