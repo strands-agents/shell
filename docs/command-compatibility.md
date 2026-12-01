@@ -16,7 +16,7 @@ All commands are **Under assessment**. For operations the reference defines, exp
 | `basename` | Extract the last component of a path. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/basename.html) |  |
 | `break` | Leave a loop. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_16) |  |
 | `builtin` | Invoke a shell builtin by name. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/builtin.def/) |  |
-| `cat` | Copy file contents to standard output. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cat.html) |  |
+| `cat` | Copy file contents to standard output. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cat.html) | **Deviations**<br>Treats a `-` operand as a filename instead of reading standard input. [Test](../tests/differential/cases/cat_multiple_files.sh) |
 | `cd` | Change the working directory. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cd.html) |  |
 | `chmod` | Change file permission bits. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/chmod.html) |  |
 | `command` | Look up or invoke a command. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/command.html) |  |
@@ -33,16 +33,16 @@ All commands are **Under assessment**. For operations the reference defines, exp
 | `exit` | Exit the current shell. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_22) |  |
 | `export` | Mark variables for inclusion in child environments. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_23) |  |
 | `false` | Return failure. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/false.html) |  |
-| `find` | Visit files and evaluate a search expression. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/find.html) |  |
+| `find` | Visit files and evaluate a search expression. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/find.html) | **Deviations**<br>Silently skips a missing starting path and exits 0. [Test](../tests/differential/cases/find_missing_start.sh) |
 | `getopts` | Read command options from positional parameters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/getopts.html) |  |
-| `grep` | Select lines that match a pattern. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/grep.html). Reference open for extensions such as `-r`, `-R`, and `--recursive`. |  |
+| `grep` | Select lines that match a pattern. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/grep.html). Reference open for extensions such as `-r`, `-R`, and `--recursive`. | **Deviations**<br>Uses extended pattern syntax where POSIX expects a basic regular expression. For example, `grep 'a+'` matches `aa`. |
 | `hash` | Inspect or manage command lookup information. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/hash.html) |  |
 | `head` | Print the beginning of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/head.html) |  |
 | `id` | Print user and group identifiers. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/id.html) |  |
 | `jq` | Filter JSON data. | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | **Deviations** (Linux ARM64)<br>`--version` exits 1 instead of printing `jq-1.8.1` and exiting 0.<br>Invalid JSON produces different error text. |
-| `lash` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [Shell interpreter](../src/exec.rs) |  |
+| `lash` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [Shell interpreter](../src/exec.rs). See `sh` for shared language behavior. |  |
 | `ln` | Create a link. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ln.html) |  |
-| `local` | Declare a function-local variable. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/declare.def/) |  |
+| `local` | Declare a function-local variable. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/declare.def/) | **Deviations**<br>A declaration without an assignment inherits the outer variable’s value. [Test](../tests/differential/cases/local_without_value.sh) |
 | `ls` | List directory entries. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ls.html) |  |
 | `lua` | Run Lua code in Shell’s embedded interpreter. | [Lua 5.4](https://www.lua.org/manual/5.4/) + Shell libraries |  |
 | `mkdir` | Create directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mkdir.html) |  |
@@ -50,22 +50,22 @@ All commands are **Under assessment**. For operations the reference defines, exp
 | `mv` | Move or rename a file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mv.html) |  |
 | `printf` | Format and print arguments. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html) |  |
 | `pwd` | Print the working directory. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pwd.html) |  |
-| `read` | Read input into shell variables. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/read.html) |  |
+| `read` | Read input into shell variables. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/read.html) | **Deviations**<br>Preserves backslashes even when `-r` is absent. [Test](../tests/differential/cases/read_raw_backslash.sh) |
 | `readlink` | Read a symbolic link or resolve a path. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/readlink.html) for reading a link, including `-n`.<br>[GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) for `-f`, `-e`, `-m`. |  |
 | `readonly` | Mark variables as read-only. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_24) |  |
 | `return` | Return from a function or sourced file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_25) |  |
 | `rev` | Reverse each input line. | [util-linux 2.37.4](https://github.com/util-linux/util-linux/blob/v2.37.4/text-utils/rev.c) |  |
 | `rm` | Remove files or directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/rm.html) |  |
 | `rmdir` | Remove empty directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/rmdir.html) |  |
-| `sed` | Apply editing commands to input lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sed.html) |  |
+| `sed` | Apply editing commands to input lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sed.html) | **Deviations**<br>`s/a/b/2` replaces the first match instead of the second. [Test](../tests/differential/cases/sed_global_and_delimiter.sh) |
 | `set` | Inspect or change shell options and positional parameters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_26) |  |
-| `sh` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html) |  |
+| `sh` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html) | **Deviations**<br>Bracket patterns such as `[ab]1` stay literal. The `echo` builtin takes precedence over a function named `echo`. Quoting a here-document delimiter can cause later commands to be read as input. [Pattern](../tests/differential/cases/glob_question_and_class.sh) · [Function](../tests/differential/cases/function_shadows_builtin.sh) · [Here-document](../tests/differential/cases/heredoc_quoted_delimiter_variants.sh) |
 | `shift` | Shift positional parameters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_27) |  |
 | `shopt` | Inspect or change Bash-style shell options. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/shopt.def/) |  |
 | `sleep` | Wait for a duration. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sleep.html) |  |
-| `sort` | Sort input lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sort.html) |  |
+| `sort` | Sort input lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sort.html) | **Deviations**<br>`-n` treats a field such as `10 x` as zero instead of using its numeric prefix. [Test](../tests/differential/cases/sort_numeric_prefix.sh) |
 | `source` | Run a file in the current shell. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/source.def/) |  |
-| `tail` | Print the end of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tail.html) |  |
+| `tail` | Print the end of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tail.html) | **Deviations**<br>Rejects `-c`, which selects a byte count. [Test](../tests/differential/cases/head_tail_bytes.sh) |
 | `tee` | Copy input to standard output and files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tee.html) |  |
 | `test` | Evaluate a conditional expression. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/test.html) |  |
 | `touch` | Update file timestamps or create a file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/touch.html) |  |
@@ -79,7 +79,7 @@ All commands are **Under assessment**. For operations the reference defines, exp
 | `uniq` | Process adjacent repeated lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/uniq.html) |  |
 | `unset` | Remove a shell variable or function. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_30) |  |
 | `wait` | Wait for background work. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wait.html) |  |
-| `wc` | Count lines, words, or bytes. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wc.html) |  |
+| `wc` | Count lines, words, or bytes. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wc.html) | **Deviations**<br>Pads a single count from standard input to seven columns. [Test](../tests/differential/cases/wc_counts.sh) |
 | `which` | Locate commands using Shell’s lookup rules. | [Shell command lookup](../src/builtins/which.rs) |  |
 | `whoami` | Print the effective username. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
 | `xargs` | Build command invocations from input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/xargs.html) |  |
@@ -89,4 +89,4 @@ All commands are **Under assessment**. For operations the reference defines, exp
 1. Prefer [POSIX.1-2024 (Issue 8)](https://pubs.opengroup.org/onlinepubs/9799919799/), the Portable Operating System Interface standard. It defines portable behavior for scripts. Link to the utility or shell-language section that covers the operation.
 2. If POSIX leaves behavior open, name the upstream tool and release that scripts should follow. When options use different references, list the options beside each reference in the same row. For behavior specific to Strands Shell, link its definition or tests.
 3. Use the same reference on macOS and Linux. If an operation must differ by host, record the affected platform, reason, and observable difference under **Deviations** in its Notes cell.
-4. When changing a reference or accepting a deviation, update the command’s row and its [comparison tests](../tests/differential/README.md). Record inputs, platform, versions, and expected results with the tests.
+4. When a change introduces or fixes a deviation, update the row and its tests together. The [comparison tests](../tests/differential/README.md) record output from specific tool versions. When adding or removing a `known-difference` marker, check the row’s reference before changing Notes. If the reference and the recorded tool disagree, test the reference behavior separately.
