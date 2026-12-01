@@ -2145,6 +2145,8 @@ mod url_safety_tests {
             // parent segment, visible after two decoding passes, denies a grant.
             ("/catalog/shelf/%252e%252e", false),
             ("/catalog/shelf/%252e%252ebook", true),
+            // A decoded backslash also separates the final parent segment.
+            ("/catalog/shelf%5C..", false),
             (deeply_encoded.as_str(), false),
         ] {
             let url = format!("http://127.0.0.1{path}");
