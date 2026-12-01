@@ -5,6 +5,9 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
 
+  issue_comment:
+    types: [created]
+
   workflow_dispatch:
     inputs:
       pull_number:
@@ -17,24 +20,40 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pull_number }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pull_number || github.event.comment.id }}
   cancel-in-progress: true
 
 jobs:
   authorization:
-    if: github.event_name == 'pull_request_target'
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       !contains(fromJSON(vars.STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS || '[]'), github.event.pull_request.user.login)) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       github.event.comment.body == '/strands review')
     permissions:
       contents: read
       pull-requests: read
     runs-on: ubuntu-latest
     outputs:
-      environment: ${{ steps.check.outputs.approval-env }}
+      environment: ${{ steps.manual-target.outputs.result == 'draft' && 'manual-approval' || steps.check.outputs.approval-env }}
+      head-sha: ${{ github.event.pull_request.head.sha || steps.check.outputs.head-sha }}
     steps:
       - id: check
         uses: strands-agents/devtools/authorization-check@49a05764a8d3e55c4bb29694b454e8b0091f35aa
         with:
-          username: ${{ github.event.pull_request.user.login }}
+          username: ${{ github.event.comment.user.login || github.event.pull_request.user.login }}
           allowed-roles: 'triage,write,maintain,admin'
+      - name: Check draft status for a manual request
+        if: github.event_name == 'issue_comment'
+        id: manual-target
+        uses: actions/github-script@v9
+        with:
+          result-encoding: string
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: context.payload.issue.number
+            });
+            return pr.draft ? 'draft' : 'ready';
 
   request-review:
     needs: authorization
@@ -48,17 +67,19 @@ jobs:
     steps:
       - name: Dispatch a review for the current commit
         uses: actions/github-script@v9
+        env:
+          HEAD_SHA: ${{ needs.authorization.outputs.head-sha }}
         with:
           script: |
-            const pr = context.payload.pull_request;
-            const target = { ...context.repo, pull_number: pr.number };
+            const number = context.payload.pull_request?.number ?? context.payload.issue.number;
+            const target = { ...context.repo, pull_number: number };
             const { data: current } = await github.rest.pulls.get(target);
-            if (current.state === 'open' && current.head.sha === pr.head.sha) {
+            if (current.state === 'open' && current.base.ref === 'main' && current.head.sha === process.env.HEAD_SHA) {
               await github.rest.actions.createWorkflowDispatch({
                 ...context.repo,
                 workflow_id: 'auto-strandly-review.yml',
                 ref: 'main',
-                inputs: { pull_number: String(pr.number), head_sha: pr.head.sha }
+                inputs: { pull_number: String(number), head_sha: current.head.sha }
               });
             }
 
@@ -92,5 +113,8 @@ jobs:
           session: pr:${{ inputs.pull_number }}
           prompt: >-
             Review pull request ${{ inputs.pull_number }} in ${{ github.repository }} at commit
-            ${{ inputs.head_sha }}. Submit a GitHub pull request review for that commit
+            ${{ inputs.head_sha }}. Read CONTRIBUTING.md from the target branch before reviewing.
+            Apply Strandly’s code-review guidance for evidence-based findings. Review the diff
+            as source, cite affected lines, explain the impact, and distinguish observed behavior
+            from assumptions. Submit a GitHub pull request review for that commit
             only if it is still the current head and the pull request is open.
