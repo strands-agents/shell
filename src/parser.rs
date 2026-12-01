@@ -204,7 +204,7 @@ pub(crate) fn parse_source(
     aliases: &std::collections::HashMap<String, String>,
     more_input: bool,
 ) -> Result<CommandLine, String> {
-    let mut tokens = tokenize(input, more_input)?;
+    let (mut tokens, body_lines) = tokenize_source(input, more_input)?;
     if tokens.is_empty() {
         return Ok(vec![]);
     }
@@ -215,8 +215,12 @@ pub(crate) fn parse_source(
     if let Some(tok) = rest.first() {
         return Err(format!("unexpected token: {}", tok_name(tok)));
     }
-    // Resolve pending here-doc bodies
-    resolve_heredocs(&mut cl, read_line)?;
+    // Resolve pending here-doc bodies: first from the body lines the input
+    // itself held, then from the lines after it.
+    let mut body_lines = body_lines.into_iter();
+    resolve_heredocs(&mut cl, &mut |delim| {
+        body_lines.next().or_else(|| read_line(delim))
+    })?;
     Ok(cl)
 }
 
@@ -906,9 +910,31 @@ impl ConditionalTracker {
 
 /// Tokenize shell input, treating a final unquoted backslash as incomplete when `more_input` is true.
 fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
+    tokenize_source(input, more_input).map(|(tokens, _)| tokens)
+}
+
+/// The here-docs (delimiter, strip tabs) redirected in `tokens`, in order.
+fn pending_heredocs(tokens: &[Token]) -> Vec<(String, bool)> {
+    tokens
+        .windows(2)
+        .filter_map(|pair| match &pair[0] {
+            Token::HereDoc | Token::HereDocStrip if is_word_token(&pair[1]) => Some((
+                word_to_str(&tok_to_word(&pair[1])).unwrap_or_default(),
+                pair[0] == Token::HereDocStrip,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`tokenize`], also returning the here-doc body lines that follow a newline
+/// inside `input`: they are set aside, delimiters included, rather than tokenized.
+fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<String>), String> {
     let mut tokens = Vec::new();
     let mut chars = input.chars().peekable();
     let mut conditional = ConditionalTracker::default();
+    let mut body_lines = Vec::new();
+    let mut line_start = 0;
 
     while let Some(&c) = chars.peek() {
         conditional.observe(&tokens);
@@ -927,6 +953,27 @@ fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
             }
             '\n' => {
                 chars.next();
+                // A here-doc body starts on the line after the newline that ends its redirect.
+                for (delim, strip) in pending_heredocs(&tokens[line_start..]) {
+                    let mut closed = false;
+                    while chars.peek().is_some() {
+                        let line: String = chars.by_ref().take_while(|&c| c != '\n').collect();
+                        let check = if strip {
+                            line.trim_start_matches('\t')
+                        } else {
+                            &line
+                        };
+                        closed = check.trim_end_matches('\r') == delim;
+                        body_lines.push(line);
+                        if closed {
+                            break;
+                        }
+                    }
+                    if !closed && more_input {
+                        return Err(format!("here-document `{delim}` is not closed"));
+                    }
+                }
+                line_start = tokens.len();
                 // Emit semicolon for newline as command separator
                 // but collapse consecutive newlines / trailing newlines
                 // and don't emit after keywords where newlines are not separators
@@ -940,6 +987,9 @@ fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
                             if matches!(
                                 w.as_str(),
                                 "in" | "do" | "then" | "else" | "elif" | "{" | "!"
+                            ) && !matches!(
+                                tokens.iter().rev().nth(1),
+                                Some(Token::HereDoc | Token::HereDocStrip)
                             ) => {}
                         _ => tokens.push(Token::Semi),
                     }
@@ -1166,7 +1216,7 @@ fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
         }
     }
 
-    Ok(tokens)
+    Ok((tokens, body_lines))
 }
 
 /// Whether `text` is `name=`, `name+=`, or `name[index]=` — the spelling an array literal follows.
@@ -1262,8 +1312,10 @@ fn is_stop(tok: &Token, stop: &[&str], at_command_start: bool) -> bool {
 }
 
 /// If the next token after a compound command is `|`, collect the trailing
-/// pipeline commands and wrap everything in a `CompoundPipeline`. A negated
-/// compound with no pipe becomes a `CompoundPipeline` with an empty tail.
+/// pipeline commands and wrap everything in a `CompoundPipeline`, or, when the
+/// pipeline reaches another compound, in the subshell that
+/// [`pipe_compound_into_compound`] builds. A negated compound with no pipe
+/// becomes a `CompoundPipeline` with an empty tail.
 fn collect_compound_pipe(
     tokens: &[Token],
     i: &mut usize,
@@ -1333,12 +1385,23 @@ fn collect_compound_pipe(
             match &tokens[*i] {
                 Token::Semi | Token::And | Token::Or | Token::Amp => break,
                 t if is_reserved(t) => break,
+                t if opens_a_compound(t)
+                    && (tail_tokens.is_empty() || tail_tokens.last() == Some(&&Token::Pipe)) =>
+                {
+                    break;
+                }
                 Token::LParen | Token::RParen => break,
                 _ => {
                     tail_tokens.push(&tokens[*i]);
                     *i += 1;
                 }
             }
+        }
+        // The tail reaches a compound command: `{ ...; } | [cmd |] while ...`
+        if (tail_tokens.is_empty() || tail_tokens.last() == Some(&&Token::Pipe))
+            && tokens.get(*i).is_some_and(opens_a_compound)
+        {
+            return pipe_compound_into_compound(tokens, i, tail_tokens, item, negated);
         }
         if tail_tokens.is_empty() {
             return Err("expected command after '|'".into());
@@ -1651,12 +1714,70 @@ fn parse_pipeline_into_compound<'a>(
     })
 }
 
-/// Whether `cl` is the subshell body that [`parse_pipeline_into_compound`] builds.
+/// Parse the rest of `compound | [cmd |] compound2 ...`, with `compound2` at `tokens[*i]`
+/// and `tail_tokens` holding `cmd |`.
+///
+/// Everything after the first `|` becomes the body of a function, called as the tail of
+/// a [`Item::CompoundPipeline`] in a subshell.
+fn pipe_compound_into_compound<'a>(
+    tokens: &'a [Token],
+    i: &mut usize,
+    mut tail_tokens: Vec<&'a Token>,
+    compound: Item,
+    negated: bool,
+) -> Result<Item, String> {
+    let rest = if tail_tokens.pop().is_some() {
+        parse_pipeline_into_compound(tokens, i, &mut tail_tokens, false)?
+    } else {
+        let (next, rest) = parse_compound(&tokens[*i..])?;
+        *i = tokens.len() - rest.len();
+        collect_compound_pipe(tokens, i, &mut tail_tokens, next, false)?
+    };
+    let call = Command {
+        env: Vec::new(),
+        args: vec![
+            compound_stage_word(),
+            vec![WordPart::DoubleQuoted(vec![WordPart::Var("@".into())])],
+        ],
+        redirects: Vec::new(),
+    };
+    let item = Item::Subshell(vec![
+        (
+            Item::Function {
+                name: COMPOUND_STAGE.into(),
+                body: vec![(rest, None)],
+            },
+            Some(Connector::Semi),
+        ),
+        (
+            Item::CompoundPipeline {
+                compound: Box::new(compound),
+                tail: vec![call],
+                negated: false,
+            },
+            None,
+        ),
+    ]);
+    if !negated {
+        return Ok(item);
+    }
+    // The negation goes outside the subshell, where `set -e` sees it.
+    Ok(Item::CompoundPipeline {
+        compound: Box::new(item),
+        tail: Vec::new(),
+        negated,
+    })
+}
+
+/// Whether `cl` is the subshell body that [`parse_pipeline_into_compound`] or
+/// [`pipe_compound_into_compound`] builds.
 fn is_compound_stage(cl: &CommandLine) -> bool {
     matches!(
         cl.as_slice(),
-        [(Item::Function { name, .. }, Some(Connector::Semi)), (Item::Pipeline(..), None)]
-            if name == COMPOUND_STAGE
+        [
+            (Item::Function { name, .. }, Some(Connector::Semi)),
+            (Item::Pipeline(..) | Item::CompoundPipeline { .. }, None)
+        ] if name == COMPOUND_STAGE
     )
 }
 
@@ -1665,6 +1786,20 @@ fn resolve_compound_stage_heredocs(
     cl: &mut CommandLine,
     read_line: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<(), String> {
+    // `compound | compound2`: the first compound's here-documents come before the function's.
+    if let [
+        (Item::Function { body, .. }, _),
+        (Item::CompoundPipeline { compound, .. }, _),
+    ] = cl.as_mut_slice()
+    {
+        let mut first = vec![(
+            std::mem::replace(&mut **compound, Item::Group(Vec::new())),
+            None,
+        )];
+        resolve_heredocs(&mut first, read_line)?;
+        **compound = first.pop().unwrap().0;
+        return resolve_heredocs(body, read_line);
+    }
     let [
         (Item::Function { body, .. }, _),
         (Item::Pipeline(stages, _), _),
@@ -1679,7 +1814,12 @@ fn resolve_compound_stage_heredocs(
     for cmd in &mut stages[..call] {
         resolve_command_heredocs(cmd, read_line)?;
     }
-    resolve_heredocs(body, read_line)?;
+    // `cmd | compound | compound2` puts a `compound | compound2` stage in the body.
+    if is_compound_stage(body) {
+        resolve_compound_stage_heredocs(body, read_line)?;
+    } else {
+        resolve_heredocs(body, read_line)?;
+    }
     for cmd in &mut stages[call..] {
         resolve_command_heredocs(cmd, read_line)?;
     }
