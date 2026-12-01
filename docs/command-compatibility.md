@@ -1,10 +1,10 @@
 # Command behaviors
 
-Strands Shell aims to give scripts the same command behavior on macOS and Linux. Each command follows the listed reference for its supported operations, except where **Notes** lists a deviation.
+Strands Shell aims to give scripts the same command behavior on macOS and Linux. Each row lists the intended reference for a command. Notes list known deviations.
 
 ## Command specifications and compliance
 
-All commands are **Under assessment**. A blank Notes cell means the reference behavior is expected and verification is still in progress.
+All commands are **Under assessment**. For operations the reference defines, expect its behavior unless Notes lists a deviation. Review of additional options is still in progress.
 
 | Command | Behavior | Reference | Notes |
 | --- | --- | --- | --- |
@@ -15,7 +15,7 @@ All commands are **Under assessment**. A blank Notes cell means the reference be
 | `base64` | Encode or decode data in Base64. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
 | `basename` | Extract the last component of a path. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/basename.html) |  |
 | `break` | Leave a loop. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_16) |  |
-| `builtin` | Invoke a shell builtin by name. | [Bash 5.2.15](../tests/differential/README.md) |  |
+| `builtin` | Invoke a shell builtin by name. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/builtin.def/) |  |
 | `cat` | Copy file contents to standard output. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cat.html) |  |
 | `cd` | Change the working directory. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cd.html) |  |
 | `chmod` | Change file permission bits. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/chmod.html) |  |
@@ -35,14 +35,14 @@ All commands are **Under assessment**. A blank Notes cell means the reference be
 | `false` | Return failure. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/false.html) |  |
 | `find` | Visit files and evaluate a search expression. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/find.html) |  |
 | `getopts` | Read command options from positional parameters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/getopts.html) |  |
-| `grep` | Select lines that match a pattern. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/grep.html) |  |
+| `grep` | Select lines that match a pattern. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/grep.html). Reference open for extensions such as `-r`, `-R`, and `--recursive`. |  |
 | `hash` | Inspect or manage command lookup information. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/hash.html) |  |
 | `head` | Print the beginning of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/head.html) |  |
 | `id` | Print user and group identifiers. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/id.html) |  |
 | `jq` | Filter JSON data. | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | **Deviations** (Linux ARM64)<br>`--version` exits 1 instead of printing `jq-1.8.1` and exiting 0.<br>Invalid JSON produces different error text. |
 | `lash` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [Shell interpreter](../src/exec.rs) |  |
 | `ln` | Create a link. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ln.html) |  |
-| `local` | Declare a function-local variable. | [Bash 5.2.15](../tests/differential/README.md) |  |
+| `local` | Declare a function-local variable. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/declare.def/) |  |
 | `ls` | List directory entries. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ls.html) |  |
 | `lua` | Run Lua code in Shell’s embedded interpreter. | [Lua 5.4](https://www.lua.org/manual/5.4/) + Shell libraries |  |
 | `mkdir` | Create directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mkdir.html) |  |
@@ -61,10 +61,10 @@ All commands are **Under assessment**. A blank Notes cell means the reference be
 | `set` | Inspect or change shell options and positional parameters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_26) |  |
 | `sh` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html) |  |
 | `shift` | Shift positional parameters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_27) |  |
-| `shopt` | Inspect or change Bash-style shell options. | [Bash 5.2.15](../tests/differential/README.md) |  |
+| `shopt` | Inspect or change Bash-style shell options. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/shopt.def/) |  |
 | `sleep` | Wait for a duration. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sleep.html) |  |
 | `sort` | Sort input lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sort.html) |  |
-| `source` | Run a file in the current shell. | [Bash 5.2.15](../tests/differential/README.md) |  |
+| `source` | Run a file in the current shell. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/source.def/) |  |
 | `tail` | Print the end of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tail.html) |  |
 | `tee` | Copy input to standard output and files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tee.html) |  |
 | `test` | Evaluate a conditional expression. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/test.html) |  |
