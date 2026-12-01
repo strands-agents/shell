@@ -343,7 +343,9 @@ fn parse_line<'a>(
     let name = if escaped {
         unescape(name)?
     } else {
-        name.to_vec()
+        // GNU reads the name as a C string, so it ends at the first NUL.
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        name[..end].to_vec()
     };
     let hex = std::str::from_utf8(hex).expect("hex digits are ASCII");
     Some((hex, String::from_utf8_lossy(&name).into_owned()))
@@ -361,6 +363,8 @@ fn unescape(name: &[u8]) -> Option<Vec<u8>> {
                 Some(b'\\') => out.push(b'\\'),
                 _ => return None,
             },
+            // GNU rejects a NUL in an escaped name.
+            0 => return None,
             _ => out.push(b),
         }
     }
