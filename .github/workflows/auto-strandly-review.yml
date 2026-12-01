@@ -5,12 +5,20 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
 
-concurrency:
-  group: strandly-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: Pull request number to review
+        required: true
+        type: string
+      head_sha:
+        description: Full commit ID from the pull request event
+        required: true
+        type: string
 
 jobs:
   authorization:
+    if: github.event_name == 'pull_request_target'
     permissions:
       contents: read
       pull-requests: read
@@ -19,7 +27,7 @@ jobs:
       environment: ${{ steps.check.outputs.approval-env }}
     steps:
       - id: check
-        uses: strands-agents/devtools/authorization-check@main
+        uses: strands-agents/devtools/authorization-check@49a05764a8d3e55c4bb29694b454e8b0091f35aa
         with:
           username: ${{ github.event.pull_request.user.login }}
           allowed-roles: 'triage,write,maintain,admin'
@@ -30,10 +38,11 @@ jobs:
       name: ${{ needs.authorization.outputs.environment }}
       deployment: false
     permissions:
-      pull-requests: write
+      actions: write
+      pull-requests: read
     runs-on: ubuntu-latest
     steps:
-      - name: Ask Strandly to review the current pull request
+      - name: Dispatch a review for the current commit
         uses: actions/github-script@v9
         with:
           script: |
@@ -41,9 +50,43 @@ jobs:
             const target = { ...context.repo, pull_number: pr.number };
             const { data: current } = await github.rest.pulls.get(target);
             if (current.state === 'open' && current.head.sha === pr.head.sha) {
-              await github.rest.issues.createComment({
+              await github.rest.actions.createWorkflowDispatch({
                 ...context.repo,
-                issue_number: pr.number,
-                body: '@strandly-the-agent review'
+                workflow_id: 'auto-strandly-review.yml',
+                ref: 'main',
+                inputs: { pull_number: String(pr.number), head_sha: pr.head.sha }
               });
             }
+
+  review:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Verify review target and deployment configuration
+        id: target
+        uses: actions/github-script@v9
+        env:
+          STRANDLY_URL: ${{ vars.STRANDLY_API_URL }}
+        with:
+          script: |
+            const { pull_number, head_sha } = context.payload.inputs;
+            if (!/^[1-9][0-9]*$/.test(pull_number) || !/^[0-9a-f]{40}$/.test(head_sha)) {
+              throw new Error('Supply a pull request number and full commit ID.');
+            }
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
+            if (pr.state !== 'open' || pr.base.ref !== 'main' || pr.head.sha !== head_sha) return;
+            if (!process.env.STRANDLY_URL) throw new Error('Set STRANDLY_API_URL to the Strandly deployment endpoint.');
+            core.setOutput('current', 'true');
+      - name: Request a Strandly review
+        if: steps.target.outputs.current == 'true'
+        uses: strands-agents/devtools/strands-factory/action@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+        with:
+          url: ${{ vars.STRANDLY_API_URL }}
+          session: pr:${{ inputs.pull_number }}
+          prompt: >-
+            Review pull request ${{ inputs.pull_number }} in ${{ github.repository }} at commit
+            ${{ inputs.head_sha }}. Submit a GitHub pull request review for that commit
+            only if it is still the current head and the pull request is open.
