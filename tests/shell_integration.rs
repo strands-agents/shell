@@ -1530,6 +1530,38 @@ fn heredoc_preserves_blank_lines() {
     }));
 }
 
+// ── while read over a large redirected file ─────────────────────────
+
+#[test]
+fn while_read_over_a_large_redirected_file_takes_linear_time() {
+    // Eight times the lines should take about eight times as long; the quadratic read took about
+    // forty. Comparing two sizes in one run keeps the bound independent of machine speed.
+    async fn time_to_read(lines: usize) -> std::time::Duration {
+        let mut shell = Shell::builder().build().unwrap();
+        let data = format!("{}\n", "a".repeat(76)).repeat(lines);
+        shell.write_file("/tmp/big", data.as_bytes()).await.unwrap();
+        let started = std::time::Instant::now();
+        let out = shell
+            .run("n=0; while read -r l; do n=$((n+1)); done < /tmp/big; echo $n")
+            .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            (out.status, out.stdout, out.stderr),
+            (0, format!("{lines}\n"), String::new())
+        );
+        elapsed
+    }
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let short = time_to_read(2_500).await;
+        let long = time_to_read(20_000).await;
+        assert!(
+            long < short * 16 + std::time::Duration::from_secs(1),
+            "20000 lines took {long:?}, 2500 took {short:?}"
+        );
+    }));
+}
+
 // ── Compound command redirects ──────────────────────────────────────
 
 #[test]
@@ -3213,6 +3245,51 @@ fn compound_pipe_into_function_piped_from_cli() {
     assert_eq!(out, "a\nx\ny\n");
 }
 
+// A compound piped into a compound runs the second one as a function (#337).
+#[test]
+fn compound_pipe_into_compound_in_substitution_from_execute() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .execute(
+                "x=$( { echo a; echo b; } | while read l; do echo \"w:$l\"; done ); \
+                 y=$( (echo c) | { cat; } )",
+            )
+            .await;
+        let out = shell.run("echo \"[$x][$y]\"").await;
+        assert_eq!(out.stdout, "[w:a\nw:b][c]\n");
+    }));
+}
+
+// In process too: this form overflows the 1 MiB main thread stack of a Windows
+// debug build of the CLI.
+#[test]
+fn compound_pipe_into_compound_redirected_from_execute() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .execute(
+                "{ { echo a; } | { cat; }; } > f; \
+                 ( echo b ) | while read l; do echo $l; done > g",
+            )
+            .await;
+        let out = shell.run("echo \"file:$(cat f)$(cat g)\"").await;
+        assert_eq!(out.stdout, "file:ab\n");
+    }));
+}
+
+#[test]
+fn compound_pipe_into_compound_piped_from_cli() {
+    let out = compound_pipe_into_function_cli(
+        "compound_pipe_compound_pipe_cli",
+        "{ echo a; } | if true; then cat; fi | cat; \
+         for i in 1 2; do { echo $i; } | { cat; }; done | tr 12 xy",
+    );
+    assert_eq!(out, "a\nx\ny\n");
+}
+
 // ── Subshell stderr in captured paths ───────────────────────────────
 
 expect_streams!(subshell_stderr_plain, "( echo e >&2 )", "", "e\n");
@@ -3368,6 +3445,42 @@ expect!(
 );
 expect!(test_string_lt, "[ abc \\< def ] && echo yes", "yes");
 expect!(test_string_gt, "[ def \\> abc ] && echo yes", "yes");
+
+// ── test builtin: integer operands (#334) ───────────────────────────
+
+shell_test!(
+    test_int_empty_operand_is_an_error,
+    "[ '' -lt 3 ]",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: [: : integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
+shell_test!(
+    test_int_non_numeric_operand_is_an_error,
+    "test 0 -eq abc",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: test: abc: integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
+shell_test!(
+    test_int_error_names_the_operand_untrimmed,
+    "[ ' x ' -eq 0 ]",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: [:  x : integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
 
 // ── shift builtin ───────────────────────────────────────────────────
 
