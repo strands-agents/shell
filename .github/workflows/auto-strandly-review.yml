@@ -134,6 +134,8 @@ jobs:
       id-token: write
     steps:
       - name: Run the read-only Strands reviewer
+        env:
+          UV_NO_CONFIG: 'true'
         uses: strands-agents/devtools/strands-command/actions/strands-agent-runner@49a05764a8d3e55c4bb29694b454e8b0091f35aa
         with:
           aws_role_arn: ${{ secrets.AWS_ROLE_ARN }}
@@ -152,5 +154,15 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      - name: Check that the reviewed commit is still current
+        id: target
+        uses: actions/github-script@v9
+        with:
+          result-encoding: string
+          script: |
+            const { pull_number, head_sha } = context.payload.inputs;
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
+            return pr.state === 'open' && pr.base.ref === 'main' && pr.head.sha === head_sha;
       - name: Publish review results and clean up the running label
+        if: steps.target.outputs.result == 'true'
         uses: strands-agents/devtools/strands-command/actions/strands-finalize@49a05764a8d3e55c4bb29694b454e8b0091f35aa
