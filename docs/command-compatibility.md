@@ -1,14 +1,14 @@
-# Command compatibility
+# Command behaviors
 
-Look up a command to see its proposed compatibility reference and assessment status. **Under assessment** means the review is open. The two pilots below record results for specific invocations. Every existing command, including both pilots, has this status. A passing example establishes only the behavior it exercised.
+This page names the behavior Strands Shell aims to provide when a script invokes a command. The proposed rule is to follow POSIX.1-2024 (Portable Operating System Interface) where it defines the supported operation. For behavior beyond POSIX, name the implementation and version that define it, such as GNU Coreutils 8.32. The same reference applies on macOS and Linux unless the command’s entry documents a platform-specific requirement.
 
-[Command inventory](#command-inventory) · [readlink pilot](#readlink) · [jq pilot](#jq) · [How to review a command](#choosing-and-updating-a-reference)
+## Command specifications and compliance
 
-## Command inventory
+**Under assessment** means the project has yet to confirm the command’s supported behavior against its proposed reference. All existing commands have this status. Where a comparison has been run, the row gives the invocation and observed result. A command can have several rows when options have different references or evidence.
 
-The inventory covers the names in the [command registry](../src/commands/mod.rs), the [builtin registry](../src/builtins/mod.rs), and [commands handled directly by the shell](../src/exec.rs). A name with multiple implementations has one entry. Shell keywords, user-defined functions, and commands supplied by an embedding application are outside this inventory. In the reference column, **POSIX** means the *Shell and Utilities* volume of the Portable Operating System Interface, 2024 edition. Options added by individual tools need their own reference.
+The inventory includes [registered commands](../src/commands/mod.rs), [builtins](../src/builtins/mod.rs), and [commands the shell executes directly](../src/exec.rs). The observations below compare standard output, standard error, and exit status from `strands-shell -c` on Linux ARM64 at [`91ce271`](https://github.com/strands-agents/shell/commit/91ce2713903230da83533a2c1c259e368abab889), using the `C` locale. The macOS results for those specific invocations are still open.
 
-| Command | Behavior to review | Proposed reference | Status |
+| Command | Behavior or invocation | Proposed reference | Assessment |
 |---|---|---|---|
 | `.` | Run a file in the current shell. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_19) | Under assessment |
 | `:` | Return success. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_17) | Under assessment |
@@ -41,7 +41,12 @@ The inventory covers the names in the [command registry](../src/commands/mod.rs)
 | `hash` | Inspect or manage command lookup information. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/hash.html) | Under assessment |
 | `head` | Print the beginning of input. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/head.html) | Under assessment |
 | `id` | Print user and group identifiers. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/id.html) | Under assessment |
-| `jq` | [Run a filter on JSON input](#jq). | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | Under assessment |
+| `jq` | `jq -r .name` with `{"name":"Ada"}` on standard input | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | Under assessment. Printed `Ada` and exited 0, matching upstream. [Recorded examples](../tests/differential/cases/jq_basic.sh) |
+| `jq` | `jq .name` with `{}` on standard input | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | Under assessment. Matched: printed `null` and exited 0. |
+| `jq` | `jq -c '[.[] \| select(. > 1)]'` with `[1,2,3]` on standard input | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | Under assessment. Matched: printed `[2,3]` and exited 0. |
+| `jq` | `jq -ne false` | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | Under assessment. Matched: printed `false` and exited 1. |
+| `jq` | `jq .` with `not json` on standard input | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | Under assessment. Both left standard output empty, reported a parse error, and exited 5. The diagnostic wording differs. |
+| `jq` | `jq --version` | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | Under assessment. Shell rejected the option and exited 1. Upstream printed `jq-1.8.1` and exited 0. Support for the option is open. |
 | `lash` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [Shell interpreter](../src/exec.rs) | Under assessment |
 | `ln` | Create a link. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ln.html) | Under assessment |
 | `local` | Declare a function-local variable. | [Bash 5.2.15](../tests/differential/README.md) | Under assessment |
@@ -53,7 +58,12 @@ The inventory covers the names in the [command registry](../src/commands/mod.rs)
 | `printf` | Format and print arguments. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html) | Under assessment |
 | `pwd` | Print the working directory. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pwd.html) | Under assessment |
 | `read` | Read input into shell variables. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/read.html) | Under assessment |
-| `readlink` | [Read a link target or resolve a path](#readlink). | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/readlink.html) + [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | Under assessment |
+| `readlink` | `readlink link` after `ln -s dest link`, with `dest` absent | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/readlink.html) | Under assessment. Printed `dest` followed by a newline and exited 0, as POSIX requires. [Integration tests](../tests/shell_integration.rs) |
+| `readlink` | `readlink -n link` with the same symbolic link | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/readlink.html) | Under assessment. Matched: printed `dest` without a newline and exited 0. |
+| `readlink` | `readlink plain` after `touch plain` | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/readlink.html) | Under assessment. Matched: left standard output empty, wrote a diagnostic to standard error, and exited 1. GNU 8.32 failed silently. |
+| `readlink` | `readlink -f /tmp/absent` with the final component missing | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | Under assessment. Matched: printed `/tmp/absent` and exited 0. |
+| `readlink` | `readlink -e /tmp/absent` with the final component missing | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | Under assessment. Matched: produced no output and exited 1. |
+| `readlink` | `readlink -m /tmp/no-dir/leaf` with `no-dir` absent | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | Under assessment. Matched: printed `/tmp/no-dir/leaf` and exited 0. |
 | `readonly` | Mark variables as read-only. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_24) | Under assessment |
 | `return` | Return from a function or sourced file. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_25) | Under assessment |
 | `rev` | Reverse each input line. | [util-linux 2.37.4](https://github.com/util-linux/util-linux/blob/v2.37.4/text-utils/rev.c) | Under assessment |
@@ -86,38 +96,10 @@ The inventory covers the names in the [command registry](../src/commands/mod.rs)
 | `whoami` | Print the effective username. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | Under assessment |
 | `xargs` | Build command invocations from input. | [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/xargs.html) | Under assessment |
 
-## Pilot results
-
-The following observations come from the native Linux ARM64 `strands-shell -c` entry point at [`91ce271`](https://github.com/strands-agents/shell/commit/91ce2713903230da83533a2c1c259e368abab889), using the `C` locale. Each case ran in a fresh shell. The comparison checked standard output, standard error, and exit status. Other platforms, bindings, options, and input combinations remain open for assessment.
-
-### `readlink`
-
-**Under assessment.** POSIX.1-2024 specifies how to print the target stored in a symbolic link, suppress the final newline with `-n`, and report an error for a regular file. GNU Coreutils 8.32 provides the comparison for `-f`, `-e`, and `-m`, which resolve a path to an absolute name. [POSIX specification and rationale](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/readlink.html) · [Implementation](../src/commands/readlink.rs) · [Integration tests](../tests/shell_integration.rs)
-
-| Invocation and setup | Observed Shell behavior | Comparison |
-|---|---|---|
-| `readlink link`, after `ln -s dest link` | Printed `dest` followed by a newline. Exited 0 even though `dest` was absent. | Matches POSIX and GNU 8.32. |
-| `readlink -n link`, with the same link | Printed the four bytes `dest` and exited 0. | Matches POSIX and GNU 8.32. |
-| `readlink plain`, after `touch plain` | Wrote a diagnostic to standard error, left standard output empty, and exited 1. | POSIX requires a diagnostic and failure. GNU 8.32 failed silently. |
-| `readlink -f /tmp/absent`, with only the last component missing | Printed `/tmp/absent` and exited 0. | Matches GNU 8.32. |
-| `readlink -e /tmp/absent`, with the same missing component | Produced no output and exited 1. | Matches GNU 8.32. |
-| `readlink -m /tmp/no-dir/leaf`, with `no-dir` absent | Printed `/tmp/no-dir/leaf` and exited 0. | Matches GNU 8.32. |
-
-### `jq`
-
-**Under assessment.** The reference is jq 1.8.1, the version used for the repository’s recorded comparisons. `jq` reads JSON and applies a filter to produce output. The examples with input below passed that text through a pipe. [jq 1.8 manual](https://jqlang.org/manual/v1.8/) · [Implementation](../src/commands/jq.rs) · [Recorded filter examples](../tests/differential/cases/jq_basic.sh)
-
-| Invocation | Input | Observed Shell behavior | Comparison with jq 1.8.1 |
-|---|---|---|---|
-| `jq -r .name` | `{"name":"Ada"}` | Printed `Ada` and exited 0. | Matches. |
-| `jq .name` | `{}` | Printed `null` and exited 0. | Matches. |
-| `jq -c '[.[] \| select(. > 1)]'` | `[1,2,3]` | Printed `[2,3]` and exited 0. | Matches. |
-| `jq -ne false` | No input required | Printed `false` and exited 1. | Matches. |
-| `jq .` | `not json` | Left standard output empty, wrote a parse error to standard error, and exited 5. | Same streams and status. The diagnostic wording differs. |
-| `jq --version` | No input required | Rejected the option and exited 1. | Upstream printed `jq-1.8.1` and exited 0. Whether Shell should support this option is open. |
-
 ## Choosing and updating a reference
 
-Use POSIX.1-2024 where it defines the invocation. Its utility pages describe the operands, output, diagnostics, and exit status that portable scripts can rely on. The 2024 edition added a page for `readlink` and explains why it omits `-f`. For an extension or a command such as `jq`, choose the upstream implementation and version that define the behavior. The [differential test guide](../tests/differential/README.md) records Bash 5.2.15, GNU Coreutils 8.32, and jq 1.8.1 for existing comparisons.
-
-When reviewing a command, add the tested invocation, reference version, Shell revision, and observed result here. Identify which differences maintainers have accepted and which remain open. Keep the command under assessment until maintainers have reviewed its supported options, failure cases, and evidence. When adding a command or changing a reference version, update its inventory entry in the same change.
+1. **Prefer a portable specification.** Use the [POSIX.1-2024 utility page](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/contents.html) for the operands, options, output, and exit status it defines. Use the shell-language chapter for shell grammar and special builtins. The edition matters because the commands and options a standard covers can change between editions.
+2. **Name the upstream tool for additional behavior.** If POSIX leaves an operation unspecified or an option comes from another implementation, identify the tool and version that scripts should be able to rely on. GNU Coreutils is one implementation. Other tools have their own releases. Where Shell defines a behavior, describe it here and link the relevant test. The [test guide](../tests/differential/README.md) identifies the versions used to record existing comparisons.
+3. **Use one target across hosts by default.** A script that runs inside Strands Shell should be able to rely on the same supported options on macOS and Linux. The host’s installed utility can help investigate a difference. It becomes the reference only if the project deliberately promises that implementation’s behavior. When an operation must vary by host, record the affected option, the reason, the expected result on each platform, and a test for each. Where the standard permits variation, check the property it guarantees.
+4. **Record evidence at the scope tested.** For each assessed invocation, record the Shell revision, reference version, platform, inputs, expected result, and observed difference. Include effects on files or shell state where they matter. [Continuous integration](../.github/workflows/ci.yml) runs the Rust suite on macOS, Linux, and Windows. The [comparison tests](../tests/differential.rs) run Shell against expected results recorded on Linux. A passing macOS run covers the cases and comparison rules it exercised.
+5. **Review reference changes explicitly.** Update the command’s row when adding an option, adopting a new edition, or accepting a difference. Explain which scripts would observe the change and update the corresponding comparison case. Keep the command under assessment while its required behavior or platform coverage remains open.
