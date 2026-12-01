@@ -1493,10 +1493,6 @@ fn url_matches_prefix(url: &url::Url, prefix: &str) -> bool {
 /// Check each decoding stage because intermediaries can decode a path more than
 /// once. Inspect bytes so non-UTF-8 filenames retain their original boundaries.
 fn leaves_path_scope(path: &str) -> bool {
-    decoded_path_rejected(path, |segment| segment == b"..")
-}
-
-fn decoded_path_rejected(path: &str, rejects_segment: impl Fn(&[u8]) -> bool) -> bool {
     use std::borrow::Cow;
 
     let mut bytes = Cow::Borrowed(path.as_bytes());
@@ -1505,8 +1501,7 @@ fn decoded_path_rejected(path: &str, rejects_segment: impl Fn(&[u8]) -> bool) ->
     for _ in 0..8 {
         if bytes
             .split(|&b| matches!(b, b'/' | b'\\'))
-            .filter_map(|segment| segment.split(|&b| b == b';').next())
-            .any(&rejects_segment)
+            .any(|segment| segment.split(|&b| b == b';').next() == Some(b".."))
         {
             return true;
         }
@@ -2124,20 +2119,7 @@ mod url_safety_tests {
     }
 
     #[test]
-    fn checks_segments_revealed_by_later_decoding_passes() {
-        let is_marker = |segment: &[u8]| segment == b"marker";
-        assert!(super::decoded_path_rejected(
-            "/catalog/%256Darker",
-            is_marker
-        ));
-        assert!(!super::decoded_path_rejected(
-            "/catalog/%256Darker-extra",
-            is_marker
-        ));
-    }
-
-    #[test]
-    fn path_grants_apply_to_ordinary_resources() {
+    fn path_grants_check_decoded_segments() {
         use crate::os::Kernel;
         use crate::vfs_config::{CredKind, ResolvedCred};
 
@@ -2159,6 +2141,10 @@ mod url_safety_tests {
             ("/catalogue", false),
             ("/catalog/discount%2520name", true),
             ("/catalog/50%25", true),
+            // Both paths stay inside the fixture directory. Only an exact
+            // parent segment, visible after two decoding passes, denies a grant.
+            ("/catalog/shelf/%252e%252e", false),
+            ("/catalog/shelf/%252e%252ebook", true),
             (deeply_encoded.as_str(), false),
         ] {
             let url = format!("http://127.0.0.1{path}");
