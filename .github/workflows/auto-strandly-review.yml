@@ -1,0 +1,49 @@
+name: Request Strandly review
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: strandly-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  authorization:
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.check.outputs.approval-env }}
+    steps:
+      - id: check
+        uses: strands-agents/devtools/authorization-check@main
+        with:
+          username: ${{ github.event.pull_request.user.login }}
+          allowed-roles: 'triage,write,maintain,admin'
+
+  request-review:
+    needs: authorization
+    environment:
+      name: ${{ needs.authorization.outputs.environment }}
+      deployment: false
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask Strandly to review the current pull request
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const target = { ...context.repo, pull_number: pr.number };
+            const { data: current } = await github.rest.pulls.get(target);
+            if (current.state === 'open' && current.head.sha === pr.head.sha) {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: pr.number,
+                body: '@strandly-the-agent review'
+              });
+            }
