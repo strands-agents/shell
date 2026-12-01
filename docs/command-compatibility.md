@@ -1,10 +1,10 @@
 # Command behaviors
 
-Strands Shell aims to give scripts the same command behavior on macOS and Linux. Each row lists the intended reference for a command. Notes list known deviations.
+Strands Shell aims to give scripts the same command behavior on macOS and Linux. Each row names the reference that defines the expected behavior for its supported operations.
 
 ## Command specifications and compliance
 
-All commands are **Under assessment**. For operations the reference defines, expect its behavior unless Notes lists a deviation. Review of additional options is still in progress.
+All commands are **Under assessment**. An empty Notes cell means no deviation is documented.
 
 | Command | Behavior | Reference | Notes |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ All commands are **Under assessment**. For operations the reference defines, exp
 | `command` | Look up or invoke a command. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/command.html) |  |
 | `continue` | Begin the next loop iteration. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_18) |  |
 | `cp` | Copy files or directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cp.html) |  |
-| `curl` | Send a request under Shell’s network and credential policies. | [curl (version open)](https://curl.se/docs/manpage.html) + Shell policy |  |
+| `curl` | Send a request under Shell’s network and credential policies. | [curl (version open)](https://curl.se/docs/manpage.html) + [Shell network and credential policies](../README.md#security-model) |  |
 | `cut` | Select fields or portions of each input line. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cut.html) |  |
 | `date` | Print a date and time. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/date.html) |  |
 | `dirname` | Print the directory portion of a path. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/dirname.html) |  |
@@ -39,12 +39,12 @@ All commands are **Under assessment**. For operations the reference defines, exp
 | `hash` | Inspect or manage command lookup information. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/hash.html) |  |
 | `head` | Print the beginning of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/head.html) |  |
 | `id` | Print user and group identifiers. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/id.html) |  |
-| `jq` | Filter JSON data. | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | **Deviations** (Linux ARM64)<br>`--version` exits 1 instead of printing `jq-1.8.1` and exiting 0.<br>Invalid JSON produces different error text. |
+| `jq` | Filter JSON data. | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | **Deviations**<br>`--version` exits 1 instead of printing `jq-1.8.1` and exiting 0.<br>Invalid JSON produces different error text. |
 | `lash` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [Shell interpreter](../src/exec.rs). See `sh` for shared language behavior. |  |
 | `ln` | Create a link. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ln.html) |  |
 | `local` | Declare a function-local variable. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/declare.def/) | **Deviations**<br>A declaration without an assignment inherits the outer variable’s value. [Test](../tests/differential/cases/local_without_value.sh) |
 | `ls` | List directory entries. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ls.html) |  |
-| `lua` | Run Lua code in Shell’s embedded interpreter. | [Lua 5.4](https://www.lua.org/manual/5.4/) + Shell libraries |  |
+| `lua` | Run Lua code in Shell’s embedded interpreter. | [Lua 5.4](https://www.lua.org/manual/5.4/) + [Shell libraries](../src/builtins/lua.rs) |  |
 | `mkdir` | Create directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mkdir.html) |  |
 | `mktemp` | Create a temporary file or directory. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
 | `mv` | Move or rename a file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mv.html) |  |
@@ -59,7 +59,7 @@ All commands are **Under assessment**. For operations the reference defines, exp
 | `rmdir` | Remove empty directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/rmdir.html) |  |
 | `sed` | Apply editing commands to input lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sed.html) | **Deviations**<br>`s/a/b/2` replaces the first match instead of the second. [Test](../tests/differential/cases/sed_global_and_delimiter.sh) |
 | `set` | Inspect or change shell options and positional parameters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_26) |  |
-| `sh` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html) | **Deviations**<br>Bracket patterns such as `[ab]1` stay literal. The `echo` builtin takes precedence over a function named `echo`. Quoting a here-document delimiter can cause later commands to be read as input. [Pattern](../tests/differential/cases/glob_question_and_class.sh) · [Function](../tests/differential/cases/function_shadows_builtin.sh) · [Here-document](../tests/differential/cases/heredoc_quoted_delimiter_variants.sh) |
+| `sh` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html) | **Deviations**<br>[Bracket patterns](../tests/differential/cases/glob_question_and_class.sh) such as `[ab]1` stay literal.<br>Regular builtins such as `cd` take precedence over [functions with the same name](../tests/differential/cases/function_shadows_builtin.sh).<br>In a [here-document](../tests/differential/cases/heredoc_quoted_delimiter_variants.sh), `<<"EOT"` can swallow later commands, and `<<E\OT` can expand variables in the body. |
 | `shift` | Shift positional parameters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_27) |  |
 | `shopt` | Inspect or change Bash-style shell options. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/shopt.def/) |  |
 | `sleep` | Wait for a duration. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sleep.html) |  |
