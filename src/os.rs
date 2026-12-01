@@ -175,7 +175,8 @@ impl OpenFlags {
 pub enum FdKind {
     ChannelReader {
         rx: mpsc::Receiver<Bytes>,
-        buf: Vec<u8>,
+        /// Bytes received but not read yet. A `Bytes`, so taking from the front is cheap.
+        buf: Bytes,
     },
     ChannelWriter {
         tx: mpsc::Sender<Bytes>,
@@ -221,7 +222,8 @@ pub struct Process {
     pub opt_xtrace: bool,
     /// `set -o pipefail`: a pipeline fails with its rightmost failing stage.
     pub opt_pipefail: bool,
-    /// How many commands inverted by `!` enclose the current command, which `set -e` ignores.
+    /// How many tested contexts (`!`, or the left of `&&`/`||`) enclose the current command,
+    /// which `set -e` ignores.
     pub(crate) errexit_ignored: u32,
     /// Set when a nounset error occurs during expansion.
     pub nounset_error: bool,
@@ -642,7 +644,7 @@ impl Process {
             fd,
             FdKind::ChannelReader {
                 rx,
-                buf: Vec::new(),
+                buf: Bytes::new(),
             },
         );
     }
@@ -920,6 +922,11 @@ impl Process {
         true
     }
 
+    /// Whether programs the shell runs see the variable `key`.
+    pub(crate) fn is_exported(&self, key: &str) -> bool {
+        self.exported.contains(key)
+    }
+
     /// Set whether programs the shell runs see the variable `key`.
     pub fn set_exported(&mut self, key: &str, exported: bool) {
         if self.exported.contains(key) != exported {
@@ -1143,7 +1150,7 @@ impl FdReader {
         Self {
             kind: FdKind::ChannelReader {
                 rx,
-                buf: Vec::new(),
+                buf: Bytes::new(),
             },
             done: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1188,8 +1195,7 @@ impl AsyncRead for FdReader {
                 }
                 if !remainder.is_empty() {
                     let n = remainder.len().min(buf.remaining());
-                    buf.put_slice(&remainder[..n]);
-                    remainder.drain(..n);
+                    buf.put_slice(&remainder.split_to(n));
                     return Poll::Ready(Ok(()));
                 }
                 match rx.poll_recv(cx) {
@@ -1197,7 +1203,7 @@ impl AsyncRead for FdReader {
                         let n = bytes.len().min(buf.remaining());
                         buf.put_slice(&bytes[..n]);
                         if n < bytes.len() {
-                            remainder.extend_from_slice(&bytes[n..]);
+                            *remainder = bytes.slice(n..);
                         }
                         Poll::Ready(Ok(()))
                     }
