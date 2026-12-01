@@ -202,9 +202,9 @@ To send us a pull request, please:
 7. Pay attention to any automated CI failures reported in the pull request, and stay involved in the conversation.
 
 
-### Strandly pull request reviews
+### Automated Strands pull request reviews
 
-When automatic reviews are configured, Strandly reviews pull requests targeting `main`, including drafts. Drafts require maintainer approval before a review starts. To request a review of the current commit manually, post `/strands review` as a standalone comment on the pull request. The workflow checks the commenter’s repository permissions and requests approval when required.
+When automatic reviews are configured, the Strands reviewer runs in GitHub Actions and reviews pull requests targeting `main`, including drafts. Drafts require maintainer approval before a review starts. To request a review of the current commit manually, post `/strands review` as a standalone comment on the pull request. The workflow checks the commenter’s repository permissions and requests approval when required.
 
 To opt out of automatic review for your pull requests, ask a maintainer to add your GitHub login to the repository’s `STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS` Actions variable. The variable takes a JSON array of logins, such as `["octocat"]`. Manual review requests still work for excluded authors.
 
