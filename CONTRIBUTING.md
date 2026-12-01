@@ -49,6 +49,10 @@ Our team follows these core principles when designing and implementing features.
 
 When proposing solutions or reviewing code, we reference these principles to guide our decisions. If two approaches seem equally valid, we choose the one that best aligns with our tenets.
 
+### Adding or changing a command
+
+When you change a command’s behavior, check the reference for the affected option or operation in the [command specifications table](docs/command-compatibility.md#command-specifications-and-compliance). For a new command, add a row with its reference. Test the changed behavior and update **Deviations** in the command’s Notes cell if the change introduces or resolves a difference.
+
 ## Development Environment
 
 Strands Shell is a Rust core that compiles to several targets: a native binary, a Python extension module (via [PyO3](https://pyo3.rs/)/[maturin](https://www.maturin.rs/)), Node.js bindings (via [napi-rs](https://napi.rs/)), and a `wasm32-wasip2` WebAssembly module. All bindings build from the same crate, so the Rust toolchain is required for every workflow.
