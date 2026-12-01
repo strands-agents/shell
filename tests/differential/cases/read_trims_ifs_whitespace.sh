@@ -11,3 +11,6 @@ printf '  a b  \n' | { read; echo "[$REPLY]"; }
 printf '  a b  \n' | { IFS=; read x; echo "[$x]"; }
 # only whitespace that is in IFS is stripped
 printf ' \ta\t \n' | { IFS=' '; read x; echo "[$x]"; }
+# a prefix-assigned empty IFS keeps the whitespace (#308, fixed by #353)
+printf '  a b  \n' | { IFS= read -r x; echo "[$x]"; }
+printf '  one\n\ttwo\t\nthree  \n' | while IFS= read -r line; do printf '[%s]\n' "$line"; done
