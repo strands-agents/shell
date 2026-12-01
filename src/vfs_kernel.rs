@@ -1493,6 +1493,10 @@ fn url_matches_prefix(url: &url::Url, prefix: &str) -> bool {
 /// Check each decoding stage because intermediaries can decode a path more than
 /// once. Inspect bytes so non-UTF-8 filenames retain their original boundaries.
 fn leaves_path_scope(path: &str) -> bool {
+    decoded_path_rejected(path, |segment| segment == b"..")
+}
+
+fn decoded_path_rejected(path: &str, rejects_segment: impl Fn(&[u8]) -> bool) -> bool {
     use std::borrow::Cow;
 
     let mut bytes = Cow::Borrowed(path.as_bytes());
@@ -1501,7 +1505,8 @@ fn leaves_path_scope(path: &str) -> bool {
     for _ in 0..8 {
         if bytes
             .split(|&b| matches!(b, b'/' | b'\\'))
-            .any(|segment| segment.split(|&b| b == b';').next() == Some(b".."))
+            .filter_map(|segment| segment.split(|&b| b == b';').next())
+            .any(&rejects_segment)
         {
             return true;
         }
@@ -2115,6 +2120,19 @@ mod url_safety_tests {
         assert!(matches(
             "http://h.example.com/v1",
             "http://h.example.com/v1"
+        ));
+    }
+
+    #[test]
+    fn checks_segments_revealed_by_later_decoding_passes() {
+        let is_marker = |segment: &[u8]| segment == b"marker";
+        assert!(super::decoded_path_rejected(
+            "/catalog/%256Darker",
+            is_marker
+        ));
+        assert!(!super::decoded_path_rejected(
+            "/catalog/%256Darker-extra",
+            is_marker
         ));
     }
 
