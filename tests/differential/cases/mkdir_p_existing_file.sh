@@ -7,6 +7,8 @@ mkdir -p f && echo made
 echo "rc=$?"
 mkdir -p l && echo made
 echo "rc=$?"
+mkdir -p f/ && echo made
+echo "rc=$?"
 mkdir -p d ld d/ && echo ok
 [ -f f ] && [ ! -d l ] && echo still-files
 ls

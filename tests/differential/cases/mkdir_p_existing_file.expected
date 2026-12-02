@@ -3,6 +3,7 @@ stderr: non-empty
 --- stdout
 rc=1
 rc=1
+rc=1
 ok
 still-files
 d
