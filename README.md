@@ -249,9 +249,11 @@ Out of the box, the shell is an empty sandbox — no files, no network, no crede
 
 ## Commands
 
-25 builtins, 38 commands, and a Bourne-compatible shell with pipes, loops, functions, and subshells.
+Strands Shell supports builtins, commands, and Bourne-compatible shell features such as pipes, loops, functions, and subshells.
 
 The commands agents use constantly: `grep`, `find`, `cat`, `head`, `tail`, `jq` for reading and searching. `sed`, `sort`, `tr`, `cut` for transforming output. `cp`, `mv`, `rm`, `mkdir` for managing files. `curl` for HTTP (SSRF-guarded, credentials auto-injected). `lua` for scripting when shell gets awkward.
+
+See [Command behaviors](docs/command-compatibility.md) for each command’s reference and known deviations.
 
 The [full command reference](https://strandsagents.com/docs/user-guide/shell/commands/) has the inventory with implementation status, supported flags, and known gaps vs GNU coreutils.
 

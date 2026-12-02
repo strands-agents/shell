@@ -102,6 +102,7 @@ All `use` statements go at the **top of the file** (Rust modules, Python wrapper
 
 ### Adding commands
 
+- When adding or changing a command, check its reference in the [command specifications table](./docs/command-compatibility.md#command-specifications-and-compliance). Test the behavior and update the row for new or resolved deviations.
 - A coreutils-style command goes in `src/commands/` and is registered with `#[command("name")]`.
 - A state-mutating builtin goes in `src/builtins/` and is added to the `lookup()` match in `src/builtins/mod.rs`.
 - If a command should appear under WASM too, make sure it's reachable through the WASM lookup path (the macro handles native registration via `inventory` automatically).
