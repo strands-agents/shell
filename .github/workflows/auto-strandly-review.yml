@@ -146,7 +146,7 @@ jobs:
 
   publish:
     needs: [prepare-review, review]
-    if: always() && !cancelled() && needs.prepare-review.result == 'success' && needs.prepare-review.outputs.current == 'true'
+    if: always() && needs.prepare-review.outputs.current == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -156,6 +156,7 @@ jobs:
     steps:
       - name: Check that the reviewed commit is still current
         id: target
+        if: ${{ !cancelled() && needs.prepare-review.result == 'success' }}
         uses: actions/github-script@v9
         with:
           result-encoding: string
@@ -164,5 +165,20 @@ jobs:
             const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
             return pr.state === 'open' && pr.base.ref === 'main' && pr.head.sha === head_sha;
       - name: Publish review results and clean up the running label
-        if: steps.target.outputs.result == 'true'
+        id: finalize
+        if: ${{ !cancelled() && steps.target.outputs.result == 'true' }}
         uses: strands-agents/devtools/strands-command/actions/strands-finalize@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+      - name: Remove the running label if publication did not finish
+        if: always() && steps.finalize.outcome != 'success'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            try {
+              await github.rest.issues.removeLabel({
+                ...context.repo,
+                issue_number: Number(context.payload.inputs.pull_number),
+                name: 'strands-running'
+              });
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
