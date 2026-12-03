@@ -12,11 +12,13 @@ and what this change does for them. Use plain English. Keep this section text on
 
 ## Detailed overview
 
-<!-- Explain what changed and why you chose this approach. -->
+<!-- Start each bullet with a short bold topic. Explain one change and its reason per bullet. -->
 
 ## How we tested it
 
-<!-- Describe what you checked for this change, what you observed, and any relevant gaps. -->
+<!-- Use one short bullet per check. Start with a bold label such as **Unit tests - added and updated**
+or **Integration tests - added and ran manually**. Use labels that fit the change. Say what you checked,
+what happened, and what you could not verify. -->
 
 ## Related Issues
 
