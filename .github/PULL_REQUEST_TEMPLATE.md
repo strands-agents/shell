@@ -5,10 +5,10 @@ and what this change does for them. Use plain English. Keep this section text on
 
 ## Design and System changes
 
-- **Design** <!-- Give one line. Examples: “Unchanged (implementation gap)” or
-  “Design gap addressed” followed by the new rule. Name any guiding principle that changes. -->
-- **System changes** <!-- In one line, name the behavior or interface that changes.
-  For documentation alone, write “Documentation only.” -->
+<!-- Keep one status on each line. For system changes, replace (reason) with a few words
+about the impact. Explain any change to the system design or guiding principles in the overview. -->
+- **Design**: Changed | Remains the same
+- **System changes**: Minimal | Major | None (reason)
 
 ## Detailed overview
 
