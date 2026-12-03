@@ -68,7 +68,7 @@ async fn make_dir(os: &dyn Kernel, dir: &str, parents: bool) -> std::io::Result<
                 Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
             }
         } else {
-            io::stat(os, &path).await.exists
+            io::stat(os, &path).await.is_dir
         };
         if skip {
             continue;
