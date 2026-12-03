@@ -3,6 +3,8 @@
 <!-- In two or three short sentences, say who encounters the problem, what happens today,
 and what this change does for them. Use plain English. Keep this section text only. -->
 
+**Author's assessed risk level**: Low | Medium | High <!-- Keep one level. -->
+
 ## Design and System changes
 
 <!-- Keep one status on each line. For system changes, replace (reason) with a few words
