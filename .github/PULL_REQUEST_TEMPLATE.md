@@ -12,16 +12,11 @@ and what this change does for them. Use plain English. Keep this section text on
 
 ## Detailed overview
 
-<!-- Explain why you chose this approach. Describe the old and new behavior of any affected
-commands, options, or interfaces. -->
+<!-- Explain what changed and why you chose this approach. -->
 
 ## How we tested it
 
-<!-- Name the checks you ran, what you observed, and any relevant gaps. For a command change,
-give the input or invocation, the reference behavior, and the Shell result. -->
-
-- [ ] I ran the relevant test suites for the bindings I touched (`cargo test --workspace --all-targets`, `pytest tests/python`, `npm test`)
-- [ ] If I touched Rust, I ran `cargo fmt` and `cargo clippy`
+<!-- Describe what you checked for this change, what you observed, and any relevant gaps. -->
 
 ## Related Issues
 
