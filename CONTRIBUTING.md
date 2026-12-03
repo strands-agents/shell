@@ -202,7 +202,7 @@ To send us a pull request, please:
 3. Format your code with `cargo fmt` (and run `cargo clippy`).
 4. Ensure local tests pass for the bindings you touched: `cargo test --workspace --all-targets`, `pytest tests/python`, and/or `npm test`.
 5. Commit to your branch using clear commit messages following the [Conventional Commits](https://www.conventionalcommits.org) specification.
-6. Send us a pull request, answering any default questions in the pull request interface.
+6. Open a pull request using the [pull request template](.github/PULL_REQUEST_TEMPLATE.md).
 7. Pay attention to any automated CI failures reported in the pull request, and stay involved in the conversation.
 
 
