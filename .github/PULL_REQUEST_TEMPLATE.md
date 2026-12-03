@@ -1,5 +1,27 @@
-## Description
-<!-- Provide a detailed description of the changes in this PR -->
+## Human Readable
+
+<!-- In two or three short sentences, say who encounters the problem, what happens today,
+and what this change does for them. Use plain English. Keep this section text only. -->
+
+## Design and System changes
+
+- **Design** <!-- Give one line. Examples: “Unchanged (implementation gap)” or
+  “Design gap addressed” followed by the new rule. Name any guiding principle that changes. -->
+- **System changes** <!-- In one line, name the behavior or interface that changes.
+  For documentation alone, write “Documentation only.” -->
+
+## Detailed overview
+
+<!-- Explain why you chose this approach. Describe the old and new behavior of any affected
+commands, options, or interfaces. -->
+
+## How we tested it
+
+<!-- Name the checks you ran, what you observed, and any relevant gaps. For a command change,
+give the input or invocation, the reference behavior, and the Shell result. -->
+
+- [ ] I ran the relevant test suites for the bindings I touched (`cargo test --workspace --all-targets`, `pytest tests/python`, `npm test`)
+- [ ] If I touched Rust, I ran `cargo fmt` and `cargo clippy`
 
 ## Related Issues
 
@@ -18,13 +40,6 @@ New feature
 Breaking change
 Documentation update
 Other (please describe):
-
-## Testing
-
-How have you tested the change? Verify that the changes do not break functionality or introduce new warnings.
-
-- [ ] I ran the relevant test suites for the bindings I touched (`cargo test --workspace --all-targets`, `pytest tests/python`, `npm test`)
-- [ ] If I touched Rust, I ran `cargo fmt` and `cargo clippy`
 
 ## Checklist
 - [ ] I have read the CONTRIBUTING document

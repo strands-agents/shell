@@ -202,9 +202,15 @@ To send us a pull request, please:
 3. Format your code with `cargo fmt` (and run `cargo clippy`).
 4. Ensure local tests pass for the bindings you touched: `cargo test --workspace --all-targets`, `pytest tests/python`, and/or `npm test`.
 5. Commit to your branch using clear commit messages following the [Conventional Commits](https://www.conventionalcommits.org) specification.
-6. Send us a pull request, answering any default questions in the pull request interface.
+6. Open a pull request using the [pull request template](.github/PULL_REQUEST_TEMPLATE.md).
 7. Pay attention to any automated CI failures reported in the pull request, and stay involved in the conversation.
 
+Start the description with two or three short sentences that explain the problem and the outcome
+in plain English. Give reviewers one line for the design decision and one for the system change.
+For example, when a command already promises a behavior, a fix can say “Unchanged (implementation
+gap)” on the design line and name the affected command and option on the system changes line.
+Use the detailed overview to explain why you chose the fix. In the test results, compare the
+command's output or exit status with the reference in the [command specifications table](docs/command-compatibility.md#command-specifications-and-compliance).
 
 ### Automated Strands pull request reviews
 
