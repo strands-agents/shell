@@ -7,10 +7,9 @@ and what this change does for them. Use plain English. Keep this section text on
 
 ## Design and System changes
 
-<!-- Keep one status on each line. For system changes, replace (reason) with a few words
-about the impact. Explain any change to the system design or guiding principles in the overview. -->
-- **Design**: Changed | Remains the same
-- **System changes**: Minimal | Major | None (reason)
+<!-- Keep one bold status on each line. Follow it with one short sentence in plain text. -->
+- **Design**: **Changed | Remains the same**. <!-- Explain why the design changes or stays the same. -->
+- **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system. -->
 
 ## Detailed overview
 
