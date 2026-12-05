@@ -492,6 +492,16 @@ fn uname_describes_the_kernel_system() {
 }
 
 #[test]
+fn hostname_falls_back_to_the_kernel_node_name() {
+    let kernel = MemKernel::new();
+    let mut shell = shell_over(&kernel);
+    block_on(async {
+        let out = shell.run("uname -n; hostname").await;
+        assert_eq!(out.stdout, "studio\nstudio\n");
+    });
+}
+
+#[test]
 fn commands_read_backend_bytes() {
     let kernel = MemKernel::new();
     let mut shell = shell_over(&kernel);
