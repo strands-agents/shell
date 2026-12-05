@@ -586,6 +586,10 @@ fn mkdir_p_without_refusals_is_unchanged() {
         let out = shell.run("mkdir -p /work /work/a/b").await;
         assert_eq!((out.status, out.stderr.as_str()), (0, ""));
 
+        let out = shell.run("mkdir -p /work/notes.txt").await;
+        assert_eq!(out.status, 1);
+        assert!(!out.stderr.is_empty());
+
         let out = shell.run("mkdir -p /work/notes.txt/x/y").await;
         assert_eq!(out.status, 1);
         assert!(!kernel.has_dir("/work/notes.txt/x"));
