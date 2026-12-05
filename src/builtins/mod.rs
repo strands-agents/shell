@@ -36,6 +36,13 @@ pub type BuiltinFn =
         &'a [String],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CommandResult> + 'a>>;
 
+/// Whether `word` is a unary or binary operator of `test`.
+pub(crate) fn is_test_operator(word: &str) -> bool {
+    test::is_unary_op(word) || test::is_binary_op(word)
+}
+
+pub(crate) use test::{eval_binary, eval_unary, is_binary_op, is_unary_op};
+
 /// Look up a builtin by name.
 pub fn lookup(name: &str) -> Option<BuiltinFn> {
     match name {
@@ -58,7 +65,8 @@ pub fn lookup(name: &str) -> Option<BuiltinFn> {
         "set" => Some(set::builtin_set),
         "shift" => Some(shift::builtin_shift),
         "shopt" => Some(shopt::builtin_shopt),
-        "test" | "[" => Some(test::builtin_test),
+        "test" => Some(test::builtin_test),
+        "[" => Some(test::builtin_bracket),
         "trap" => Some(trap::builtin_trap),
         "type" => Some(type_cmd::builtin_type),
         "umask" => Some(umask::builtin_umask),
