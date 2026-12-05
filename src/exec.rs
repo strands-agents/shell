@@ -4005,7 +4005,9 @@ async fn run_pipeline(
             // it would save the temporary value as the one to restore when the function returns.
             let mut saved_env = Vec::new();
             if !is_special(&name) && name != "local" {
-                for (k, v) in &expanded_env[0] {
+                // `RANDOM=` is skipped: assigning it reseeds the shell's generator, which
+                // restoring the old value can't undo.
+                for (k, v) in expanded_env[0].iter().filter(|(k, _)| k != "RANDOM") {
                     let prev = (
                         shell_proc.get_env(k).map(str::to_string),
                         shell_proc.is_exported(k),
