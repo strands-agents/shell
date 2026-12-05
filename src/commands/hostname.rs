@@ -1,13 +1,11 @@
 use crate::prelude::*;
 
 const HELP: &str = "Usage: hostname
-Print the shell's host name: $HOSTNAME, or localhost if it is unset or empty.";
-
-/// The host name when `$HOSTNAME` is unset or empty.
-const DEFAULT_HOSTNAME: &str = "localhost";
+Print the shell's host name: $HOSTNAME, or the system's node name (as in uname -n)
+if it is unset or empty.";
 
 #[command("hostname")]
-async fn cmd_hostname(_os: &dyn Kernel, args: &[String]) -> CommandResult {
+async fn cmd_hostname(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut parser = lexopt::Parser::from_args(args);
     if let Some(arg) = parser.next()? {
         match arg {
@@ -21,7 +19,7 @@ async fn cmd_hostname(_os: &dyn Kernel, args: &[String]) -> CommandResult {
     }
     let host = io::with_process(|p| match p.get_env("HOSTNAME") {
         Some(host) if !host.is_empty() => host.to_string(),
-        _ => DEFAULT_HOSTNAME.to_string(),
+        _ => os.uname().node_name,
     });
     let mut w = io::stdout()?;
     wprintln!(w, "{}", host)?;
