@@ -1,3 +1,6 @@
+status: 0
+stderr: empty
+--- stdout
 6
 6
 -4
