@@ -49,6 +49,10 @@ Our team follows these core principles when designing and implementing features.
 
 When proposing solutions or reviewing code, we reference these principles to guide our decisions. If two approaches seem equally valid, we choose the one that best aligns with our tenets.
 
+### Adding or changing a command
+
+When you change a command’s behavior, check the reference for the affected option or operation in the [command specifications table](docs/command-compatibility.md#command-specifications-and-compliance). For a new command, add a row with its reference. Test the changed behavior and update **Deviations** in the command’s Notes cell if the change introduces or resolves a difference.
+
 ## Development Environment
 
 Strands Shell is a Rust core that compiles to several targets: a native binary, a Python extension module (via [PyO3](https://pyo3.rs/)/[maturin](https://www.maturin.rs/)), Node.js bindings (via [napi-rs](https://napi.rs/)), and a `wasm32-wasip2` WebAssembly module. All bindings build from the same crate, so the Rust toolchain is required for every workflow.
@@ -198,9 +202,15 @@ To send us a pull request, please:
 3. Format your code with `cargo fmt` (and run `cargo clippy`).
 4. Ensure local tests pass for the bindings you touched: `cargo test --workspace --all-targets`, `pytest tests/python`, and/or `npm test`.
 5. Commit to your branch using clear commit messages following the [Conventional Commits](https://www.conventionalcommits.org) specification.
-6. Send us a pull request, answering any default questions in the pull request interface.
+6. Open a pull request using the [pull request template](.github/PULL_REQUEST_TEMPLATE.md).
 7. Pay attention to any automated CI failures reported in the pull request, and stay involved in the conversation.
 
+
+### Automated Strands pull request reviews
+
+When automatic reviews are configured, the Strands reviewer runs in GitHub Actions and reviews pull requests targeting `main`, including drafts. Drafts require maintainer approval before a review starts. To request a review of the current commit manually, post `/strands review` as a standalone comment on the pull request. The workflow checks the commenter’s repository permissions and requests approval when required.
+
+To opt out of automatic review for your pull requests, ask a maintainer to add your GitHub login to the repository’s `STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS` Actions variable. The variable takes a JSON array of logins, such as `["octocat"]`. Manual review requests still work for excluded authors.
 
 ## Code of Conduct
 This project has adopted the [Amazon Open Source Code of Conduct](https://aws.github.io/code-of-conduct).

@@ -832,6 +832,28 @@ fn builder_env() {
     }));
 }
 
+#[test]
+fn shell_var_runs_this_shell() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("env | grep '^SHELL='; \"$SHELL\" -c 'echo from $0'")
+            .await;
+        assert_eq!(out.stdout, "SHELL=/bin/sh\nfrom sh\n");
+    }));
+}
+
+#[test]
+fn builder_env_overrides_shell_var() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().env("SHELL", "/bin/lash").build().unwrap();
+        let out = shell.run("echo $SHELL").await;
+        assert_eq!(out.stdout.trim(), "/bin/lash");
+    }));
+}
+
 // ── Multiline scripts via source ────────────────────────────────────
 
 #[test]
@@ -4668,6 +4690,55 @@ shell_test!(
         assert!(out.stderr.contains("extra operand"), "{}", out.stderr);
     }
 );
+
+// ── hostname ────────────────────────────────────────────────────────
+
+expect!(hostname_default, "hostname", "localhost");
+expect!(hostname_follows_variable, "HOSTNAME=box hostname", "box");
+expect!(hostname_empty_variable, "HOSTNAME= hostname", "localhost");
+expect!(
+    hostname_help,
+    "hostname --help | head -1",
+    "Usage: hostname"
+);
+shell_test!(
+    hostname_refuses_to_set,
+    "hostname newname",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr
+                .contains("hostname: unexpected argument \"newname\""),
+            "{}",
+            out.stderr
+        );
+    }
+);
+shell_test!(
+    hostname_bad_option,
+    "hostname -x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("hostname: invalid option"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
+#[test]
+fn hostname_uses_builder_variable() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().env("HOSTNAME", "box").build().unwrap();
+        let out = shell.run("hostname").await;
+        assert_eq!(out.stdout, "box\n");
+        assert_eq!(out.status, 0);
+    }));
+}
 
 // ── test builtin coverage ───────────────────────────────────────────
 
@@ -14798,6 +14869,54 @@ expect!(
     "in\nafter"
 );
 
+// ── rev ─────────────────────────────────────────────────────────────
+
+expect_output!(
+    rev_reverses_each_line,
+    "printf 'abc\\nhello world\\n' | rev",
+    "cba\ndlrow olleh\n",
+    "",
+    0
+);
+expect_output!(
+    rev_keeps_an_unterminated_line_unterminated,
+    "printf 'abc' | rev",
+    "cba",
+    "",
+    0
+);
+expect_output!(
+    rev_reverses_by_character,
+    "printf 'h\\303\\251llo \\303\\261\\n' | rev",
+    "ñ olléh\n",
+    "",
+    0
+);
+#[test]
+fn rev_keeps_invalid_bytes() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run("printf 'a\\377b\\n' | rev > /tmp/rb").await;
+        assert_eq!(out.status, 0, "stderr={:?}", out.stderr);
+        assert_eq!(shell.read_file("/tmp/rb").await.unwrap(), b"b\xffa\n");
+    }));
+}
+shell_test!(
+    rev_reports_each_missing_file_and_continues,
+    "printf 'ab\\n' > /tmp/r1; rev /tmp/r1 /tmp/nope /tmp/nope2 /tmp/r1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "ba\nba\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+
 async fn run_with_stdin(cmd: &str, stdin: &'static [u8]) -> strands_shell::Output {
     let mut shell = Shell::builder().build().unwrap();
     let (tx, rx) = strands_shell::os::pipe(4);
@@ -14932,6 +15051,53 @@ fn read_custom_delim_empty_ifs_keeps_trailing_newline() {
         assert_eq!(out.stdout, "[one\ntwo\n] 1", "stderr={}", out.stderr);
     }));
 }
+
+// ── paste ───────────────────────────────────────────────────────────
+
+expect_output!(
+    paste_joins_files_side_by_side,
+    "printf '1\\n2\\n3\\n' > /tmp/p1; printf 'a\\nb\\n' > /tmp/p2; paste /tmp/p1 /tmp/p2",
+    "1\ta\n2\tb\n3\t\n",
+    "",
+    0
+);
+expect_output!(
+    paste_cycles_the_delimiter_list,
+    "printf '1\\n2\\n' > /tmp/p1; paste -d ',;' /tmp/p1 /tmp/p1 /tmp/p1 /tmp/p1",
+    "1,1;1,1\n2,2;2,2\n",
+    "",
+    0
+);
+expect_output!(
+    paste_serial,
+    "printf '1\\n2\\n3\\n' > /tmp/p1; paste -s /tmp/p1; paste -s -d ',;' /tmp/p1",
+    "1\t2\t3\n1,2;3\n",
+    "",
+    0
+);
+expect_output!(
+    paste_dashes_share_stdin,
+    "printf 'x\\ny\\nz\\n' | paste -d: - -",
+    "x:y\nz:\n",
+    "",
+    0
+);
+expect_output!(
+    paste_delimiter_escapes,
+    "printf '1\\n' > /tmp/p1; paste -d '\\n\\0\\\\' /tmp/p1 /tmp/p1 /tmp/p1 /tmp/p1",
+    "1\n11\\1\n",
+    "",
+    0
+);
+shell_test!(
+    paste_rejects_a_trailing_backslash,
+    "echo a | paste -d '\\' - -",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
 
 // ── id ──────────────────────────────────────────────────────────────
 

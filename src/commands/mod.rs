@@ -13,6 +13,7 @@ mod env;
 mod r#false;
 mod grep;
 mod head;
+mod hostname;
 mod id;
 mod jq;
 mod ln;
@@ -21,8 +22,10 @@ mod md5sum;
 mod mkdir;
 mod mktemp;
 mod mv;
+mod paste;
 mod pwd;
 mod readlink;
+mod rev;
 mod rm;
 mod rmdir;
 mod sed;
@@ -92,6 +95,7 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "false" => |os, args| Box::pin(r#false::cmd_false(os, args)),
             "grep" => |os, args| Box::pin(grep::cmd_grep(os, args)),
             "head" => |os, args| Box::pin(head::cmd_head(os, args)),
+            "hostname" => |os, args| Box::pin(hostname::cmd_hostname(os, args)),
             "id" => |os, args| Box::pin(id::cmd_id(os, args)),
             "jq" => |os, args| Box::pin(jq::cmd_jq(os, args)),
             "ln" => |os, args| Box::pin(ln::cmd_ln(os, args)),
@@ -100,8 +104,10 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "mkdir" => |os, args| Box::pin(mkdir::cmd_mkdir(os, args)),
             "mktemp" => |os, args| Box::pin(mktemp::cmd_mktemp(os, args)),
             "mv" => |os, args| Box::pin(mv::cmd_mv(os, args)),
+            "paste" => |os, args| Box::pin(paste::cmd_paste(os, args)),
             "pwd" => |os, args| Box::pin(pwd::cmd_pwd(os, args)),
             "readlink" => |os, args| Box::pin(readlink::cmd_readlink(os, args)),
+            "rev" => |os, args| Box::pin(rev::cmd_rev(os, args)),
             "rm" => |os, args| Box::pin(rm::cmd_rm(os, args)),
             "rmdir" => |os, args| Box::pin(rmdir::cmd_rmdir(os, args)),
             "sed" => |os, args| Box::pin(sed::cmd_sed(os, args)),
