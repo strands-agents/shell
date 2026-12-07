@@ -15,3 +15,4 @@ $n
 $(echo injected)
 *
 f1
+status=0

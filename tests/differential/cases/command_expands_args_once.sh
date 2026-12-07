@@ -13,3 +13,5 @@ command echo $v
 command printf '%s\n' '*'
 touch f1
 command printf '%s\n' f*
+command $(exit 3)
+echo "status=$?"
