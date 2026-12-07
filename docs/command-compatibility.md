@@ -39,6 +39,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `grep` | Select lines that match a pattern. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/grep.html). Reference open for extensions such as `-r`, `-R`, and `--recursive`. | **Deviations**<br>Uses extended pattern syntax where POSIX expects a basic regular expression. For example, `grep 'a+'` matches `aa`. |
 | `hash` | Inspect or manage command lookup information. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/hash.html) |  |
 | `head` | Print the beginning of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/head.html) |  |
+| `hostname` | Print the host name. | [Debian hostname 3.23](https://sources.debian.org/src/hostname/3.23/) | **Deviations**<br>Prints `$HOSTNAME` when it is set and non-empty, otherwise the kernel's node name; never reads the real host's name. Accepts only `-h`/`--help`: setting the name and options such as `-s` and `-f` are rejected. |
 | `id` | Print user and group identifiers. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/id.html) |  |
 | `jq` | Filter JSON data. | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | **Deviations**<br>`--version` exits 1 instead of printing `jq-1.8.1` and exiting 0.<br>Invalid JSON produces different error text. |
 | `lash` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [Shell interpreter](../src/exec.rs). See `sh` for shared language behavior. |  |
