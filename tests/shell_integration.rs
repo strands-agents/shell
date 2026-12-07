@@ -1307,6 +1307,36 @@ fn redir_dup_output_target_before_redirect() {
 }
 
 #[test]
+fn redir_two_fds_on_one_file_keep_both_writes() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (cmd, expected) in [
+            ("echo o >> out 2>> out; cat out", "o\n"),
+            ("echo o > out 2> out; cat out", "o\n"),
+            (
+                "f(){ echo o; echo e >&2; }; f >> out 2>> out; cat out",
+                "o\ne\n",
+            ),
+            (
+                "f(){ echo o; echo e >&2; }; f > out 2>> out; cat out",
+                "o\ne\n",
+            ),
+            ("f(){ echo o; echo e >&2; }; f > out 2> out; cat out", "e\n"),
+            (
+                "echo keep > out; echo o >> out 2>> out; cat out",
+                "keep\no\n",
+            ),
+        ] {
+            let mut shell = Shell::builder().build().unwrap();
+            let out = shell.run(cmd).await;
+            assert_eq!(out.status, 0, "{cmd}: status");
+            assert_eq!(out.stdout, expected, "{cmd}: stdout");
+            assert_eq!(out.stderr, "", "{cmd}: stderr");
+        }
+    }));
+}
+
+#[test]
 fn redir_dup_input_target_before_redirect() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
