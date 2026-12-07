@@ -212,6 +212,12 @@ When automatic reviews are configured, the Strands reviewer runs in GitHub Actio
 
 To opt out of automatic review for your pull requests, ask a maintainer to add your GitHub login to the repository’s `STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS` Actions variable. The variable takes a JSON array of logins, such as `["octocat"]`. Manual review requests still work for excluded authors.
 
+### Human review queue
+
+The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved discussion explicitly marked as blocking. Ordinary review comments can remain open. The snapshot lists other open pull requests with a reason and omits pull requests that already have the required human approval. Shell also requires a passing `CI Gate` check.
+
+Changes to the queue workflow run a read-only preview. To preview locally with an authenticated GitHub CLI, run `python3 scripts/collect_review_queue.py /tmp/shell-review-queue.json`. This prints the ready pull request numbers and writes the snapshot to the specified file.
+
 ## Code of Conduct
 This project has adopted the [Amazon Open Source Code of Conduct](https://aws.github.io/code-of-conduct).
 For more information see the [Code of Conduct FAQ](https://aws.github.io/code-of-conduct-faq) or contact
