@@ -229,9 +229,14 @@ impl Context<'_> {
                 continue;
             }
             let line = line.strip_suffix(b"\n").unwrap_or(line);
-            let Some((expected, name)) = parse_line(line, hex_len, format) else {
+            let Some((expected, raw)) = parse_line(line, hex_len, format) else {
                 misformatted += 1;
                 continue;
+            };
+            // A name that isn't UTF-8 can't name a VFS file, so it can't be read.
+            let (name, readable) = match String::from_utf8(raw) {
+                Ok(name) => (name, true),
+                Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), false),
             };
             if list == "-" && name == "-" {
                 misformatted += 1;
@@ -244,7 +249,18 @@ impl Context<'_> {
                 if escape { "\\" } else { "" },
                 escaped_name(&name, escape)
             );
-            let Some(actual) = self.digest_file(&name).await? else {
+            let actual = if readable {
+                self.digest_file(&name).await?
+            } else {
+                wprintln!(
+                    self.err,
+                    "{}: {}: No such file or directory",
+                    self.algo.command,
+                    name
+                )?;
+                None
+            };
+            let Some(actual) = actual else {
                 unreadable += 1;
                 if !status {
                     wprintln!(self.out, "{}: FAILED open or read", shown_name)?;
@@ -308,7 +324,7 @@ fn parse_line<'a>(
     line: &'a [u8],
     hex_len: usize,
     format: &mut LineFormat,
-) -> Option<(&'a str, String)> {
+) -> Option<(&'a str, Vec<u8>)> {
     let mut i = line
         .iter()
         .take_while(|&&b| b == b' ' || b == b'\t')
@@ -348,7 +364,7 @@ fn parse_line<'a>(
         name[..end].to_vec()
     };
     let hex = std::str::from_utf8(hex).expect("hex digits are ASCII");
-    Some((hex, String::from_utf8_lossy(&name).into_owned()))
+    Some((hex, name))
 }
 
 /// Undoes [`escaped_name`]: `\\` becomes a backslash and `\n` a newline. Any
