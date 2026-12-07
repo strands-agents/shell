@@ -148,6 +148,8 @@ PR titles must follow [Conventional Commits](https://www.conventionalcommits.org
 - Keep `src/python.rs` and `src/js.rs` in sync when changing the binding surface.
 - Run `cargo fmt` and `cargo clippy --workspace --all-targets` on any Rust you touch.
 - Run the test suite for the bindings you changed before opening a PR.
+- For a fix to shell or command behavior, add a test that fails without the fix, and a case under `tests/differential/cases/` with its `.expected` recorded from bash (see `tests/differential/README.md`).
+- CI runs on Linux, macOS and Windows. If you could only run the tests on one platform, say which in the PR.
 - Use Conventional Commit PR titles.
 
 ## Things NOT to Do
