@@ -1,0 +1,17 @@
+status: 0
+stderr: empty
+--- stdout
+hello world
+after: unset
+LC_X=C
+none
+in:changed
+after:orig
+in:loc
+after:orig
+status:3 unset
+exported:new
+Z=new
+unexported:unset
+a:inner
+nested:inner

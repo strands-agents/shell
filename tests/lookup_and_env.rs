@@ -103,3 +103,21 @@ fn a_function_local_shadow_is_restored_for_child_commands() {
         "in inner\nout outer\n",
     );
 }
+
+#[test]
+fn a_prefix_assignment_reaches_a_function_and_its_commands_for_one_call() {
+    assert_stdout(
+        "V=orig; f() { echo \"in $V\"; sh -c 'echo \"sh $V\"'; V=changed; }; V=tmp f; \
+         echo \"after $V\"; env | grep -c '^V=' || true",
+        "in tmp\nsh tmp\nafter orig\n0\n",
+    );
+}
+
+#[test]
+fn exporting_a_prefix_assigned_variable_in_a_function_keeps_its_value() {
+    assert_stdout(
+        "f() { export V=new; }; V=tmp f; echo \"V=$V\"; env | grep '^V='; \
+         g() { export -n W; }; W=tmp g; echo \"W=${W-unset}\"",
+        "V=new\nV=new\nW=unset\n",
+    );
+}

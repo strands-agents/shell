@@ -245,6 +245,9 @@ pub struct Process {
     /// Each entry maps variable names to their previous value (None = was unset)
     /// and whether they were exported.
     local_scopes: Vec<HashMap<String, (Option<String>, bool)>>,
+    /// Variables replaced by the prefix assignments of each running command, innermost last,
+    /// with their previous value and export, as in `local_scopes`.
+    prefix_scopes: Vec<HashMap<String, (Option<String>, bool)>>,
     fds: HashMap<Fd, FdKind>,
     /// Fds that read input fed from outside the shell, which can stay open.
     outside_fds: std::collections::HashSet<Fd>,
@@ -438,6 +441,7 @@ impl Process {
             last_bg_pid: None,
             bg_jobs: Vec::new(),
             local_scopes: Vec::new(),
+            prefix_scopes: Vec::new(),
             fds: HashMap::new(),
             outside_fds: std::collections::HashSet::new(),
             next_fd: 3,
@@ -492,6 +496,7 @@ impl Process {
             last_bg_pid: None,
             bg_jobs: Vec::new(),
             local_scopes: Vec::new(),
+            prefix_scopes: Vec::new(),
             fds: HashMap::new(),
             outside_fds: std::collections::HashSet::new(),
             next_fd: 3,
@@ -606,6 +611,7 @@ impl Process {
             last_bg_pid: None,
             bg_jobs: Vec::new(),
             local_scopes: Vec::new(),
+            prefix_scopes: Vec::new(),
             fds: HashMap::new(),
             outside_fds: std::collections::HashSet::new(),
             next_fd: 3,
@@ -995,6 +1001,43 @@ impl Process {
     /// Look up an environment variable.
     pub fn get_env(&self, key: &str) -> Option<&str> {
         self.env.get(key).map(|s| s.as_str())
+    }
+
+    /// Apply a command's prefix assignments, exported, until [`Self::pop_prefix_scope`].
+    pub(crate) fn push_prefix_scope(&mut self, env: &[(String, String)]) {
+        let mut saved = HashMap::new();
+        for (key, value) in env {
+            let prev = (self.get_env(key).map(str::to_string), self.is_exported(key));
+            if self.set_env(key, value) {
+                self.set_exported(key, true);
+                saved.entry(key.clone()).or_insert(prev);
+            }
+        }
+        self.prefix_scopes.push(saved);
+    }
+
+    /// Put back the variables the innermost prefix assignments replaced.
+    pub(crate) fn pop_prefix_scope(&mut self) {
+        for (key, (value, exported)) in self.prefix_scopes.pop().unwrap_or_default() {
+            match value {
+                Some(value) => self.set_env(&key, value),
+                None => self.unset_env(&key),
+            };
+            self.set_exported(&key, exported);
+        }
+    }
+
+    /// Keep `key`'s current value when the innermost prefix assignment to it ends, as bash
+    /// does once `export` or `readonly` names it.
+    pub(crate) fn keep_prefix_value(&mut self, key: &str) {
+        if let Some(scope) = self
+            .prefix_scopes
+            .iter_mut()
+            .rev()
+            .find(|s| s.contains_key(key))
+        {
+            scope.remove(key);
+        }
     }
 
     /// Push a new local variable scope (called when entering a function).
