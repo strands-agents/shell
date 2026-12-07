@@ -3996,7 +3996,7 @@ async fn run_pipeline(
             } else {
                 &[]
             };
-            shell_proc.push_prefix_scope(prefix_env);
+            shell_proc.push_prefix_scope(prefix_env, false);
 
             let mut io_proc = shell_proc.fork();
             // Inherit stdin from shell_proc if present (e.g. CompoundPipeline). A stdin
@@ -4146,7 +4146,7 @@ async fn run_pipeline(
             .filter(|_| !skip_function)
             .cloned()
         {
-            shell_proc.push_prefix_scope(&expanded_env[0]);
+            shell_proc.push_prefix_scope(&expanded_env[0], true);
             let saved_args =
                 std::mem::replace(&mut shell_proc.args, expanded_args[0][1..].to_vec());
             shell_proc.push_local_scope();

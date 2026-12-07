@@ -206,6 +206,14 @@ impl FdKind {
 
 const OUTPUT_LIMIT_MESSAGE: &str = "strands-shell: output size limit exceeded\n";
 
+/// The variables one command's prefix assignments replaced, as in `local_scopes`.
+#[derive(Default)]
+struct PrefixScope {
+    saved: HashMap<String, (Option<String>, bool)>,
+    /// For a function call, the names `export` or `readonly` kept, which its caller keeps too.
+    kept: Option<Vec<String>>,
+}
+
 /// Per-process state. Each shell/subshell gets its own.
 pub struct Process {
     /// Virtual PID (not the real OS PID).
@@ -245,9 +253,8 @@ pub struct Process {
     /// Each entry maps variable names to their previous value (None = was unset)
     /// and whether they were exported.
     local_scopes: Vec<HashMap<String, (Option<String>, bool)>>,
-    /// Variables replaced by the prefix assignments of each running command, innermost last,
-    /// with their previous value and export, as in `local_scopes`.
-    prefix_scopes: Vec<HashMap<String, (Option<String>, bool)>>,
+    /// The prefix assignments of each running command, innermost last.
+    prefix_scopes: Vec<PrefixScope>,
     fds: HashMap<Fd, FdKind>,
     /// Fds that read input fed from outside the shell, which can stay open.
     outside_fds: std::collections::HashSet<Fd>,
@@ -1004,7 +1011,7 @@ impl Process {
     }
 
     /// Apply a command's prefix assignments, exported, until [`Self::pop_prefix_scope`].
-    pub(crate) fn push_prefix_scope(&mut self, env: &[(String, String)]) {
+    pub(crate) fn push_prefix_scope(&mut self, env: &[(String, String)], function: bool) {
         let mut saved = HashMap::new();
         for (key, value) in env {
             let prev = (self.get_env(key).map(str::to_string), self.is_exported(key));
@@ -1013,30 +1020,37 @@ impl Process {
                 saved.entry(key.clone()).or_insert(prev);
             }
         }
-        self.prefix_scopes.push(saved);
+        let kept = function.then(Vec::new);
+        self.prefix_scopes.push(PrefixScope { saved, kept });
     }
 
     /// Put back the variables the innermost prefix assignments replaced.
     pub(crate) fn pop_prefix_scope(&mut self) {
-        for (key, (value, exported)) in self.prefix_scopes.pop().unwrap_or_default() {
+        let scope = self.prefix_scopes.pop().unwrap_or_default();
+        for (key, (value, exported)) in scope.saved {
+            if self.readonly_vars.contains(&key) {
+                continue;
+            }
             match value {
                 Some(value) => self.set_env(&key, value),
                 None => self.unset_env(&key),
             };
             self.set_exported(&key, exported);
         }
+        for key in scope.kept.unwrap_or_default() {
+            self.keep_prefix_value(&key);
+        }
     }
 
     /// Keep `key`'s current value when the innermost prefix assignment to it ends, as bash
     /// does once `export` or `readonly` names it.
     pub(crate) fn keep_prefix_value(&mut self, key: &str) {
-        if let Some(scope) = self
-            .prefix_scopes
-            .iter_mut()
-            .rev()
-            .find(|s| s.contains_key(key))
-        {
-            scope.remove(key);
+        let mut scopes = self.prefix_scopes.iter_mut().rev();
+        if let Some(scope) = scopes.find(|s| s.saved.contains_key(key)) {
+            scope.saved.remove(key);
+            if let Some(kept) = &mut scope.kept {
+                kept.push(key.to_string());
+            }
         }
     }
 

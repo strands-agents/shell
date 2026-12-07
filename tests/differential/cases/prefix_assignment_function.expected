@@ -15,3 +15,7 @@ Z=new
 unexported:unset
 a:inner
 nested:inner
+c:new
+nested same:new
+U=new
+readonly:tmp

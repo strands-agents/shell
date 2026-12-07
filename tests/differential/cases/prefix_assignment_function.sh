@@ -26,3 +26,12 @@ b() { export W=inner; }
 a() { b; echo "a:$W"; }
 W=tmp a
 echo "nested:${W-unset}"
+h() { export U=new; }
+c() { U=b h; echo "c:$U"; }
+U=old
+U=a c
+echo "nested same:$U"
+env | grep '^U='
+o() { readonly R; }
+R=tmp o
+echo "readonly:$R"

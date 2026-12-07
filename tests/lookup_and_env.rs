@@ -121,3 +121,13 @@ fn exporting_a_prefix_assigned_variable_in_a_function_keeps_its_value() {
         "V=new\nV=new\nW=unset\n",
     );
 }
+
+#[test]
+fn export_or_readonly_in_a_nested_call_keeps_the_value_past_every_caller() {
+    let out = run(
+        "f() { export Z=new; }; g() { Z=b f; }; Z=old; Z=a g; echo \"Z=$Z\"; \
+                   r() { readonly R; }; s() { R=b r; }; R=a s; echo \"R=$R\"",
+    );
+    assert_eq!(out.stdout, "Z=new\nR=b\n");
+    assert_eq!(out.stderr, "");
+}
