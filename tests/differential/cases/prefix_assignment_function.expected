@@ -19,3 +19,5 @@ c:new
 nested same:new
 U=new
 readonly:tmp
+q:b
+builtin scope:old

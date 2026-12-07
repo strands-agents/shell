@@ -35,3 +35,7 @@ env | grep '^U='
 o() { readonly R; }
 R=tmp o
 echo "readonly:$R"
+q() { Q=b builtin export Q; echo "q:$Q"; }
+Q=old
+Q=a q
+echo "builtin scope:$Q"
