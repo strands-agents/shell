@@ -186,6 +186,8 @@ A few things that help us help you:
 - **Open an issue first for anything significant**, so we can align on the approach before you (or your agent) invest the time.
 - **Review every line your agent generates.** Delete what you don't need, simplify what's over-engineered, and make sure tests actually exercise the behavior — not just pass.
 
+Pull requests opened by bots and agents need one approval from a maintainer, like any other pull request. The "Approvers for Bots" check reports that on the pull request.
+
 High-quality PRs get reviewed faster and are far more likely to be accepted. Taking the time to understand and trim your changes is the single best thing you can do to get them merged.
 
 ## Contributing via Pull Requests
