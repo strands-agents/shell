@@ -3599,10 +3599,14 @@ async fn execute_pipeline_checked(
                         return run_special_redirected(os, proc, &pipeline[0], special, names)
                             .await;
                     }
-                    // `command name args...` — run name bypassing functions
+                    // `command name args...` — run name bypassing functions. The args are
+                    // already expanded, so pass them single-quoted, as `exec` does.
                     let fake_cmd = parser::Command {
                         env: pipeline[0].env.clone(),
-                        args: pipeline[0].args[1..].to_vec(),
+                        args: args
+                            .into_iter()
+                            .map(|a| vec![WordPart::SingleQuoted(a)])
+                            .collect(),
                         redirects: pipeline[0].redirects.clone(),
                     };
                     proc.skip_function = true;
