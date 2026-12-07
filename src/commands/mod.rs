@@ -20,6 +20,7 @@ mod ls;
 mod mkdir;
 mod mktemp;
 mod mv;
+mod paste;
 mod pwd;
 mod readlink;
 mod rev;
@@ -100,6 +101,7 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "mkdir" => |os, args| Box::pin(mkdir::cmd_mkdir(os, args)),
             "mktemp" => |os, args| Box::pin(mktemp::cmd_mktemp(os, args)),
             "mv" => |os, args| Box::pin(mv::cmd_mv(os, args)),
+            "paste" => |os, args| Box::pin(paste::cmd_paste(os, args)),
             "pwd" => |os, args| Box::pin(pwd::cmd_pwd(os, args)),
             "readlink" => |os, args| Box::pin(readlink::cmd_readlink(os, args)),
             "rev" => |os, args| Box::pin(rev::cmd_rev(os, args)),
