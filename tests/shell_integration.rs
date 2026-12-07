@@ -229,6 +229,28 @@ expect!(test_int_lt, "[ 3 -lt 5 ] && echo yes", "yes");
 expect!(test_z_empty, "[ -z '' ] && echo yes", "yes");
 expect!(test_n_nonempty, "[ -n hello ] && echo yes", "yes");
 expect!(test_binary_op_missing_right, "[ a != ] || echo no", "no");
+shell_test!(
+    test_binary_op_missing_right_is_a_usage_error,
+    "[ x = ]; echo \"rc=$?\"; test x -eq; echo \"rc=$?\"; [ a = a -a b = ]; echo \"rc=$?\"",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "rc=2\nrc=2\nrc=2\n");
+        assert!(
+            out.stderr.contains("[: x: unary operator expected"),
+            "stderr: {:?}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("test: x: unary operator expected"),
+            "stderr: {:?}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("[: too many arguments"),
+            "stderr: {:?}",
+            out.stderr
+        );
+    }
+);
 expect!(
     test_file_exists,
     "touch /tmp/tf; [ -f /tmp/tf ] && echo yes",
@@ -807,6 +829,28 @@ fn builder_env() {
         let mut shell = Shell::builder().env("MY_VAR", "my_value").build().unwrap();
         let out = shell.run("echo $MY_VAR").await;
         assert_eq!(out.stdout.trim(), "my_value");
+    }));
+}
+
+#[test]
+fn shell_var_runs_this_shell() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("env | grep '^SHELL='; \"$SHELL\" -c 'echo from $0'")
+            .await;
+        assert_eq!(out.stdout, "SHELL=/bin/sh\nfrom sh\n");
+    }));
+}
+
+#[test]
+fn builder_env_overrides_shell_var() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().env("SHELL", "/bin/lash").build().unwrap();
+        let out = shell.run("echo $SHELL").await;
+        assert_eq!(out.stdout.trim(), "/bin/lash");
     }));
 }
 
@@ -1505,6 +1549,38 @@ fn heredoc_preserves_blank_lines() {
         let mut shell = Shell::builder().build().unwrap();
         let out = shell.run("cat <<EOF\na\n\nb\nEOF").await;
         assert_eq!(out.stdout, "a\n\nb\n");
+    }));
+}
+
+// ── while read over a large redirected file ─────────────────────────
+
+#[test]
+fn while_read_over_a_large_redirected_file_takes_linear_time() {
+    // Eight times the lines should take about eight times as long; the quadratic read took about
+    // forty. Comparing two sizes in one run keeps the bound independent of machine speed.
+    async fn time_to_read(lines: usize) -> std::time::Duration {
+        let mut shell = Shell::builder().build().unwrap();
+        let data = format!("{}\n", "a".repeat(76)).repeat(lines);
+        shell.write_file("/tmp/big", data.as_bytes()).await.unwrap();
+        let started = std::time::Instant::now();
+        let out = shell
+            .run("n=0; while read -r l; do n=$((n+1)); done < /tmp/big; echo $n")
+            .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            (out.status, out.stdout, out.stderr),
+            (0, format!("{lines}\n"), String::new())
+        );
+        elapsed
+    }
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let short = time_to_read(2_500).await;
+        let long = time_to_read(20_000).await;
+        assert!(
+            long < short * 16 + std::time::Duration::from_secs(1),
+            "20000 lines took {long:?}, 2500 took {short:?}"
+        );
     }));
 }
 
@@ -3191,6 +3267,51 @@ fn compound_pipe_into_function_piped_from_cli() {
     assert_eq!(out, "a\nx\ny\n");
 }
 
+// A compound piped into a compound runs the second one as a function (#337).
+#[test]
+fn compound_pipe_into_compound_in_substitution_from_execute() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .execute(
+                "x=$( { echo a; echo b; } | while read l; do echo \"w:$l\"; done ); \
+                 y=$( (echo c) | { cat; } )",
+            )
+            .await;
+        let out = shell.run("echo \"[$x][$y]\"").await;
+        assert_eq!(out.stdout, "[w:a\nw:b][c]\n");
+    }));
+}
+
+// In process too: this form overflows the 1 MiB main thread stack of a Windows
+// debug build of the CLI.
+#[test]
+fn compound_pipe_into_compound_redirected_from_execute() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .execute(
+                "{ { echo a; } | { cat; }; } > f; \
+                 ( echo b ) | while read l; do echo $l; done > g",
+            )
+            .await;
+        let out = shell.run("echo \"file:$(cat f)$(cat g)\"").await;
+        assert_eq!(out.stdout, "file:ab\n");
+    }));
+}
+
+#[test]
+fn compound_pipe_into_compound_piped_from_cli() {
+    let out = compound_pipe_into_function_cli(
+        "compound_pipe_compound_pipe_cli",
+        "{ echo a; } | if true; then cat; fi | cat; \
+         for i in 1 2; do { echo $i; } | { cat; }; done | tr 12 xy",
+    );
+    assert_eq!(out, "a\nx\ny\n");
+}
+
 // ── Subshell stderr in captured paths ───────────────────────────────
 
 expect_streams!(subshell_stderr_plain, "( echo e >&2 )", "", "e\n");
@@ -3346,6 +3467,42 @@ expect!(
 );
 expect!(test_string_lt, "[ abc \\< def ] && echo yes", "yes");
 expect!(test_string_gt, "[ def \\> abc ] && echo yes", "yes");
+
+// ── test builtin: integer operands (#334) ───────────────────────────
+
+shell_test!(
+    test_int_empty_operand_is_an_error,
+    "[ '' -lt 3 ]",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: [: : integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
+shell_test!(
+    test_int_non_numeric_operand_is_an_error,
+    "test 0 -eq abc",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: test: abc: integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
+shell_test!(
+    test_int_error_names_the_operand_untrimmed,
+    "[ ' x ' -eq 0 ]",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: [:  x : integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
 
 // ── shift builtin ───────────────────────────────────────────────────
 
@@ -14610,6 +14767,54 @@ expect!(
     "in\nafter"
 );
 
+// ── rev ─────────────────────────────────────────────────────────────
+
+expect_output!(
+    rev_reverses_each_line,
+    "printf 'abc\\nhello world\\n' | rev",
+    "cba\ndlrow olleh\n",
+    "",
+    0
+);
+expect_output!(
+    rev_keeps_an_unterminated_line_unterminated,
+    "printf 'abc' | rev",
+    "cba",
+    "",
+    0
+);
+expect_output!(
+    rev_reverses_by_character,
+    "printf 'h\\303\\251llo \\303\\261\\n' | rev",
+    "ñ olléh\n",
+    "",
+    0
+);
+#[test]
+fn rev_keeps_invalid_bytes() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run("printf 'a\\377b\\n' | rev > /tmp/rb").await;
+        assert_eq!(out.status, 0, "stderr={:?}", out.stderr);
+        assert_eq!(shell.read_file("/tmp/rb").await.unwrap(), b"b\xffa\n");
+    }));
+}
+shell_test!(
+    rev_reports_each_missing_file_and_continues,
+    "printf 'ab\\n' > /tmp/r1; rev /tmp/r1 /tmp/nope /tmp/nope2 /tmp/r1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "ba\nba\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+
 async fn run_with_stdin(cmd: &str, stdin: &'static [u8]) -> strands_shell::Output {
     let mut shell = Shell::builder().build().unwrap();
     let (tx, rx) = strands_shell::os::pipe(4);
@@ -14744,6 +14949,53 @@ fn read_custom_delim_empty_ifs_keeps_trailing_newline() {
         assert_eq!(out.stdout, "[one\ntwo\n] 1", "stderr={}", out.stderr);
     }));
 }
+
+// ── paste ───────────────────────────────────────────────────────────
+
+expect_output!(
+    paste_joins_files_side_by_side,
+    "printf '1\\n2\\n3\\n' > /tmp/p1; printf 'a\\nb\\n' > /tmp/p2; paste /tmp/p1 /tmp/p2",
+    "1\ta\n2\tb\n3\t\n",
+    "",
+    0
+);
+expect_output!(
+    paste_cycles_the_delimiter_list,
+    "printf '1\\n2\\n' > /tmp/p1; paste -d ',;' /tmp/p1 /tmp/p1 /tmp/p1 /tmp/p1",
+    "1,1;1,1\n2,2;2,2\n",
+    "",
+    0
+);
+expect_output!(
+    paste_serial,
+    "printf '1\\n2\\n3\\n' > /tmp/p1; paste -s /tmp/p1; paste -s -d ',;' /tmp/p1",
+    "1\t2\t3\n1,2;3\n",
+    "",
+    0
+);
+expect_output!(
+    paste_dashes_share_stdin,
+    "printf 'x\\ny\\nz\\n' | paste -d: - -",
+    "x:y\nz:\n",
+    "",
+    0
+);
+expect_output!(
+    paste_delimiter_escapes,
+    "printf '1\\n' > /tmp/p1; paste -d '\\n\\0\\\\' /tmp/p1 /tmp/p1 /tmp/p1 /tmp/p1",
+    "1\n11\\1\n",
+    "",
+    0
+);
+shell_test!(
+    paste_rejects_a_trailing_backslash,
+    "echo a | paste -d '\\' - -",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
 
 // ── id ──────────────────────────────────────────────────────────────
 

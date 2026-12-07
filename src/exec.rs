@@ -1964,6 +1964,12 @@ async fn run_capturing_status(
                 proc.err_msg(msg);
                 return (output, Err(ControlFlow::Exit(1)));
             }
+            // A left side of && or || ignores errexit throughout its body.
+            let ignored = u32::from(matches!(
+                connector,
+                Some(Connector::And) | Some(Connector::Or)
+            ));
+            proc.errexit_ignored += ignored;
             let (exit, out) = match item {
                 Item::Pipeline(pipeline, negated) if is_control_flow(pipeline) => {
                     match execute_captured_control_flow(os.clone(), proc, pipeline).await {
@@ -2208,6 +2214,7 @@ async fn run_capturing_status(
                     proc.close(STDIN);
                     give_stdin(proc, saved_stdin);
                     if let Err(flow) = stop_at_deadline(proc) {
+                        proc.errexit_ignored -= ignored;
                         output.push_str(&out);
                         return (output, Err(flow));
                     }
@@ -2239,6 +2246,7 @@ async fn run_capturing_status(
                         expanded.push((redir.clone(), target));
                     }
                     if let Some(msg) = proc.check_limits() {
+                        proc.errexit_ignored -= ignored;
                         proc.err_msg(msg);
                         return (output, Err(ControlFlow::Exit(1)));
                     }
@@ -2300,6 +2308,7 @@ async fn run_capturing_status(
                     }
                 }
             };
+            proc.errexit_ignored -= ignored;
             last_exit = exit;
             proc.last_exit = exit;
             output.push_str(&out);
@@ -2369,13 +2378,20 @@ async fn execute_command_line_inner(
 
             // Determine if this item is in a "tested" context (suppresses errexit).
             // Tested = followed by && or ||, or inverted by `!`.
-            let tested = matches!(connector, Some(Connector::And) | Some(Connector::Or))
+            let and_or = matches!(connector, Some(Connector::And) | Some(Connector::Or));
+            let tested = and_or
                 || matches!(
                     item,
                     Item::Pipeline(_, true) | Item::CompoundPipeline { negated: true, .. }
                 );
 
-            last_exit = execute_item(os.clone(), proc, item).await?;
+            // Like `!`, a left side of && or || ignores errexit throughout its
+            // body, including function, group and eval bodies it runs.
+            let ignored = u32::from(and_or);
+            proc.errexit_ignored += ignored;
+            let result = execute_item(os.clone(), proc, item).await;
+            proc.errexit_ignored -= ignored;
+            last_exit = result?;
             proc.last_exit = last_exit;
             if last_exit == 0
                 && let Some(msg) = proc.check_limits()
@@ -3554,11 +3570,15 @@ async fn execute_pipeline_checked(
                         }
                         return Ok(0);
                     }
-                    // exec with args — try to run as a command
-                    // For now, treat it like running the command directly
+                    // exec with args — run the command, then exit. The args are
+                    // already expanded, so pass them as single-quoted words to keep
+                    // substitutions from running a second time.
                     let fake_cmd = parser::Command {
                         env: pipeline[0].env.clone(),
-                        args: pipeline[0].args[1..].to_vec(),
+                        args: args
+                            .into_iter()
+                            .map(|a| vec![WordPart::SingleQuoted(a)])
+                            .collect(),
                         redirects: pipeline[0].redirects.clone(),
                     };
                     let exit = execute_pipeline(os, proc, &[fake_cmd]).await;
@@ -3747,6 +3767,17 @@ fn take_stdin(proc: &mut Process) -> Option<TakenFd> {
 fn give_stdin(proc: &mut Process, stdin: Option<TakenFd>) {
     if let Some(stdin) = stdin {
         proc.put_fd(STDIN, stdin);
+    }
+}
+
+/// Put back the variables a builtin's prefix assignments replaced, last first.
+fn restore_env(proc: &mut Process, saved: Vec<(String, (Option<String>, bool))>) {
+    for (key, (value, exported)) in saved.into_iter().rev() {
+        match value {
+            Some(value) => proc.set_env(&key, value),
+            None => proc.unset_env(&key),
+        };
+        proc.set_exported(&key, exported);
     }
 }
 
@@ -3969,6 +4000,23 @@ async fn run_pipeline(
             let name = expanded_args[0][0].clone();
             let args: Vec<String> = expanded_args[0][1..].to_vec();
 
+            // A regular builtin sees its prefix assignments, exported, for this command
+            // only; the previous values come back when it ends. `local` is left out, since
+            // it would save the temporary value as the one to restore when the function returns.
+            let mut saved_env = Vec::new();
+            if !is_special(&name) && name != "local" {
+                for (k, v) in &expanded_env[0] {
+                    let prev = (
+                        shell_proc.get_env(k).map(str::to_string),
+                        shell_proc.is_exported(k),
+                    );
+                    if shell_proc.set_env(k, v) {
+                        shell_proc.set_exported(k, true);
+                        saved_env.push((k.clone(), prev));
+                    }
+                }
+            }
+
             let mut io_proc = shell_proc.fork();
             // Inherit stdin from shell_proc if present (e.g. CompoundPipeline). A stdin
             // redirect sets the caller's stdin aside until the builtin ends.
@@ -3998,6 +4046,7 @@ async fn run_pipeline(
                 shell_proc.err_msg(&format!("strands-shell: {e}"));
                 shell_proc.clear_err_tx();
                 give_stdin(shell_proc, kept_stdin);
+                restore_env(shell_proc, saved_env);
                 return (1, String::new());
             }
             // Builtin diagnostics follow the command's own stderr redirection.
@@ -4081,6 +4130,7 @@ async fn run_pipeline(
                     }),
                 )
                 .await;
+            restore_env(shell_proc, saved_env);
             if let Err(e) = &result {
                 shell_proc.err_msg(&format!("strands-shell: {name}: {e}"));
             }
@@ -4288,7 +4338,8 @@ async fn run_pipeline(
                 state_proc.arg0 = name.clone();
                 // A child shell starts with only the exported variables.
                 state_proc.keep_exported_only();
-                // A child shell starts with default options, not the parent's `set` flags.
+                // A child shell starts with default options, not the parent's `set` flags,
+                // and a tested context around `sh` doesn't reach the child's own `set -e`.
                 state_proc.opt_errexit = false;
                 state_proc.opt_nounset = false;
                 state_proc.opt_xtrace = false;
