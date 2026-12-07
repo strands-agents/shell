@@ -21,3 +21,5 @@ U=new
 readonly:tmp
 q:b
 builtin scope:old
+l:b
+local builtin:unset

@@ -123,6 +123,23 @@ fn exporting_a_prefix_assigned_variable_in_a_function_keeps_its_value() {
 }
 
 #[test]
+fn exporting_a_local_does_not_keep_the_prefix_value() {
+    let mut shell = Shell::builder().build().unwrap();
+    let out = run_in(
+        &mut shell,
+        "f() { local Z; export Z=new; }; Z=tmp f; echo \"Z=${Z-unset}\"; env | grep '^Z='",
+    );
+    assert_eq!(out.stdout, "Z=unset\n");
+    let out = run_in(&mut shell, "echo \"Z=${Z-unset}\"; env | grep '^Z='");
+    assert_eq!(out.stdout, "Z=unset\n");
+    let out = run_in(
+        &mut shell,
+        "g() { local Y=l; Y=b builtin export Y; echo \"in=$Y\"; }; Y=tmp g; echo \"Y=$Y\"",
+    );
+    assert_eq!(out.stdout, "in=b\nY=\n");
+}
+
+#[test]
 fn export_or_readonly_in_a_nested_call_keeps_the_value_past_every_caller() {
     let out = run(
         "f() { export Z=new; }; g() { Z=b f; }; Z=old; Z=a g; echo \"Z=$Z\"; \

@@ -1045,8 +1045,16 @@ impl Process {
     /// Keep `key`'s current value when the innermost prefix assignment to it ends, as bash
     /// does once `export` or `readonly` names it.
     pub(crate) fn keep_prefix_value(&mut self, key: &str) {
+        let local = self
+            .local_scopes
+            .last()
+            .is_some_and(|s| s.contains_key(key));
         let mut scopes = self.prefix_scopes.iter_mut().rev();
         if let Some(scope) = scopes.find(|s| s.saved.contains_key(key)) {
+            // A local shadows the function's prefix value, so `export` applies to the local.
+            if local && scope.kept.is_some() {
+                return;
+            }
             scope.saved.remove(key);
             if let Some(kept) = &mut scope.kept {
                 kept.push(key.to_string());

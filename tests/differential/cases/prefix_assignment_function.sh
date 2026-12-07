@@ -39,3 +39,6 @@ q() { Q=b builtin export Q; echo "q:$Q"; }
 Q=old
 Q=a q
 echo "builtin scope:$Q"
+l() { local L=loc; L=b builtin export L; echo "l:$L"; }
+L=tmp l
+echo "local builtin:${L-unset}"
