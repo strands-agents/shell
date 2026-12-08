@@ -1,0 +1,11 @@
+status: 0
+stderr: empty
+--- stdout
+f-after 1
+f-end
+child-no-errexit
+group-end
+subshell-end
+subshell-ok
+eval-after 1
+after

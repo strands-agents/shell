@@ -303,8 +303,8 @@ impl Vfs {
         let (parent_ino, name) = self.resolve_parent(path)?;
         let inode = Inode::new(InodeData::File(Vec::new()), effective_mode, uid, gid);
         let ino = inode.ino;
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         Ok(ino)
     }
 
@@ -327,8 +327,8 @@ impl Vfs {
             mtime: SystemTime::now(),
             atime: SystemTime::now(),
         };
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         // Increment parent nlink for the ".." entry
         if let Some(p) = self.inodes.get_mut(&parent_ino) {
             p.nlink += 1;
@@ -409,8 +409,8 @@ impl Vfs {
         let (parent_ino, name) = self.resolve_parent(path)?;
         let inode = Inode::new(data, mode, uid, gid);
         let ino = inode.ino;
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         Ok(ino)
     }
 
@@ -848,10 +848,10 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
     {
         // Create /bin symlinks for all known commands on WASM
         let cmds = [
-            "base64", "basename", "cat", "chmod", "cp", "cut", "date", "dirname", "echo", "env",
-            "false", "grep", "head", "id", "jq", "ln", "ls", "mkdir", "mktemp", "mv", "pwd",
-            "readlink", "rm", "rmdir", "sed", "sort", "tail", "tee", "touch", "tr", "true",
-            "uname", "uniq", "wc", "whoami",
+            "base64", "basename", "cat", "chmod", "comm", "cp", "cut", "date", "dirname", "echo",
+            "env", "false", "grep", "head", "hostname", "id", "jq", "ln", "ls", "mkdir", "mktemp",
+            "mv", "nl", "paste", "pwd", "readlink", "rev", "rm", "rmdir", "sed", "sort", "tail",
+            "tee", "touch", "tr", "true", "uname", "uniq", "wc", "whoami",
         ];
         for name in cmds {
             let path = format!("/bin/{name}");

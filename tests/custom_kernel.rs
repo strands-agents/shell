@@ -143,7 +143,7 @@ impl Kernel for MemKernel {
         drop(tx);
         proc.alloc_fd(FdKind::ChannelReader {
             rx,
-            buf: Vec::new(),
+            buf: Bytes::new(),
         })
     }
 
@@ -492,6 +492,16 @@ fn uname_describes_the_kernel_system() {
 }
 
 #[test]
+fn hostname_falls_back_to_the_kernel_node_name() {
+    let kernel = MemKernel::new();
+    let mut shell = shell_over(&kernel);
+    block_on(async {
+        let out = shell.run("uname -n; hostname").await;
+        assert_eq!(out.stdout, "studio\nstudio\n");
+    });
+}
+
+#[test]
 fn commands_read_backend_bytes() {
     let kernel = MemKernel::new();
     let mut shell = shell_over(&kernel);
@@ -585,6 +595,10 @@ fn mkdir_p_without_refusals_is_unchanged() {
 
         let out = shell.run("mkdir -p /work /work/a/b").await;
         assert_eq!((out.status, out.stderr.as_str()), (0, ""));
+
+        let out = shell.run("mkdir -p /work/notes.txt").await;
+        assert_eq!(out.status, 1);
+        assert!(!out.stderr.is_empty());
 
         let out = shell.run("mkdir -p /work/notes.txt/x/y").await;
         assert_eq!(out.status, 1);

@@ -529,6 +529,33 @@ fn failed_symlinks_preserve_inode_budget() {
 }
 
 #[test]
+fn rejected_creates_leave_no_inode() {
+    let mut vfs = Vfs::new();
+    vfs.create_file("/f", 0o644, LASH_UID, LASH_GID).unwrap();
+    let before = vfs.inodes.len();
+    let kind = |r: std::io::Result<Ino>| r.unwrap_err().kind();
+    assert_eq!(
+        kind(vfs.mkdir("/f", 0o755, LASH_UID, LASH_GID)),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        kind(vfs.create_file("/f", 0o644, LASH_UID, LASH_GID)),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        kind(vfs.mknod(
+            "/f",
+            InodeData::CharDevice(1, 1),
+            0o020666,
+            LASH_UID,
+            LASH_GID
+        )),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(vfs.inodes.len(), before);
+}
+
+#[test]
 fn max_inodes_mknod() {
     let mut vfs = Vfs::new();
     vfs.max_inodes = 2;
