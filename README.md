@@ -115,7 +115,7 @@ flowchart TB
             creds["Credentials: injected per-URL"]
             limits["Limits: timeout, output, fds"]
         end
-        engine["Shell engine: parser, 25 builtins, 42 commands, Lua 5.4"]
+        engine["Shell engine: parser, 25 builtins, 43 commands, Lua 5.4"]
     end
 ```
 

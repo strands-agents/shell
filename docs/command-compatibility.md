@@ -47,6 +47,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `local` | Declare a function-local variable. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/declare.def/) | **Deviations**<br>A declaration without an assignment inherits the outer variable’s value. [Test](../tests/differential/cases/local_without_value.sh) |
 | `ls` | List directory entries. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ls.html) |  |
 | `lua` | Run Lua code in Shell’s embedded interpreter. | [Lua 5.4](https://www.lua.org/manual/5.4/) + [Shell libraries](../src/builtins/lua.rs) |  |
+| `md5sum` | Compute or check MD5 message digests. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | **Deviations**<br>Rejects `--tag`, and `-c` doesn’t read BSD-style `MD5 (name) = digest` lines.<br>As in 8.32, `-c` doesn’t strip a trailing `\r`, so a checksum list with CRLF line endings reports `FAILED open or read`. |
 | `mkdir` | Create directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mkdir.html) |  |
 | `mktemp` | Create a temporary file or directory. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
 | `mv` | Move or rename a file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mv.html) |  |
