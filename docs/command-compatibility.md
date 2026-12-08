@@ -50,6 +50,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `mkdir` | Create directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mkdir.html) |  |
 | `mktemp` | Create a temporary file or directory. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
 | `mv` | Move or rename a file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mv.html) |  |
+| `nl` | Number lines of files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html) for `-b`, `-n`, `-w`, `-s`. | **Deviations**<br>Lines of `\:`, `\:\:` or `\:\:\:` are numbered as body lines instead of starting a new section.<br>`-b pBRE` and the options `-d`, `-f`, `-h`, `-i`, `-l`, `-p`, `-v` are not supported. |
 | `paste` | Merge corresponding or subsequent lines of files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/paste.html) | **Deviations**<br>With `-s`, a missing input file stops the command before it prints any output, so readable files on either side of it print nothing. |
 | `printf` | Format and print arguments. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html) |  |
 | `pwd` | Print the working directory. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pwd.html) |  |

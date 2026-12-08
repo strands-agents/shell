@@ -89,7 +89,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write
     outputs:
       current: ${{ steps.target.outputs.current }}
     steps:
