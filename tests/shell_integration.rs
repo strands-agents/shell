@@ -11640,6 +11640,17 @@ expect_status!(
     1
 );
 expect_status!(rmdir_file, "echo x > /tmp/notdir && rmdir /tmp/notdir", 1);
+expect_output!(
+    rmdir_reports_each_failing_operand_and_removes_the_rest,
+    "mkdir blocked first last && printf data > blocked/file || exit 2; \
+     rmdir missing first blocked last; result=$?; \
+     [ ! -d first ] && [ ! -d last ] && [ -f blocked/file ] && echo checked; \
+     exit \"$result\"",
+    "checked\n",
+    "strands-shell: rmdir: missing: no such file or directory\n\
+     strands-shell: rmdir: directory not empty\n",
+    1
+);
 
 // ── VFS rename edge cases ───────────────────────────────────────────
 
