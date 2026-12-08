@@ -77,7 +77,9 @@ destination, configure the proxy to enforce your destination address restriction
 
 A proxy can read injected credentials on plain HTTP requests or when it
 terminates TLS for inspection. A proxy that only tunnels a verified HTTPS
-connection cannot read the headers. Shell's `curl -k` (`--insecure`) disables
+connection cannot read the headers. The default native client uses bundled
+Mozilla roots, so it rejects an inspection certificate trusted only by the host
+operating system. Shell's `curl -k` (`--insecure`) disables
 certificate verification, so Shell cannot authenticate the destination. The
 agent can read response bodies. Trust the destination and any proxy that can
 read credentials to keep them out of responses.
