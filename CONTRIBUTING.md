@@ -186,6 +186,8 @@ A few things that help us help you:
 - **Open an issue first for anything significant**, so we can align on the approach before you (or your agent) invest the time.
 - **Review every line your agent generates.** Delete what you don't need, simplify what's over-engineered, and make sure tests actually exercise the behavior — not just pass.
 
+Pull requests opened by bots and agents need one approval from a maintainer, like any other pull request. The "Approvers for Bots" check reports that on the pull request.
+
 High-quality PRs get reviewed faster and are far more likely to be accepted. Taking the time to understand and trim your changes is the single best thing you can do to get them merged.
 
 ## Contributing via Pull Requests
@@ -211,6 +213,12 @@ To send us a pull request, please:
 When automatic reviews are configured, the Strands reviewer runs in GitHub Actions and reviews pull requests targeting `main`, including drafts. Drafts require maintainer approval before a review starts. To request a review of the current commit manually, post `/strands review` as a standalone comment on the pull request. The workflow checks the commenter’s repository permissions and requests approval when required.
 
 To opt out of automatic review for your pull requests, ask a maintainer to add your GitHub login to the repository’s `STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS` Actions variable. The variable takes a JSON array of logins, such as `["octocat"]`. Manual review requests still work for excluded authors.
+
+### Human review queue
+
+The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved discussion explicitly marked as blocking. Ordinary review comments can remain open. The snapshot lists other open pull requests with a reason and omits pull requests that already have the required human approval. Shell also requires a passing `CI Gate` check.
+
+Changes to the queue workflow run a read-only preview. To preview locally with an authenticated GitHub CLI, run `python3 scripts/collect_review_queue.py /tmp/shell-review-queue.json`. This prints the ready pull request numbers and writes the snapshot to the specified file.
 
 ## Code of Conduct
 This project has adopted the [Amazon Open Source Code of Conduct](https://aws.github.io/code-of-conduct).

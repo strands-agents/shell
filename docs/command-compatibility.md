@@ -19,6 +19,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `cat` | Copy file contents to standard output. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cat.html) | **Deviations**<br>Treats a `-` operand as a filename instead of reading standard input. [Test](../tests/differential/cases/cat_multiple_files.sh) |
 | `cd` | Change the working directory. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cd.html) |  |
 | `chmod` | Change file permission bits. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/chmod.html) |  |
+| `comm` | Compare two sorted files line by line. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/comm.html) for `-1`, `-2`, `-3`.<br>[GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) for `--check-order`, `--nocheck-order`, `--output-delimiter`. | **Deviations**<br>`--total` and `-z` are not supported. A repeated `--output-delimiter` uses the last value instead of failing with `multiple output delimiters specified`. |
 | `command` | Look up or invoke a command. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/command.html) |  |
 | `continue` | Begin the next loop iteration. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_18) |  |
 | `cp` | Copy files or directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cp.html) |  |
@@ -38,6 +39,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `grep` | Select lines that match a pattern. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/grep.html). Reference open for extensions such as `-r`, `-R`, and `--recursive`. | **Deviations**<br>Uses extended pattern syntax where POSIX expects a basic regular expression. For example, `grep 'a+'` matches `aa`. |
 | `hash` | Inspect or manage command lookup information. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/hash.html) |  |
 | `head` | Print the beginning of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/head.html) |  |
+| `hostname` | Print the host name. | [Debian hostname 3.23](https://sources.debian.org/src/hostname/3.23/) | **Deviations**<br>Prints `$HOSTNAME` when it is set and non-empty, otherwise the kernel's node name; never reads the real host's name. Accepts only `-h`/`--help`: setting the name and options such as `-s` and `-f` are rejected. |
 | `id` | Print user and group identifiers. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/id.html) |  |
 | `jq` | Filter JSON data. | [jq 1.8.1](https://github.com/jqlang/jq/releases/tag/jq-1.8.1) | **Deviations**<br>`--version` exits 1 instead of printing `jq-1.8.1` and exiting 0.<br>Invalid JSON produces different error text. |
 | `lash` | Run a script or command string with the [Shell interpreter](../src/exec.rs). | [Shell interpreter](../src/exec.rs). See `sh` for shared language behavior. |  |
@@ -45,9 +47,12 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `local` | Declare a function-local variable. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/declare.def/) | **Deviations**<br>A declaration without an assignment inherits the outer variable’s value. [Test](../tests/differential/cases/local_without_value.sh) |
 | `ls` | List directory entries. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ls.html) |  |
 | `lua` | Run Lua code in Shell’s embedded interpreter. | [Lua 5.4](https://www.lua.org/manual/5.4/) + [Shell libraries](../src/builtins/lua.rs) |  |
+| `md5sum` | Compute or check MD5 message digests. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | **Deviations**<br>Rejects `--tag`, and `-c` doesn’t read BSD-style `MD5 (name) = digest` lines.<br>As in 8.32, `-c` doesn’t strip a trailing `\r`, so a checksum list with CRLF line endings reports `FAILED open or read`. |
 | `mkdir` | Create directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mkdir.html) |  |
 | `mktemp` | Create a temporary file or directory. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
 | `mv` | Move or rename a file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mv.html) |  |
+| `nl` | Number lines of files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html) for `-b`, `-n`, `-w`, `-s`. | **Deviations**<br>Lines of `\:`, `\:\:` or `\:\:\:` are numbered as body lines instead of starting a new section.<br>`-b pBRE` and the options `-d`, `-f`, `-h`, `-i`, `-l`, `-p`, `-v` are not supported. |
+| `paste` | Merge corresponding or subsequent lines of files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/paste.html) | **Deviations**<br>With `-s`, a missing input file stops the command before it prints any output, so readable files on either side of it print nothing. |
 | `printf` | Format and print arguments. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html) |  |
 | `pwd` | Print the working directory. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pwd.html) |  |
 | `read` | Read input into shell variables. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/read.html) | **Deviations**<br>Preserves backslashes even when `-r` is absent. [Test](../tests/differential/cases/read_raw_backslash.sh) |
