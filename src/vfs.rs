@@ -848,9 +848,9 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
     {
         // Create /bin symlinks for all known commands on WASM
         let cmds = [
-            "base64", "basename", "cat", "chmod", "cp", "cut", "date", "dirname", "echo", "env",
-            "false", "grep", "head", "hostname", "id", "jq", "ln", "ls", "md5sum", "mkdir",
-            "mktemp", "mv", "paste", "pwd", "readlink", "rev", "rm", "rmdir", "sed", "sort",
+            "base64", "basename", "cat", "chmod", "comm", "cp", "cut", "date", "dirname", "echo",
+            "env", "false", "grep", "head", "hostname", "id", "jq", "ln", "ls", "md5sum", "mkdir",
+            "mktemp", "mv", "nl", "paste", "pwd", "readlink", "rev", "rm", "rmdir", "sed", "sort",
             "tail", "tee", "touch", "tr", "true", "uname", "uniq", "wc", "whoami",
         ];
         for name in cmds {

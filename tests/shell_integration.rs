@@ -14869,6 +14869,83 @@ expect!(
     "in\nafter"
 );
 
+// ── nl ──────────────────────────────────────────────────────────────
+
+expect_output!(
+    nl_numbers_nonempty_lines_by_default,
+    "printf 'a\\n\\nb\\n' | nl",
+    "     1\ta\n       \n     2\tb\n",
+    "",
+    0
+);
+expect_output!(
+    nl_numbers_all_or_no_lines,
+    "printf 'a\\n\\n' | nl -b a; printf 'a\\n' | nl -b n",
+    "     1\ta\n     2\t\n       a\n",
+    "",
+    0
+);
+expect_output!(
+    nl_number_formats,
+    "printf 'a\\n' | nl -n ln; printf 'a\\n' | nl -n rz; printf 'a\\n' | nl -n rn",
+    "1     \ta\n000001\ta\n     1\ta\n",
+    "",
+    0
+);
+expect_output!(
+    nl_width_and_separator,
+    "printf 'a\\n\\nb\\n' | nl -w 3 -s ': '",
+    "  1: a\n     \n  2: b\n",
+    "",
+    0
+);
+expect_output!(
+    nl_ends_an_unterminated_line_and_numbers_across_files,
+    "printf 'x\\n' > /tmp/n1; printf 'a\\nb' | nl /tmp/n1 - /tmp/n1",
+    "     1\tx\n     2\ta\n     3\tb\n     4\tx\n",
+    "",
+    0
+);
+shell_test!(
+    nl_rejects_an_unknown_style,
+    "echo a | nl -b x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    nl_reports_each_missing_file_and_continues,
+    "printf 'x\\n' > /tmp/n1; nl /tmp/nope /tmp/nope2 /tmp/n1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "     1\tx\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    nl_second_dash_reads_nothing,
+    "printf 'x\\n' > /tmp/n1; printf 'a\\nb\\n' | nl - - /tmp/n1",
+    "     1\ta\n     2\tb\n     3\tx\n",
+    "",
+    0
+);
+shell_test!(
+    nl_rejects_a_width_too_large_to_format,
+    "echo a | nl -w 65536; echo $?; echo a | nl -w 100000000000; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n");
+        assert_eq!(out.stderr.lines().count(), 2, "stderr={:?}", out.stderr);
+    }
+);
+expect_status!(nl_short_h_is_not_help, "echo a | nl -h a", 1);
+
 // ── rev ─────────────────────────────────────────────────────────────
 
 expect_output!(
@@ -15265,5 +15342,83 @@ shell_test!(
     |_shell: &mut Shell, out: strands_shell::Output| {
         assert_eq!(out.stdout, "done\n");
         assert_eq!(out.stderr, "");
+    }
+);
+
+// ── comm ────────────────────────────────────────────────────────────
+
+const COMM_FILES: &str = "printf 'a\\nb\\nd\\n' > /tmp/c1; printf 'b\\nc\\nd\\ne\\n' > /tmp/c2; ";
+
+shell_test!(
+    comm_three_columns,
+    &format!("{COMM_FILES}comm /tmp/c1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n\t\tb\n\tc\n\t\td\n\te\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_suppresses_columns,
+    &format!(
+        "{COMM_FILES}comm -12 /tmp/c1 /tmp/c2; echo -; comm -3 /tmp/c1 /tmp/c2; echo -; comm -1 /tmp/c1 /tmp/c2"
+    ),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "b\nd\n-\na\n\tc\n\te\n-\n\tb\nc\n\td\ne\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_output_delimiter_and_stdin,
+    &format!("{COMM_FILES}comm --output-delimiter=, - /tmp/c2 < /tmp/c1"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n,,b\n,c\n,,d\n,e\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_warns_about_unsorted_input_and_fails,
+    &format!("{COMM_FILES}printf 'b\\na\\n' > /tmp/u1; comm /tmp/u1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tb\na\n\tc\n\td\n\te\n");
+        assert_eq!(
+            out.stderr,
+            "comm: file 1 is not in sorted order\ncomm: input is not in sorted order\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    comm_check_order_stops_at_the_first_unsorted_line,
+    &format!("{COMM_FILES}printf 'x\\nc\\n' > /tmp/u2; comm --check-order /tmp/c1 /tmp/u2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\nb\nd\n\tx\n");
+        assert_eq!(out.stderr, "comm: file 2 is not in sorted order\n");
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    comm_nocheck_order_ignores_unsorted_input,
+    &format!("{COMM_FILES}printf 'b\\na\\n' > /tmp/u1; comm --nocheck-order /tmp/u1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tb\na\n\tc\n\td\n\te\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }
+);
+expect_status!(comm_needs_two_files, "comm /tmp/c1", 1);
+shell_test!(
+    comm_unsorted_but_fully_paired_input_is_silent,
+    "printf 'c\\nb\\na\\n' > /tmp/u3; comm /tmp/u3 /tmp/u3",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tc\n\t\tb\n\t\ta\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_empty_output_delimiter_is_nul,
+    &format!("{COMM_FILES}comm --output-delimiter= /tmp/c1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n\0\0b\n\0c\n\0\0d\n\0e\n");
     }
 );

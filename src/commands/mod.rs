@@ -3,6 +3,7 @@ mod basename;
 mod cat;
 mod checksum;
 mod chmod;
+mod comm;
 mod cp;
 mod curl;
 mod cut;
@@ -22,6 +23,7 @@ mod md5sum;
 mod mkdir;
 mod mktemp;
 mod mv;
+mod nl;
 mod paste;
 mod pwd;
 mod readlink;
@@ -85,6 +87,7 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "basename" => |os, args| Box::pin(basename::cmd_basename(os, args)),
             "cat" => |os, args| Box::pin(cat::cmd_cat(os, args)),
             "chmod" => |os, args| Box::pin(chmod::cmd_chmod(os, args)),
+            "comm" => |os, args| Box::pin(comm::cmd_comm(os, args)),
             "cp" => |os, args| Box::pin(cp::cmd_cp(os, args)),
             "curl" => |os, args| Box::pin(curl::cmd_curl(os, args)),
             "cut" => |os, args| Box::pin(cut::cmd_cut(os, args)),
@@ -104,6 +107,7 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "mkdir" => |os, args| Box::pin(mkdir::cmd_mkdir(os, args)),
             "mktemp" => |os, args| Box::pin(mktemp::cmd_mktemp(os, args)),
             "mv" => |os, args| Box::pin(mv::cmd_mv(os, args)),
+            "nl" => |os, args| Box::pin(nl::cmd_nl(os, args)),
             "paste" => |os, args| Box::pin(paste::cmd_paste(os, args)),
             "pwd" => |os, args| Box::pin(pwd::cmd_pwd(os, args)),
             "readlink" => |os, args| Box::pin(readlink::cmd_readlink(os, args)),

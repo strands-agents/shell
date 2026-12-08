@@ -19,6 +19,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `cat` | Copy file contents to standard output. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cat.html) | **Deviations**<br>Treats a `-` operand as a filename instead of reading standard input. [Test](../tests/differential/cases/cat_multiple_files.sh) |
 | `cd` | Change the working directory. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cd.html) |  |
 | `chmod` | Change file permission bits. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/chmod.html) |  |
+| `comm` | Compare two sorted files line by line. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/comm.html) for `-1`, `-2`, `-3`.<br>[GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) for `--check-order`, `--nocheck-order`, `--output-delimiter`. | **Deviations**<br>`--total` and `-z` are not supported. A repeated `--output-delimiter` uses the last value instead of failing with `multiple output delimiters specified`. |
 | `command` | Look up or invoke a command. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/command.html) |  |
 | `continue` | Begin the next loop iteration. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_18) |  |
 | `cp` | Copy files or directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cp.html) |  |
@@ -50,6 +51,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `mkdir` | Create directories. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mkdir.html) |  |
 | `mktemp` | Create a temporary file or directory. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
 | `mv` | Move or rename a file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mv.html) |  |
+| `nl` | Number lines of files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html) for `-b`, `-n`, `-w`, `-s`. | **Deviations**<br>Lines of `\:`, `\:\:` or `\:\:\:` are numbered as body lines instead of starting a new section.<br>`-b pBRE` and the options `-d`, `-f`, `-h`, `-i`, `-l`, `-p`, `-v` are not supported. |
 | `paste` | Merge corresponding or subsequent lines of files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/paste.html) | **Deviations**<br>With `-s`, a missing input file stops the command before it prints any output, so readable files on either side of it print nothing. |
 | `printf` | Format and print arguments. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html) |  |
 | `pwd` | Print the working directory. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pwd.html) |  |
