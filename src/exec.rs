@@ -3774,7 +3774,7 @@ fn give_stdin(proc: &mut Process, stdin: Option<TakenFd>) {
 fn restore_env(proc: &mut Process, saved: Vec<(String, (Option<String>, bool))>) {
     for (key, (value, exported)) in saved.into_iter().rev() {
         match value {
-            Some(value) => proc.set_env(&key, value),
+            Some(value) => proc.set_plain_env(&key, &value),
             None => proc.unset_env(&key),
         };
         proc.set_exported(&key, exported);
@@ -4005,14 +4005,13 @@ async fn run_pipeline(
             // it would save the temporary value as the one to restore when the function returns.
             let mut saved_env = Vec::new();
             if !is_special(&name) && name != "local" {
-                // `RANDOM=` is skipped: assigning it reseeds the shell's generator, which
-                // restoring the old value can't undo.
-                for (k, v) in expanded_env[0].iter().filter(|(k, _)| k != "RANDOM") {
+                // A plain set, so `RANDOM=` passes through instead of reseeding the shell.
+                for (k, v) in &expanded_env[0] {
                     let prev = (
                         shell_proc.get_env(k).map(str::to_string),
                         shell_proc.is_exported(k),
                     );
-                    if shell_proc.set_env(k, v) {
+                    if shell_proc.set_plain_env(k, v) {
                         shell_proc.set_exported(k, true);
                         saved_env.push((k.clone(), prev));
                     }
@@ -4240,10 +4239,11 @@ async fn run_pipeline(
     let (stdin_back, mut stdin_returned) = tokio::sync::oneshot::channel();
     let mut stdin_back = (!redirects_stdin).then_some(stdin_back);
 
-    // Apply per-command env prefixes, which the command sees exported
+    // Apply per-command env prefixes, which the command sees exported. A plain set, so
+    // `RANDOM=` reaches the command as a value rather than seeding the stage.
     for (i, env) in expanded_env.iter().enumerate() {
         for (k, v) in env {
-            procs[i].set_env(k, v);
+            procs[i].set_plain_env(k, v);
             procs[i].set_exported(k, true);
         }
     }

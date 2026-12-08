@@ -975,6 +975,17 @@ impl Process {
         true
     }
 
+    /// Like [`Self::set_env`], but `RANDOM` is stored as a plain value instead of
+    /// seeding the generator, as for a builtin's prefix assignment.
+    pub(crate) fn set_plain_env(&mut self, key: &str, value: &str) -> bool {
+        if self.readonly_vars.contains(key) {
+            self.err_msg(&format!("strands-shell: {key}: readonly variable"));
+            return false;
+        }
+        Arc::make_mut(&mut self.env).insert(key.to_string(), value.to_string());
+        true
+    }
+
     /// The next value of `$RANDOM`, from 0 to 32767.
     pub(crate) fn next_random(&self) -> u32 {
         let mut random = RandomGen::unpack(self.random.load(Ordering::Relaxed));
