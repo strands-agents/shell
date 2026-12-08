@@ -894,7 +894,9 @@ impl Kernel for VfsKernel {
                     if let Some(ref param) = cred.param {
                         return vec![(
                             "__query_param__".into(),
-                            format!("{}={}", param, cred.api_key),
+                            url::form_urlencoded::Serializer::new(String::new())
+                                .append_pair(param, &cred.api_key)
+                                .finish(),
                         )];
                     }
                 }
