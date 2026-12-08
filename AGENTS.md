@@ -119,9 +119,9 @@ Make the smallest reasonable change. Prefer simple, clean solutions over clever 
 
 Strands Shell is an **in-process mediation layer**: the `Kernel` boundary is the whole product. Treat changes to the following as security-critical and preserve their guarantees:
 
-- **`src/commands/curl.rs` and HTTP request handling** — preserve URL checks for `curl`/`http_request` and `SafeResolver` address filtering on direct native connections. Follow the [security policy for proxied requests](SECURITY.md#trusted-http-proxies).
+- **`src/commands/curl.rs` and HTTP request handling** — preserve URL checks for `curl`/`http_request` and `SafeResolver` filtering for hostnames the native client resolves, including proxy hostnames. Follow the [security policy for proxied requests](SECURITY.md#trusted-http-proxies).
 - **`src/vfs_kernel.rs`** (incl. `SafeResolver` and bind-path mediation) — file access must stay confined to explicitly bound paths; `readonly` and `direct`/`copy` semantics must hold.
-- **Credential handling** — credentials are injected by URL prefix at request time and must not leak across redirects or to non-allowlisted hosts.
+- **Credential handling** — inject credentials only for the configured URL prefix. Never forward them on a redirect.
 
 A bypass of filesystem mediation, SSRF protection, or credential injection is a **security issue**, not a normal bug. If you find or risk one, follow [SECURITY.md](./SECURITY.md) — do not open a public issue, and never weaken these controls to make a test pass.
 

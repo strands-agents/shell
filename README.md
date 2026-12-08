@@ -35,14 +35,14 @@
 
 Agents run shell commands in tight loops: Install deps, run tests, grep for errors, iterate. Those loops need speed and isolation. 
 
-Strands Shell is a Bourne-compatible shell that runs in-process. `grep`, `sed`, `jq`, `curl`, `find`, 50+ commands and it does this without fork, exec, syscalls, or cold starts. You declare what the agent can reach (files, URLs, credentials) and everything else doesn't exist to the agent.
+Strands Shell is a Bourne-compatible shell that runs in-process. `grep`, `sed`, `jq`, `curl`, `find`, 50+ commands and it does this without fork, exec, syscalls, or cold starts. You choose which host files to expose and which URLs receive credentials. The default native kernel permits public destinations and restricts access to private networks.
 
 | | Docker | Cloud sandbox | Strands Shell |
 |---|---|---|---|
 | **Cold start** | ~200ms | ~1s (network) | <1ms |
 | **Isolation** | Container namespace | MicroVM | In-process VFS |
-| **Network** | iptables / sidecar | Platform policy | URL allowlist + SSRF guard |
-| **Secrets** | Env vars (agent can read them) | Platform-specific | Injected per-request, agent never sees them |
+| **Network** | iptables / sidecar | Platform policy | URL checks and address filtering |
+| **Secrets** | Env vars (agent can read them) | Platform-specific | Kernel injects credentials into matching requests |
 | **Setup** | Docker daemon | API key + network | `pip install strands-shell` |
 | **Platforms** | Linux | Cloud-only | macOS, Linux, WASM |
 
@@ -225,8 +225,8 @@ If you declare `[[mcp]]` servers in your TOML config, they show up as Lua module
 **What the default Kernel controls**
 
 - Files: only bound paths exist, everything else is hidden.
-- Network: On direct native connections, `curl` allows public destinations and blocks private addresses by default. If your host uses a [trusted HTTP proxy](SECURITY.md#trusted-http-proxies), configure it to check the addresses it resolves.
-- Secrets: the Kernel injects credentials per-URL at request time, ensuring the agent never holds them. The Kernel never re-injects on redirects, even back to the same host.
+- Network: The native kernel checks the requested URL and, by default, blocks private addresses when it resolves a destination or proxy hostname. Configure a [trusted HTTP proxy](SECURITY.md#trusted-http-proxies) to check the destination addresses it resolves.
+- Secrets: The kernel adds credentials to matching requests without putting them in the agent's environment. It never re-injects them on redirects, even back to the same host.
 - Syscalls: there are none; no `fork`, no `exec` because the shell is pure userspace.
 
 If you bypass any of these, report it. See [SECURITY.md](SECURITY.md).
