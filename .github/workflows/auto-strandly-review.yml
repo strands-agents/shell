@@ -121,6 +121,9 @@ jobs:
             evidence-based guidance: inspect the diff as source, cite affected lines,
             explain the impact, and distinguish observed behavior from assumptions.
             Submit findings for the requested commit only while the PR is open and current.
+            Start the summary comment with the line **Assessment**: VERDICT (reviewed at `SHA`),
+            where VERDICT is Approve, Request Changes or Comment and SHA is the first 7
+            characters of the commit you reviewed. The review queue reads that line.
 
   review:
     needs: prepare-review

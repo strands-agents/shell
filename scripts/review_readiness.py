@@ -8,9 +8,17 @@ def automated(author):
         author.get('__typename') == 'Bot' and author.get('login') in ('github-actions', 'github-actions[bot]'))
 
 VERDICT = re.compile(r'^assessment\s*:\s*(.+)', re.I)
-SIGNOFF = re.compile(r'approve(?:d)?(?:\s*\((?:re-review at|reviewed at|review at|head sha:)\s*`?([0-9a-f]{7,40})`?\))?', re.I)
+SIGNOFF = re.compile(r'approve(?:d)?(?:\s*\(([^()]*)\))?', re.I)
+# A reviewed commit inside the sign-off note: in backticks, or after "at", "head" or "sha:".
+CITED = re.compile(r'`([0-9a-f]{7,40})`|\b(?:at|head|sha:?)\s+([0-9a-f]{7,40})\b', re.I)
 BLOCKING = re.compile(r'^(?:\[blocking\]|blocking\s*:|blocker\s*:)', re.I)
 
+
+
+def cited_commit(note):
+    """Return the one commit a sign-off note names, or None if it names none or several."""
+    found = {(quoted or bare).lower() for quoted, bare in CITED.findall(note or '')}
+    return found.pop() if len(found) == 1 else None
 
 def human(author):
     return (author or {}).get('__typename') == 'User' and not automated(author)
@@ -34,7 +42,7 @@ def strandly_evidence(events, head, verify_action=lambda event: False):
             return 'Waiting for Strandly clearance', None
         # An issue comment has no GitHub-attested revision. Require the reviewed
         # commit in its sign-off line and ignore hashes in the rest of the body.
-        cited = signoff[1] if signoff else None
+        cited = cited_commit(signoff[1]) if signoff else None
         if commit and commit != head or cited and not head.startswith(cited.lower()):
             return 'Waiting for Strandly on this commit', None
         if not commit and not cited:
