@@ -303,8 +303,8 @@ impl Vfs {
         let (parent_ino, name) = self.resolve_parent(path)?;
         let inode = Inode::new(InodeData::File(Vec::new()), effective_mode, uid, gid);
         let ino = inode.ino;
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         Ok(ino)
     }
 
@@ -327,8 +327,8 @@ impl Vfs {
             mtime: SystemTime::now(),
             atime: SystemTime::now(),
         };
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         // Increment parent nlink for the ".." entry
         if let Some(p) = self.inodes.get_mut(&parent_ino) {
             p.nlink += 1;
@@ -409,8 +409,8 @@ impl Vfs {
         let (parent_ino, name) = self.resolve_parent(path)?;
         let inode = Inode::new(data, mode, uid, gid);
         let ino = inode.ino;
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         Ok(ino)
     }
 
@@ -852,6 +852,7 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "basename",
             "cat",
             "chmod",
+            "comm",
             "cp",
             "cut",
             "date",
@@ -861,15 +862,20 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "false",
             "grep",
             "head",
+            "hostname",
             "id",
             "jq",
             "ln",
             "ls",
+            "md5sum",
             "mkdir",
             "mktemp",
             "mv",
+            "nl",
+            "paste",
             "pwd",
             "readlink",
+            "rev",
             "rm",
             "rmdir",
             "sed",
