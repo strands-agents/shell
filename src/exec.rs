@@ -633,7 +633,8 @@ fn expand_part_split<'a>(
                     // A quoted expansion is one field even when it comes out empty.
                     segments.last_mut().unwrap().push("", false, false);
                 }
-                if uses_alternate_word(proc, name, op, *colon) {
+                let val = resolve_var(proc, name);
+                if uses_alternate_word(val.as_deref(), op, *colon) {
                     for p in word {
                         if !quoted && let WordPart::Literal(s) = p {
                             // Unquoted, the word's own text is split like an expansion.
@@ -643,7 +644,7 @@ fn expand_part_split<'a>(
                         }
                     }
                 } else if op == "-"
-                    && let Some(v) = resolve_var(proc, name)
+                    && let Some(v) = val
                 {
                     segments.last_mut().unwrap().push(&v, !quoted, false);
                 }
@@ -680,8 +681,8 @@ fn expand_part_split<'a>(
 }
 
 /// Whether `${name-word}` or `${name+word}` expands to `word` rather than to the value.
-fn uses_alternate_word(proc: &Process, name: &str, op: &str, colon: bool) -> bool {
-    let is_unset_or_null = match resolve_var(proc, name) {
+fn uses_alternate_word(val: Option<&str>, op: &str, colon: bool) -> bool {
+    let is_unset_or_null = match val {
         None => true,
         Some(v) => colon && v.is_empty(),
     };
@@ -989,9 +990,7 @@ impl<'a> ArithParser<'a> {
 
     /// Resolve a variable name to its integer value.
     fn var_val(&self, name: &str) -> i64 {
-        self.proc
-            .env
-            .get(name)
+        resolve_var(self.proc, name)
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     }
@@ -1430,6 +1429,7 @@ fn resolve_var(proc: &Process, name: &str) -> Option<String> {
         "$" => Some(proc.pid.to_string()),
         "!" => proc.last_bg_pid.map(|p| p.to_string()),
         "#" => Some(proc.args.len().to_string()),
+        "RANDOM" => Some(proc.next_random().to_string()),
         "-" => {
             let mut flags = String::new();
             if proc.opt_errexit {
@@ -1476,7 +1476,7 @@ fn check_nounset(proc: &mut Process, name: &str) -> bool {
     }
     // Special variables never trigger nounset
     match name {
-        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" => return false,
+        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" | "RANDOM" => return false,
         n if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => return false,
         _ => {}
     }
@@ -3774,7 +3774,7 @@ fn give_stdin(proc: &mut Process, stdin: Option<TakenFd>) {
 fn restore_env(proc: &mut Process, saved: Vec<(String, (Option<String>, bool))>) {
     for (key, (value, exported)) in saved.into_iter().rev() {
         match value {
-            Some(value) => proc.set_env(&key, value),
+            Some(value) => proc.set_plain_env(&key, &value),
             None => proc.unset_env(&key),
         };
         proc.set_exported(&key, exported);
@@ -4005,12 +4005,13 @@ async fn run_pipeline(
             // it would save the temporary value as the one to restore when the function returns.
             let mut saved_env = Vec::new();
             if !is_special(&name) && name != "local" {
+                // A plain set, so `RANDOM=` passes through instead of reseeding the shell.
                 for (k, v) in &expanded_env[0] {
                     let prev = (
                         shell_proc.get_env(k).map(str::to_string),
                         shell_proc.is_exported(k),
                     );
-                    if shell_proc.set_env(k, v) {
+                    if shell_proc.set_plain_env(k, v) {
                         shell_proc.set_exported(k, true);
                         saved_env.push((k.clone(), prev));
                     }
@@ -4238,10 +4239,11 @@ async fn run_pipeline(
     let (stdin_back, mut stdin_returned) = tokio::sync::oneshot::channel();
     let mut stdin_back = (!redirects_stdin).then_some(stdin_back);
 
-    // Apply per-command env prefixes, which the command sees exported
+    // Apply per-command env prefixes, which the command sees exported. A plain set, so
+    // `RANDOM=` reaches the command as a value rather than seeding the stage.
     for (i, env) in expanded_env.iter().enumerate() {
         for (k, v) in env {
-            procs[i].set_env(k, v);
+            procs[i].set_plain_env(k, v);
             procs[i].set_exported(k, true);
         }
     }
