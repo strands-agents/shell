@@ -212,6 +212,8 @@ struct PrefixScope {
     saved: HashMap<String, (Option<String>, bool)>,
     /// For a function call, the names `export` or `readonly` kept, which its caller keeps too.
     kept: Option<Vec<String>>,
+    /// How many local scopes existed when the prefix assignment started.
+    locals: usize,
 }
 
 /// Per-process state. Each shell/subshell gets its own.
@@ -1021,7 +1023,12 @@ impl Process {
             }
         }
         let kept = function.then(Vec::new);
-        self.prefix_scopes.push(PrefixScope { saved, kept });
+        let locals = self.local_scopes.len();
+        self.prefix_scopes.push(PrefixScope {
+            saved,
+            kept,
+            locals,
+        });
     }
 
     /// Put back the variables the innermost prefix assignments replaced.
@@ -1045,14 +1052,11 @@ impl Process {
     /// Keep `key`'s current value when the innermost prefix assignment to it ends, as bash
     /// does once `export` or `readonly` names it.
     pub(crate) fn keep_prefix_value(&mut self, key: &str) {
-        let local = self
-            .local_scopes
-            .last()
-            .is_some_and(|s| s.contains_key(key));
         let mut scopes = self.prefix_scopes.iter_mut().rev();
         if let Some(scope) = scopes.find(|s| s.saved.contains_key(key)) {
-            // A local shadows the function's prefix value, so `export` applies to the local.
-            if local && scope.kept.is_some() {
+            // A local declared during the call shadows its prefix value.
+            let inner = &self.local_scopes[scope.locals.min(self.local_scopes.len())..];
+            if scope.kept.is_some() && inner.iter().any(|s| s.contains_key(key)) {
                 return;
             }
             scope.saved.remove(key);

@@ -137,6 +137,13 @@ fn exporting_a_local_does_not_keep_the_prefix_value() {
         "g() { local Y=l; Y=b builtin export Y; echo \"in=$Y\"; }; Y=tmp g; echo \"Y=$Y\"",
     );
     assert_eq!(out.stdout, "in=b\nY=\n");
+    let out = run_in(
+        &mut shell,
+        "f() { export X=new; }; g() { local X; f; }; X=tmp g; echo \"X=${X-unset}\"; env | grep '^X='",
+    );
+    assert_eq!(out.stdout, "X=unset\n");
+    let out = run_in(&mut shell, "echo \"X=${X-unset}\"; env | grep '^X='");
+    assert_eq!(out.stdout, "X=unset\n");
 }
 
 #[test]
