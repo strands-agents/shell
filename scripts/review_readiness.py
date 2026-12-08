@@ -38,11 +38,14 @@ def strandly_evidence(events, head, verify_action=lambda event: False):
             return 'Waiting for Strandly', None
         heading = verdict[1].split('. ', 1)[0].rstrip('.!') if verdict else ''
         signoff = SIGNOFF.fullmatch(heading)
-        if state == 'CHANGES_REQUESTED' or (verdict and not signoff):
+        # A note in parentheses is a sign-off only when it names one commit, so
+        # a conditional approval such as "Approve (once CI passes)" waits.
+        note = signoff[1] if signoff else None
+        cited = cited_commit(note)
+        if state == 'CHANGES_REQUESTED' or (verdict and not signoff) or (note is not None and not cited):
             return 'Waiting for Strandly clearance', None
         # An issue comment has no GitHub-attested revision. Require the reviewed
         # commit in its sign-off line and ignore hashes in the rest of the body.
-        cited = cited_commit(signoff[1]) if signoff else None
         if commit and commit != head or cited and not head.startswith(cited.lower()):
             return 'Waiting for Strandly on this commit', None
         if not commit and not cited:

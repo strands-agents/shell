@@ -24,22 +24,33 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertTrue(strandly_evidence([dict(comment, author={'login': 'github-actions', '__typename': 'User'})], head)[0])
 
     def test_an_approval_clears_the_gate_however_it_cites_the_current_commit(self):
-        # Sign-off lines the reviewer posted on Shell pull requests.
+        # Sign-off lines the reviewer posted on Shell pull requests, as an issue
+        # comment (no attested commit) and as a formal review of the head commit.
         head = 'd4006626609f12509da4e093ca78dfc27123138e'
         comment = {'author': {'login': 'github-actions', '__typename': 'Bot'}}
-        verified = lambda event: True
-        for heading in ('Approve (reviewed head `d400662`)', 'Approve (head `d400662`, unchanged)',
-                        'Approve (reviewed at `d400662`)', 'Approve (head sha: d400662)'):
-            event = dict(comment, body=f'**Assessment**: {heading}\n\nSummary.')
-            self.assertEqual(strandly_evidence([event], head, verified)[0], '', heading)
-        for heading in ('Approve (one policy question for maintainers, not blocking on code)',
-                        'Approve (head `d400662`, was `7965393`)', 'Approve (reviewed head `7965393`)'):
-            event = dict(comment, body=f'**Assessment**: {heading}')
-            self.assertEqual(strandly_evidence([event], head, verified)[0],
-                             'Waiting for Strandly on this commit', heading)
-        for heading in ('Request Changes (reviewed head `d400662`)', 'Comment'):
-            event = dict(comment, body=f'**Assessment**: {heading}')
-            self.assertEqual(strandly_evidence([event], head, verified)[0], 'Waiting for Strandly clearance', heading)
+        review = {'author': {'login': 'strandly-the-agent'}, 'state': 'APPROVED', 'commit': {'oid': head}}
+        expected = {
+            'Approve (reviewed head `d400662`)': ('', ''),
+            'Approve (head `d400662`, unchanged)': ('', ''),
+            'Approve (reviewed at `d400662`)': ('', ''),
+            'Approve (head sha: d400662)': ('', ''),
+            'Approve': ('Waiting for Strandly on this commit', ''),
+            'Approve (reviewed head `7965393`)': ('Waiting for Strandly on this commit',) * 2,
+            'Approve (one policy question for maintainers, not blocking on code)': ('Waiting for Strandly clearance',) * 2,
+            'Approve (once CI passes)': ('Waiting for Strandly clearance',) * 2,
+            'Approve (head `d400662`, was `7965393`)': ('Waiting for Strandly clearance',) * 2,
+            'Comment': ('Waiting for Strandly clearance',) * 2,
+        }
+        for heading, (as_comment, as_review) in expected.items():
+            body = f'**Assessment**: {heading}\n\nSummary.'
+            with self.subTest(heading=heading, event='comment'):
+                self.assertEqual(strandly_evidence([dict(comment, body=body)], head, lambda event: True)[0], as_comment)
+            with self.subTest(heading=heading, event='review'):
+                self.assertEqual(strandly_evidence([dict(review, body=body)], head)[0], as_review)
+        with self.subTest(heading='Request Changes (reviewed head `d400662`)'):
+            body = '**Assessment**: Request Changes (reviewed head `d400662`)'
+            self.assertEqual(strandly_evidence([dict(comment, body=body)], head, lambda event: True)[0],
+                             'Waiting for Strandly clearance')
 
     def test_only_unresolved_explicit_human_blockers_hold_an_approved_revision(self):
         event = {'author': {'login': 'strandly-the-agent'}, 'state': 'APPROVED', 'commit': {'oid': 'current'}}
