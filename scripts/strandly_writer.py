@@ -1,5 +1,6 @@
 """Publish authorized Strandly-Box requests using this repository's Actions token."""
 
+import argparse
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -21,6 +22,11 @@ PR_TITLE_TYPES = ('feat', 'fix', 'docs', 'refactor', 'perf', 'test', 'build', 'c
 PR_TITLE = re.compile(
     rf"(?:{'|'.join(PR_TITLE_TYPES)})"
     r'(?:\([^()\r\n]+\))?!?: [a-z].+'
+)
+
+MODEL_BUDGET_SECONDS = 600
+MODEL_TIMEOUT_MESSAGE = (
+    'Strandly-Box timed out preparing the proposal. Send a new mention to retry.'
 )
 
 
@@ -47,7 +53,7 @@ def api(repo, path, payload=None, method=None):
         return json.load(response)
 
 
-def broker(op, **args):
+def broker(op, *, call_timeout=None, **args):
     with tempfile.TemporaryDirectory() as tmp:
         event, result = Path(tmp) / 'event', Path(tmp) / 'result'
         event.write_text(json.dumps(dict(op=op, **args)))
@@ -65,10 +71,27 @@ def broker(op, **args):
                 str(result),
             ],
             capture_output=True,
+            timeout=call_timeout,
         )
-        if call.returncode or json.loads(call.stdout).get('FunctionError'):
+        if call.returncode:
             raise RuntimeError('Factory write broker failed')
-        return json.loads(result.read_text())
+        try:
+            if json.loads(call.stdout).get('FunctionError'):
+                raise RuntimeError('Factory write broker failed')
+            return json.loads(result.read_text())
+        except json.JSONDecodeError as exc:
+            raise RuntimeError('Factory write broker returned invalid JSON') from exc
+
+
+def validate_title(title, *, conventional):
+    if (
+        not isinstance(title, str)
+        or not 0 < len(title) <= 240
+        or not title.strip()
+        or not title.isprintable()
+        or (conventional and not PR_TITLE.fullmatch(title))
+    ):
+        raise ValueError('Invalid pull request title')
 
 
 def valid_plan(plan, action):
@@ -80,13 +103,9 @@ def valid_plan(plan, action):
         ):
             raise ValueError('The agent returned an invalid comment')
         return
-    if (
-        not isinstance(plan, dict)
-        or not isinstance(plan.get('title'), str)
-        or not 0 < len(plan['title'].strip()) <= 240
-        or not plan['title'].isprintable()
-    ):
-        raise ValueError('Invalid pull request title')
+    validate_title(
+        plan.get('title') if isinstance(plan, dict) else None, conventional=action == 'pr'
+    )
     if not isinstance(plan.get('body'), str) or len(plan['body']) > 55000:
         raise ValueError('Invalid pull request body')
     files = plan.get('files', {})
@@ -152,11 +171,23 @@ def comment(repo, number, text, marker):
 
 
 def generate(request, revision, claim):
-    start = broker('prepare', **claim, revision=revision)
+    deadline = time.monotonic() + MODEL_BUDGET_SECONDS
+
+    def invoke(op, **args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(MODEL_TIMEOUT_MESSAGE)
+        try:
+            return broker(op, **claim, **args, call_timeout=remaining)
+        except subprocess.TimeoutExpired as exc:
+            # This is the local proposal deadline, distinct from an AWS service error.
+            raise ValueError(MODEL_TIMEOUT_MESSAGE) from exc
+
+    start = invoke('prepare', revision=revision)
     if start.get('status') != 'accepted' or not start.get('taskId'):
         raise RuntimeError('Strandly-Box did not accept the task')
-    for _ in range(120):
-        result = broker('poll', **claim, task_id=start['taskId'])
+    while True:
+        result = invoke('poll', task_id=start['taskId'])
         if result.get('status') == 'completed':
             text = (result.get('lastTurnResult') or result.get('result') or '').strip()
             fenced = re.fullmatch(r'```(?:json)?\s*\n(.*)\n```', text, re.S)
@@ -166,9 +197,8 @@ def generate(request, revision, claim):
         if result.get('status') in {'failed', 'cancelled'}:
             raise ValueError('Strandly-Box could not finish the proposal. Send a new mention to retry.')
         if result.get('status') != 'running':
-            break
-        time.sleep(5)
-    raise RuntimeError('Strandly-Box did not return a complete proposal')
+            raise RuntimeError('Unexpected Strandly-Box task status')
+        time.sleep(min(5, max(0, deadline - time.monotonic())))
 
 
 def authorized(request, claim):
@@ -268,6 +298,8 @@ def publish(r):
         credit = 'Edit ' + credit[0].lower() + credit[1:]
     record = r.get('record') or prepare_record(r, claim, marker, credit)
     authorized(r, claim)
+    if action == 'pr':
+        validate_title(record.get('title'), conventional=True)
     if action == 'comment':
         url = comment(repo, number, credit + '\n\n' + record['body'], marker)
     else:
@@ -277,8 +309,8 @@ def publish(r):
                 url = pr['html_url']
             elif (pr['title'], pr['body'] or '') == (record['previous_title'], record['previous_body']):
                 # GitHub does not run pr-title.yml for a title edited with GITHUB_TOKEN.
-                if pr['title'] != record['title'] and not PR_TITLE.fullmatch(record['title']):
-                    raise ValueError('Invalid pull request title')
+                if pr['title'] != record['title']:
+                    validate_title(record['title'], conventional=True)
                 url = api(
                     repo,
                     f'/pulls/{number}',
@@ -339,6 +371,7 @@ def publish(r):
 
 
 PUBLIC_ERRORS = {
+    MODEL_TIMEOUT_MESSAGE,
     'Code updates require an open Strandly-Box branch',
     'The target PR has closed',
     'The pull request changed during preparation',
@@ -358,42 +391,47 @@ def deliver_receipt(repo, r, claim):
     broker('delivered', **claim)
 
 
-def main():
+def main(enqueue_only=False):
     repo = os.environ['GITHUB_REPOSITORY']
     if repo not in PREFIX or os.environ['GITHUB_REF'] != 'refs/heads/main':
         raise ValueError('A trusted default branch is required')
-    if os.environ['GITHUB_EVENT_NAME'] in ('issues', 'issue_comment'):
+    if enqueue_only:
+        if os.environ['GITHUB_EVENT_NAME'] not in ('issues', 'issue_comment'):
+            raise ValueError('A GitHub issue or comment event is required')
         event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
         minimal = {
             k: event[k] for k in ('action', 'sender', 'repository', 'issue', 'comment') if k in event
         }
         result = broker('github', event=minimal)
-        if result['status'] not in ('queued', 'duplicate'):
-            return
-    for _ in range(3):
-        result = broker('claim')
-        if result['status'] != 'authorized':
-            break
-        r = result['request']
-        claim = {key: r[key] for key in ('request_id', 'lease')}
-        if 'receipt' in r:
-            deliver_receipt(repo, r, claim)
-            continue
-        try:
-            publish(r)
-        except PermissionError:
-            # The broker has already closed a revoked request.
-            continue
-        except (ValueError, HTTPError) as exc:
-            if isinstance(exc, HTTPError) and exc.code not in (404, 422):
-                raise
-            reason = 'The target or proposed change was invalid. Check the target PR and retry with a new mention.'
-            if type(exc) is ValueError and str(exc) in PUBLIC_ERRORS:
-                reason = str(exc)
-            receipt = broker('failed', **claim, reason=reason)
-            if receipt.get('status') == 'pending':
-                deliver_receipt(repo, dict(r, receipt=receipt['receipt']), claim)
+        queued = 'yes' if result['status'] == 'queued' else 'no'
+        with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
+            output.write(f'queued={queued}\n')
+        return
+    result = broker('claim')
+    if result['status'] != 'authorized':
+        return
+    r = result['request']
+    claim = {key: r[key] for key in ('request_id', 'lease')}
+    if 'receipt' in r:
+        deliver_receipt(repo, r, claim)
+        return
+    try:
+        publish(r)
+    except PermissionError:
+        # The broker has already closed a revoked request.
+        return
+    except (ValueError, HTTPError) as exc:
+        if isinstance(exc, HTTPError) and exc.code not in (404, 422):
+            raise
+        reason = 'The target or proposed change was invalid. Check the target PR and retry with a new mention.'
+        if type(exc) is ValueError and str(exc) in PUBLIC_ERRORS:
+            reason = str(exc)
+        receipt = broker('failed', **claim, reason=reason)
+        if receipt.get('status') == 'pending':
+            deliver_receipt(repo, dict(r, receipt=receipt['receipt']), claim)
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--enqueue-only', action='store_true')
+    main(parser.parse_args().enqueue_only)

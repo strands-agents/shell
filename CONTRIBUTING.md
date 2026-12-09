@@ -226,11 +226,13 @@ Changes to the queue workflow run a read-only preview. To preview locally with a
 
 After an administrator enables Strandly-Box writes for a repository, members of the Box maintainers team can request changes there. The Factory service verifies team membership when the request arrives and again before GitHub Actions publishes the change.
 
-In Slack, use a linked maintainer account and select the **Strandly-Box** mention in the team's configured channel. For example, send `@Strandly-Box shell pr fix the broken link in the contributor guide`. The agent replies to that thread with the pull request link after the next scheduled review queue run.
+In Slack, use a linked maintainer account and select the **Strandly-Box** mention in the team's configured channel. For example, send `@Strandly-Box shell pr fix the broken link in the contributor guide`. The agent replies to that thread with the pull request link when the scheduled review queue processes the request.
 
 To publish an answer on a pull request, ask a question in Slack. For example, `@Strandly-Box shell ask #123 which tests cover this change?` posts Strandly-Box’s answer on pull request #123. To post your own words on a Box pull request, use `@Strandly-Box box comment #123 TEXT`.
 
-On GitHub, start the body of a new issue or a new conversation comment with `@Strandly-Box`. On an issue, describe the change to open a pull request. On a pull request, ask a question for a comment, use `edit` to revise the title or description, or use `update` to change code on an agent-created branch. For example, `@Strandly-Box edit explain which test covers the fix` requests an edit to the current pull request description. GitHub Actions publishes the result with the verified requester's login and credits Strandly-Box.
+On GitHub, start the body of a new issue or a new conversation comment with `@Strandly-Box`. On an issue, describe the change to open a pull request. On a pull request, ask a question to get a public answer. Every publication credits the verified requester and Strandly-Box.
+
+A Box maintainer can use `edit` to replace the public title and description of any open pull request in this repository, including one opened by another contributor. For example, `@Strandly-Box edit explain which test covers the fix` asks the agent to revise the description. Use `update` to change code on a branch that Strandly-Box created.
 
 Strandly-Box opens draft pull requests and returns its pull requests to draft when it pushes further changes. Inspect the changes, select **Approve workflows to run** when GitHub offers it, and mark the pull request ready for review. This starts the repository's usual review workflows. Maintainers review and merge through the normal process. See [how GitHub starts checks for Actions-created pull requests](https://docs.github.com/en/actions/concepts/security/github_token).
 

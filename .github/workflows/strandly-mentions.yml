@@ -6,18 +6,31 @@ on:
     types: [created]
 permissions: {}
 jobs:
-  strandly-writes:
+  admit:
     if: >-
       github.repository == 'strands-agents/shell' && github.ref == 'refs/heads/main' &&
       vars.STRANDLY_WRITE_ENABLED == 'true' &&
       ((github.event_name == 'issues' && startsWith(github.event.issue.body, '@strandly-box')) ||
        (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '@strandly-box')) )
     permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/strandly-admit.yml
+    secrets:
+      role: ${{ secrets.STRANDLY_ADMISSION_ROLE }}
+      broker: ${{ secrets.STRANDLY_ADMISSION_BROKER }}
+
+  strandly-writes:
+    needs: admit
+    if: needs.admit.outputs.queued == 'yes'
+    permissions:
       contents: write
       issues: write
       pull-requests: write
       id-token: write
     uses: ./.github/workflows/strandly-writer.yml
+    with:
+      mention_queued: ${{ needs.admit.outputs.queued == 'yes' }}
     secrets:
       role: ${{ secrets.STRANDLY_WRITE_ROLE }}
       broker: ${{ secrets.STRANDLY_WRITE_BROKER }}

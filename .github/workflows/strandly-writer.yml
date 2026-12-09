@@ -1,6 +1,11 @@
 name: Publish Strandly-Box changes
 on:
   workflow_call:
+    inputs:
+      mention_queued:
+        description: The admission workflow accepted a new maintainer request.
+        type: boolean
+        default: false
     secrets:
       role:
         required: true
@@ -12,7 +17,11 @@ jobs:
     if: >-
       github.repository == 'strands-agents/shell' && github.ref == 'refs/heads/main' &&
       vars.STRANDLY_WRITE_ENABLED == 'true' &&
-      contains(fromJSON('["issues","issue_comment","schedule","workflow_dispatch"]'), github.event_name)
+      (contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) ||
+       (inputs.mention_queued && contains(fromJSON('["issues","issue_comment"]'), github.event_name)))
+    concurrency:
+      group: strandly-box-publisher
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:

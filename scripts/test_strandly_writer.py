@@ -95,8 +95,14 @@ class WriterTest(unittest.TestCase):
             'a\\b',
         ]:
             with self.subTest(path=path), self.assertRaises(ValueError):
-                writer.valid_plan(dict(title='Docs', body='A change', files={path: 'contents'}), 'pr')
-        writer.valid_plan(dict(title='Docs', body='A change', files={'docs/example.md': 'text'}), 'pr')
+                writer.valid_plan(
+                    dict(title='docs: explain changes', body='A change', files={path: 'contents'}),
+                    'pr',
+                )
+        writer.valid_plan(
+            dict(title='docs: explain changes', body='A change', files={'docs/example.md': 'text'}),
+            'pr',
+        )
 
     def test_create_and_retry_reply_to_origin(self):
         for repo in writer.PREFIX:
@@ -163,14 +169,20 @@ class WriterTest(unittest.TestCase):
                             return {'status': 'done'}
                         raise AssertionError(op)
 
-                    with patch.dict(os.environ, GITHUB_REPOSITORY=repo), patch.object(
-                        writer, 'api', api
-                    ), patch.object(writer, 'broker', broker), patch.object(
-                        writer,
-                        'generate',
-                        return_value={'title': 'Change', 'body': 'Details', 'files': {'a': 'b'}},
-                    ) as prep, patch.object(
-                        writer, 'make_commit', return_value='c' * 40
+                    with (
+                        patch.dict(os.environ, GITHUB_REPOSITORY=repo),
+                        patch.object(writer, 'api', api),
+                        patch.object(writer, 'broker', broker),
+                        patch.object(
+                            writer,
+                            'generate',
+                            return_value={
+                                'title': 'docs: explain changes',
+                                'body': 'Details',
+                                'files': {'a': 'b'},
+                            },
+                        ) as prep,
+                        patch.object(writer, 'make_commit', return_value='c' * 40),
                     ):
                         writer.publish(r)
                         writer.publish(r)
@@ -190,31 +202,41 @@ class WriterTest(unittest.TestCase):
         ):
             self.assertEqual(writer.generate({'action': 'comment'}, 'a' * 40, {}), plan)
 
-    def test_unauthorized_github_event_stops_before_any_claim_or_write(self):
+    def test_enqueue_results_never_claim_or_write(self):
         with TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'event'
+            path, output = Path(tmp) / 'event', Path(tmp) / 'output'
             path.write_text('{}')
-            for repo in writer.PREFIX:
-                for event_name in ('issues', 'issue_comment'):
-                    with patch.dict(
-                        os.environ,
-                        GITHUB_REPOSITORY=repo,
-                        GITHUB_REF='refs/heads/main',
-                        GITHUB_EVENT_NAME=event_name,
-                        GITHUB_EVENT_PATH=str(path),
-                    ), patch.object(
-                        writer, 'broker', return_value={'status': 'unauthorized'}
-                    ) as broker, patch.object(
-                        writer, 'api'
-                    ) as api:
-                        writer.main()
+            for status, expected in [
+                ('queued', 'yes'),
+                ('duplicate', 'no'),
+                ('unauthorized', 'no'),
+                ('ignored', 'no'),
+            ]:
+                for repo in writer.PREFIX:
+                    output.write_text('')
+                    with (
+                        self.subTest(repo=repo, status=status),
+                        patch.dict(
+                            os.environ,
+                            GITHUB_REPOSITORY=repo,
+                            GITHUB_REF='refs/heads/main',
+                            GITHUB_EVENT_NAME='issue_comment',
+                            GITHUB_EVENT_PATH=str(path),
+                            GITHUB_OUTPUT=str(output),
+                        ),
+                        patch.object(writer, 'broker', return_value={'status': status}) as broker,
+                        patch.object(writer, 'api') as api,
+                    ):
+                        writer.main(enqueue_only=True)
                         broker.assert_called_once_with('github', event={})
                         api.assert_not_called()
+                        self.assertEqual(output.read_text(), f'queued={expected}\n')
 
     def test_edit_update_and_comment(self):
         for repo in writer.PREFIX:
             for action, source in [
                 ('edit', 'github'),
+                ('edit', 'slack'),
                 ('update', 'github'),
                 ('comment', 'github'),
                 ('comment', 'slack'),
@@ -233,6 +255,11 @@ class WriterTest(unittest.TestCase):
                     'user': {'login': 'github-actions[bot]'},
                     'html_url': url,
                 }
+                human_pr = action == 'edit' and source == 'slack'
+                if human_pr:
+                    pr['user'] = {'login': 'outside-contributor'}
+                    pr['body'] = 'Original description by the contributor'
+                    pr['head'].update(repo={'full_name': 'outside-contributor/fork'}, ref='topic')
                 pr.update(draft=False, node_id='pr-node')
                 writes = []
 
@@ -289,7 +316,18 @@ class WriterTest(unittest.TestCase):
                 generated.assert_called_once()
                 if action == 'edit':
                     self.assertEqual(writes[0][1]['title'], 'docs: clarify the tests')
-                    self.assertIn('@original', writes[0][1]['body'])
+                    if human_pr:
+                        self.assertEqual(len(writes), 1)
+                        self.assertEqual(writes[0][0], '/pulls/3')
+                        self.assertIn(
+                            'Edit requested by @actual-user via Slack. Prepared by Strandly-Box.',
+                            writes[0][1]['body'],
+                        )
+                        self.assertNotIn(
+                            'Original description by the contributor', writes[0][1]['body']
+                        )
+                    else:
+                        self.assertIn('@original', writes[0][1]['body'])
                     self.assertIn('@actual-user', writes[0][1]['body'])
                 if action == 'update':
                     self.assertEqual(
@@ -367,7 +405,7 @@ class WriterTest(unittest.TestCase):
     def test_dispatch_forwards_originating_event_and_rejects_other_branches(self):
         repo = 'strands-agents/shell'
         with TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'event'
+            path, output = Path(tmp) / 'event', Path(tmp) / 'output'
             for name, action in [('issues', 'opened'), ('issue_comment', 'created')]:
                 event = {
                     'sender': {'id': 28, 'type': 'User'},
@@ -390,24 +428,44 @@ class WriterTest(unittest.TestCase):
                     )
                     event['issue']['pull_request'] = {}
                 path.write_text(json.dumps(event))
-                with patch.dict(
-                    os.environ,
-                    GITHUB_REPOSITORY=repo,
-                    GITHUB_EVENT_NAME=name,
-                    GITHUB_REF='refs/heads/main',
-                    GITHUB_EVENT_PATH=str(path),
-                ), patch.object(
-                    writer, 'broker', side_effect=[{'status': 'queued'}, {'status': 'empty'}]
-                ) as broker:
-                    writer.main()
-                    self.assertEqual(broker.call_args_list[0].args, ('github',))
-                    self.assertEqual(broker.call_args_list[0].kwargs['event'], event)
+                with (
+                    patch.dict(
+                        os.environ,
+                        GITHUB_REPOSITORY=repo,
+                        GITHUB_EVENT_NAME=name,
+                        GITHUB_REF='refs/heads/main',
+                        GITHUB_EVENT_PATH=str(path),
+                        GITHUB_OUTPUT=str(output),
+                    ),
+                    patch.object(writer, 'broker', return_value={'status': 'queued'}) as broker,
+                ):
+                    writer.main(enqueue_only=True)
+                    broker.assert_called_once_with('github', event=event)
                 with patch.dict(
                     os.environ, GITHUB_REPOSITORY=repo, GITHUB_REF='refs/heads/topic'
                 ), patch.object(writer, 'broker') as broker, self.assertRaisesRegex(
                     ValueError, 'default branch'
                 ):
-                    writer.main()
+                    writer.main(enqueue_only=True)
+                broker.assert_not_called()
+
+    def test_enqueue_rejects_other_events_and_untrusted_repositories(self):
+        for repo, event, error in [
+            ('strands-agents/shell', 'schedule', 'GitHub issue or comment'),
+            ('someone/box', 'issues', 'trusted default branch'),
+        ]:
+            with (
+                self.subTest(repo=repo, event=event),
+                patch.dict(
+                    os.environ,
+                    GITHUB_REPOSITORY=repo,
+                    GITHUB_REF='refs/heads/main',
+                    GITHUB_EVENT_NAME=event,
+                ),
+                patch.object(writer, 'broker') as broker,
+            ):
+                with self.assertRaisesRegex(ValueError, error):
+                    writer.main(enqueue_only=True)
                 broker.assert_not_called()
 
     def test_receipt_recovery_and_failed_generation_through_main(self):
@@ -456,15 +514,127 @@ class WriterTest(unittest.TestCase):
             self.assertEqual(
                 ops,
                 (
-                    ['claim', 'delivered', 'claim']
+                    ['claim', 'delivered']
                     if recover
-                    else ['claim', 'authorize', 'prepare', 'poll', 'failed', 'delivered', 'claim']
+                    else ['claim', 'authorize', 'prepare', 'poll', 'failed', 'delivered']
                 ),
             )
 
+    def test_proposal_deadline_delivers_retry_receipt_and_claims_once(self):
+        repo = 'strands-agents/shell'
+        r = self.request(repo, action='comment', source='github')
+        ops = []
+        clock = [100.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        def broker(op, **fields):
+            ops.append(op)
+            if op in ('claim', 'authorize'):
+                return {'status': 'authorized', 'request': r}
+            if op == 'prepare':
+                self.assertEqual(fields['call_timeout'], 8)
+                advance(3)
+                return {'status': 'accepted', 'taskId': 'task'}
+            if op == 'poll':
+                self.assertEqual(fields['call_timeout'], 5)
+                advance(4)
+                return {'status': 'running'}
+            if op == 'failed':
+                self.assertEqual(fields['reason'], writer.MODEL_TIMEOUT_MESSAGE)
+                return {
+                    'status': 'pending',
+                    'receipt': {'error': True, 'message': fields['reason']},
+                }
+            if op == 'delivered':
+                return {'status': 'done'}
+            raise AssertionError(op)
+
+        with (
+            patch.dict(
+                os.environ,
+                GITHUB_REPOSITORY=repo,
+                GITHUB_REF='refs/heads/main',
+                GITHUB_EVENT_NAME='issue_comment',
+            ),
+            patch.object(writer, 'broker', broker),
+            patch.object(writer, 'target_pr', return_value={'head': {'sha': 'b' * 40}}),
+            patch.object(writer, 'MODEL_BUDGET_SECONDS', 8),
+            patch.object(writer.time, 'monotonic', side_effect=lambda: clock[0]),
+            patch.object(writer.time, 'sleep', side_effect=advance),
+            patch.object(writer, 'comment') as comment,
+        ):
+            writer.main()
+        self.assertEqual(clock[0], 108)
+        self.assertEqual(ops, ['claim', 'authorize', 'prepare', 'poll', 'failed', 'delivered'])
+        self.assertEqual(comment.call_args.args[:3], (repo, 3, writer.MODEL_TIMEOUT_MESSAGE))
+
+    def test_transient_broker_failure_leaves_request_available_for_retry(self):
+        repo = 'strands-agents/shell'
+        r = self.request(repo, action='comment')
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY=repo, GITHUB_REF='refs/heads/main'),
+            patch.object(
+                writer,
+                'broker',
+                side_effect=[
+                    {'status': 'authorized', 'request': r},
+                    {'status': 'authorized', 'request': r},
+                    {'status': 'accepted', 'taskId': 'task'},
+                    RuntimeError('temporary service failure'),
+                ],
+            ) as broker,
+            patch.object(writer, 'target_pr', return_value={'head': {'sha': 'a' * 40}}),
+            patch.object(writer, 'api') as api,
+            self.assertRaisesRegex(RuntimeError, 'temporary service failure'),
+        ):
+            writer.main()
+        self.assertEqual(
+            [call.args[0] for call in broker.call_args_list],
+            ['claim', 'authorize', 'prepare', 'poll'],
+        )
+        api.assert_not_called()
+
+    def test_new_pr_rejects_invalid_title_before_writing_or_replaying_a_branch(self):
+        for repo in writer.PREFIX:
+            for replay in (False, True):
+                request = self.request(repo)
+                plan = dict(title='Fix the title', body='Details', files={'README': 'text'})
+                if replay:
+                    request['record'] = dict(
+                        title=plan['title'],
+                        branch=writer.PREFIX[repo] + request['request_id'],
+                        commit='b' * 40,
+                    )
+
+                def broker(op, **fields):
+                    if op == 'authorize':
+                        return {'status': 'authorized', 'request': request}
+                    if op == 'prepare':
+                        return {'status': 'accepted', 'taskId': 'test-task'}
+                    if op == 'poll':
+                        return {'status': 'completed', 'result': json.dumps(plan)}
+                    raise AssertionError(op)
+
+                with (
+                    self.subTest(repo=repo, replay=replay),
+                    patch.dict(os.environ, GITHUB_REPOSITORY=repo),
+                    patch.object(writer, 'broker', broker),
+                    patch.object(writer, 'get_ref', return_value='a' * 40),
+                    patch.object(writer, 'api') as api,
+                ):
+                    with self.assertRaisesRegex(ValueError, 'Invalid pull request title'):
+                        writer.publish(request)
+                    api.assert_not_called()
+
     def test_invalid_runtime_plan_and_git_file_mode_cannot_publish(self):
         repo = 'strands-agents/box'
-        plan = {'title': 'Change', 'body': 'Details', 'files': {'.github/workflows/ci.yml': 'test'}}
+        plan = {
+            'title': 'docs: explain changes',
+            'body': 'Details',
+            'files': {'.github/workflows/ci.yml': 'test'},
+        }
         with patch.object(
             writer,
             'broker',
