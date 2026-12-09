@@ -151,6 +151,14 @@ RECENT = """query($name:String!, $after:String) { repository(owner:"strands-agen
       reviews:latestOpinionatedReviews(first:100,writersOnly:true) """ + APPROVAL_FIELDS + '}}}}'
 
 
+class SnapshotChanged(RuntimeError):
+    """GitHub returned newer evidence than the snapshot can describe."""
+
+
+def epoch(iso_time):
+    return int(datetime.fromisoformat(iso_time.replace('Z', '+00:00')).timestamp())
+
+
 def report_approvals(observed):
     now = datetime.fromtimestamp(observed, ZoneInfo('America/Los_Angeles'))
     start = now.replace(hour=5, minute=0, second=0, microsecond=0)
@@ -163,22 +171,26 @@ def report_approvals(observed):
         response = gh('api', 'graphql', '-f', f'query={RECENT}', '-f', f'name={REPO.split("/")[1]}', *cursor)
         page = json.loads(response.stdout)['data']['repository']['pullRequests']
         for pr in page['nodes']:
-            if datetime.fromisoformat(pr['updatedAt'].replace('Z', '+00:00')).timestamp() < since:
+            updated = epoch(pr['updatedAt'])
+            merged = epoch(pr['mergedAt']) if pr['mergedAt'] else None
+            if updated > observed or (merged is not None and merged > observed):
+                raise SnapshotChanged('A pull request changed during approval collection')
+            if updated < since:
                 return approvals
             if pr['state'] == 'OPEN' and pr['reviewDecision'] in ('REVIEW_REQUIRED', 'CHANGES_REQUESTED'):
                 continue
             complete_connection(pr, 'reviews', 'PullRequest', APPROVAL_REVIEWS + APPROVAL_FIELDS)
             opinions = [r for r in pr['reviews']['nodes'] if human(r['author']) and
                         r['author']['login'] != 'strandly-box' and r['author']['login'] != (pr['author'] or {}).get('login')]
+            if any(r['submittedAt'] and epoch(r['submittedAt']) > observed for r in opinions):
+                raise SnapshotChanged('A reviewer submitted a new opinion during approval collection')
             if pr['state'] == 'OPEN' and any(r['state'] == 'CHANGES_REQUESTED' for r in opinions):
                 continue
-            cutoff = observed
-            if pr['mergedAt']:
-                cutoff = min(observed, int(datetime.fromisoformat(pr['mergedAt'].replace('Z', '+00:00')).timestamp()))
+            cutoff = merged if merged is not None else observed
             reviewers = {}
             for review in opinions:
                 if review['state'] == 'APPROVED' and review['submittedAt']:
-                    timestamp = int(datetime.fromisoformat(review['submittedAt'].replace('Z', '+00:00')).timestamp())
+                    timestamp = epoch(review['submittedAt'])
                     if since <= timestamp <= cutoff:
                         reviewers[review['author']['login']] = timestamp
             if reviewers:
@@ -296,7 +308,7 @@ def review_checks(snapshot):
 
 
 def verify_preview(snapshot, preview):
-    if "approvals" in preview and snapshot.get("approvals", {}) != preview["approvals"]:
+    if snapshot.get("approvals") != preview.get("approvals"):
         raise ValueError("The publisher returned different reviewer credit")
     if snapshot.get("repository") != REPO or preview.get("repository") != REPO:
         raise ValueError("The snapshot and preview must both identify the Shell repository")
@@ -318,8 +330,14 @@ def main():
         snapshot = json.loads(args.output.read_text(encoding="utf-8"))
         verify_preview(snapshot, json.loads(args.verify_preview.read_text(encoding="utf-8")))
     else:
-        snapshot = collect()
-        snapshot["approvals"] = report_approvals(snapshot["observed"])
+        for attempt in range(2):
+            snapshot = collect()
+            try:
+                snapshot["approvals"] = report_approvals(snapshot["observed"])
+                break
+            except SnapshotChanged:
+                if attempt:
+                    raise
         snapshot["preview"] = not args.publish
         args.output.write_text(json.dumps(snapshot, separators=(",", ":")), encoding="utf-8")
     checks = review_checks(snapshot)
