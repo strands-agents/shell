@@ -919,6 +919,14 @@ impl Kernel for VfsKernel {
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .danger_accept_invalid_certs(req.insecure);
+            if req.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("accept-encoding")
+                    && value.trim().eq_ignore_ascii_case("identity")
+            }) {
+                // Preserve the server's Content-Encoding for curl's check, even if an
+                // embedding application enables reqwest's optional decoders.
+                builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();
+            }
             if !url_explicitly_allowed {
                 builder = builder.dns_resolver(std::sync::Arc::new(SafeResolver));
             }

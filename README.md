@@ -207,6 +207,12 @@ command = "/path/to/mcp-server"
 args = ["--stdio"]
 ```
 
+For `[[cred]]` entries with `kind = "query"`, set `param` to the parameter name.
+Supply the original key in `api_key` or in the environment variable named by
+`api_key_env`. Shell URL-encodes the name and value when it builds the request.
+For example, supply `demo/key` for a key containing a slash. If you previously
+encoded that slash as `%2F` in your configuration, change it back to `/`.
+
 ## MCP Server
 
 The built-in [MCP](https://modelcontextprotocol.io/) server exposes the shell over JSON-RPC on stdio, working with anything that speaks MCP.

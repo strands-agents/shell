@@ -52,8 +52,15 @@ network, and credential operations flow through this interface. The default
    the IPv4 address inside IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64
    (`64:ff9b::/96`; all of `64:ff9b:1::/48`), 6to4, and Teredo IPv6 addresses.
    A NAT64 network that uses its own prefix is not covered
-3. **Credential injection** — per-URL prefix matching with path-boundary checks;
-   credentials injected only on original request, stripped on redirects
+3. **Credential injection** — Shell matches the configured URL prefix at path
+   boundaries and injects the credential only on the original request. On
+   that request and its redirect chain, `curl` requests a complete, uncompressed
+   response. It withholds partial or content-encoded responses it cannot inspect.
+   Before following a redirect or returning headers or body bytes to the agent,
+   `curl` filters the injected value in its literal, URL-encoded, form-encoded,
+   and common JSON-escaped spellings. This is a best-effort defense against
+   accidental reflection. Grant credentials only to services you trust with the
+   original value. A service that receives a key can transform it in other ways.
 4. **No syscalls** — pure userspace shell; no `fork`, `exec`, or raw syscall paths
 
 Custom Kernel implementations (for embedding in other runtimes) carry their own

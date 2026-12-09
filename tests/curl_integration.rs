@@ -2215,6 +2215,7 @@ fn curl_preserves_an_authenticated_request_and_ordinary_redirect_output() {
                 .run(&format!("curl {flags} '{base}/start?page=1'"))
                 .await;
             assert_eq!(out.status, 0, "{flags}: {}", out.stderr);
+            assert!(!out.stderr.contains("response modified"));
             for text in [&out.stdout, &out.stderr] {
                 assert!(!text.contains("fixture"), "{flags}: {text}");
             }
@@ -2241,6 +2242,7 @@ fn curl_preserves_an_authenticated_request_and_ordinary_redirect_output() {
             .await;
         assert_eq!(saved.status, 0, "{}", saved.stderr);
         assert_eq!(saved.stdout, "accepted");
+        assert!(saved.stderr.is_empty());
     }));
 }
 
@@ -2286,6 +2288,7 @@ fn curl_reports_when_the_requested_redirect_cannot_be_followed() {
         assert_eq!(inspect.status, 0, "{}", inspect.stderr);
         assert!(inspect.stdout.contains("307"));
         assert!(!inspect.stdout.to_ascii_lowercase().contains("location:"));
+        assert!(inspect.stderr.contains("response modified"));
         let follow = shell.run(&format!("curl -sSL {base}/redirect")).await;
         assert_ne!(follow.status, 0);
         assert!(
@@ -2301,35 +2304,45 @@ fn curl_reports_when_the_requested_redirect_cannot_be_followed() {
 fn curl_preserves_json_and_updates_headers_after_filtering_a_redirect_chain() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
-        let json = r#"{"edition":"catalog%2dfixture","count":42}"#;
+        let json = r#"{"edition":"catalog\/fixture","count":42}"#;
         let safe = r#"{"edition":"*","count":42}"#;
-        let app = Router::new().route(
-            "/items",
-            get(move || async move {
-                (
-                    [
-                        ("content-type", "application/json"),
-                        ("etag", "\"catalog-v1\""),
-                        ("x-label", "edition: catalog%2Dfixture"),
-                        ("x-page", "2"),
-                    ],
-                    json,
-                )
-            }),
-        );
+        let app = Router::new()
+            .route(
+                "/next-page",
+                get(|| async {
+                    (
+                        [("x-label", "catalog/fixture")],
+                        Redirect::temporary("/items"),
+                    )
+                }),
+            )
+            .route(
+                "/items",
+                get(move || async move {
+                    (
+                        [
+                            ("content-type", "application/json"),
+                            ("etag", "\"catalog-v1\""),
+                            ("x-label", "edition: catalog%2Ffixture"),
+                            ("x-page", "2"),
+                        ],
+                        json,
+                    )
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let catalog = format!("http://{}", listener.local_addr().unwrap());
         tokio::task::spawn_local(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let original = start_redirect_server(format!("{catalog}/items")).await;
+        let original = start_redirect_server(format!("{catalog}/next-page")).await;
         let mut shell = Shell::builder()
             .allow_url(&original)
             .allow_url(&catalog)
             .credential(
                 &original,
                 strands_shell::CredKind::Bearer,
-                "catalog-fixture",
+                "catalog/fixture",
             )
             .build()
             .unwrap();
@@ -2344,8 +2357,95 @@ fn curl_preserves_json_and_updates_headers_after_filtering_a_redirect_chain() {
         assert!(out.stdout.contains("x-label: edition: *"));
         assert!(out.stdout.contains("x-page: 2"));
         assert!(!out.stdout.contains("etag:"));
+        let download = shell
+            .run(&format!(
+                "curl -sL -o /tmp/catalog {original}/redirect && cat /tmp/catalog"
+            ))
+            .await;
+        assert_eq!(download.status, 0);
+        assert_eq!(download.stdout, safe);
+        assert_eq!(
+            download.stderr.trim(),
+            "curl: note: response modified to protect a request credential"
+        );
         let original_body = shell.run(&format!("curl -si {catalog}/items")).await;
         assert!(original_body.stdout.ends_with(json));
         assert!(original_body.stdout.contains("etag: \"catalog-v1\""));
+        assert!(original_body.stderr.is_empty());
+    }));
+}
+
+#[test]
+fn curl_requests_complete_responses_and_withholds_unsupported_representations() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let app = Router::new()
+            .route(
+                "/negotiation",
+                get(|headers: HeaderMap| async move {
+                    ["accept-encoding", "te", "range", "if-range"]
+                        .map(|name| headers.get(name).map_or("absent", |v| v.to_str().unwrap()))
+                        .join("|")
+                }),
+            )
+            .route(
+                "/partial",
+                get(|| async { (StatusCode::PARTIAL_CONTENT, "page") }),
+            )
+            .route(
+                "/encoded",
+                get(|| async {
+                    // A complete gzip member containing the word "page".
+                    let page: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\x48\x4c\x4f\x05\x00\x20\xb6\x0a\x14\x04\x00\x00\x00";
+                    ([("content-encoding", "gzip")], page)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let redirect = start_redirect_server(format!("{base}/negotiation")).await;
+        let mut authenticated = Shell::builder()
+            .allow_url(&base)
+            .allow_url(&redirect)
+            .credential(&base, strands_shell::CredKind::Bearer, "catalog-fixture")
+            .credential(
+                &redirect,
+                strands_shell::CredKind::Bearer,
+                "catalog-fixture",
+            )
+            .build()
+            .unwrap();
+        let mut public = Shell::builder().allow_url(&base).build().unwrap();
+        let options =
+            "-sL -H 'Accept-Encoding: gzip' -H 'TE: gzip' -H 'Range: bytes=0-3' -H 'If-Range: v1'";
+        for url in [
+            format!("{base}/negotiation"),
+            format!("{redirect}/redirect"),
+        ] {
+            let out = authenticated.run(&format!("curl {options} {url}")).await;
+            assert_eq!(out.status, 0, "{}", out.stderr);
+            assert_eq!(out.stdout, "identity|absent|absent|absent");
+        }
+        let out = public
+            .run(&format!("curl {options} {base}/negotiation"))
+            .await;
+        assert_eq!(out.stdout, "gzip|gzip|bytes=0-3|v1");
+        for path in ["partial", "encoded"] {
+            let cmd = format!("curl -si -H 'Accept-Encoding: identity' {base}/{path}");
+            let withheld = authenticated.run(&cmd).await;
+            assert_ne!(withheld.status, 0);
+            assert!(withheld.stdout.is_empty());
+            assert!(withheld.stderr.contains("response withheld"));
+            let allowed = public.run(&cmd).await;
+            assert_eq!(allowed.status, 0, "{}", allowed.stderr);
+            assert!(allowed.stderr.is_empty());
+            assert!(allowed.stdout.contains(if path == "partial" {
+                "206"
+            } else {
+                "content-encoding: gzip"
+            }));
+        }
     }));
 }

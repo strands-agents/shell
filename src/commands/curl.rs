@@ -381,6 +381,7 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
     // `-I` shows the headers of every redirect hop, not just the last.
     let mut hop_headers = String::new();
     let mut credentials = ResponseCredentials::default();
+    let mut reported_modification = false;
     let resp = loop {
         // Build header list for this request
         let mut req_headers: Vec<(String, String)> = Vec::new();
@@ -466,6 +467,7 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 req_headers.push(("Authorization".to_string(), format!("Basic {}", b64)));
             }
         }
+        credentials.prepare_request(&mut req_headers);
         let http_req = crate::os::HttpRequest {
             method: method.clone(),
             url: request_url,
@@ -482,7 +484,7 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
         let result = within(deadline, os.http_request(http_req))
             .await
             .and_then(|response| credentials.protect(response, redirects_left > 0));
-        let r = match result {
+        let (r, modified) = match result {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 if (!silent || show_error)
@@ -507,6 +509,15 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 break Err(6);
             }
         };
+        if modified && !reported_modification {
+            if let Some(ref mut w) = err {
+                wprintln!(
+                    w,
+                    "curl: note: response modified to protect a request credential"
+                )?;
+            }
+            reported_modification = true;
+        }
 
         if redirects_left > 0
             && (301..=308).contains(&r.status)

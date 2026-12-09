@@ -37,38 +37,62 @@ impl ResponseCredentials {
         Ok(Self(Some(secrets)))
     }
 
+    /// Ask every hop of an authenticated transfer for one complete, inspectable body.
+    pub(crate) fn prepare_request(&self, headers: &mut Vec<(String, String)>) {
+        if self.0.is_some() {
+            headers.retain(|(name, _)| {
+                !["accept-encoding", "te", "range", "if-range"]
+                    .iter()
+                    .any(|field| name.eq_ignore_ascii_case(field))
+            });
+            headers.push(("Accept-Encoding".into(), "identity".into()));
+        }
+    }
+
+    /// Return the response and whether its body or headers changed.
     pub(crate) fn protect(
         &self,
         mut response: HttpResponse,
         follow: bool,
-    ) -> io::Result<HttpResponse> {
+    ) -> io::Result<(HttpResponse, bool)> {
         let Some(secrets) = &self.0 else {
-            return Ok(response);
+            return Ok((response, false));
         };
-        let changed_body = redacted(&response.body, secrets)?;
-        // Rewriting compressed data or a byte range cannot preserve its representation.
-        if changed_body.is_some()
-            && (response.status == 206
-                || response.headers.iter().any(|(name, value)| {
-                    name.eq_ignore_ascii_case("content-range")
-                        || (name.eq_ignore_ascii_case("content-encoding")
-                            && !value.eq_ignore_ascii_case("identity"))
-                }))
+        if response.status == 206
+            || response.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("content-range")
+                    // The transport removes chunk framing, but does not decode other transfer codings.
+                    || (name.eq_ignore_ascii_case("transfer-encoding")
+                        && !value.trim().eq_ignore_ascii_case("chunked"))
+                    || (name.eq_ignore_ascii_case("content-encoding")
+                        && !value
+                            .split(',')
+                            .all(|v| v.trim().eq_ignore_ascii_case("identity")))
+            })
         {
             return Err(withheld());
         }
-        let mut headers = Vec::with_capacity(response.headers.len());
+        let changed_body = redacted(&response.body, secrets)?;
+        let mut modified = changed_body.is_some();
+        let header_count = response.headers.len();
+        let mut headers = Vec::with_capacity(header_count);
         for (name, mut value) in response.headers {
             if name.eq_ignore_ascii_case("location") {
-                if contains_secret(name.as_bytes(), secrets) || !clean_location(&mut value, secrets)
+                match clean_location(&value, secrets)
+                    .filter(|_| !contains_secret(name.as_bytes(), secrets))
                 {
-                    if follow && (301..=308).contains(&response.status) {
+                    Some(Cow::Borrowed(_)) => {}
+                    Some(Cow::Owned(clean)) => {
+                        value = clean;
+                        modified = true;
+                    }
+                    None if follow && (301..=308).contains(&response.status) => {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "redirect blocked to protect a request credential",
                         ));
                     }
-                    continue;
+                    None => continue,
                 }
             } else if contains_secret(name.as_bytes(), secrets) {
                 continue;
@@ -94,14 +118,16 @@ impl ResponseCredentials {
                 }
             } else if let Some(bytes) = redacted(value.as_bytes(), secrets)? {
                 value = String::from_utf8(bytes).map_err(|_| withheld())?;
+                modified = true;
             }
             headers.push((name, value));
         }
+        modified |= headers.len() != header_count;
         response.headers = headers;
         if let Some(body) = changed_body {
             response.body = body;
         }
-        Ok(response)
+        Ok((response, modified))
     }
 }
 
@@ -110,6 +136,15 @@ fn add_patterns(patterns: &mut Vec<String>, key: &str) {
         return;
     }
     patterns.push(key.to_owned());
+    // JSON encoders can escape quotes, backslashes, control characters and slashes.
+    let quoted = serde_json::Value::String(key.to_owned()).to_string();
+    let escaped = &quoted[1..quoted.len() - 1];
+    if escaped != key {
+        patterns.push(escaped.to_owned());
+    }
+    if escaped.contains('/') {
+        patterns.push(escaped.replace('/', r"\/"));
+    }
     let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
     if encoded != key {
         if encoded.contains('+') {
@@ -198,20 +233,20 @@ fn redacted(bytes: &[u8], secrets: &AhoCorasick) -> io::Result<Option<Vec<u8>>> 
 
 /// Preserve unrelated query fields byte for byte. Omit a Location if cleaning it would
 /// require rewriting the host or path. A displayed redaction must never become a destination.
-fn clean_location(location: &mut String, secrets: &AhoCorasick) -> bool {
+fn clean_location<'a>(location: &'a str, secrets: &AhoCorasick) -> Option<Cow<'a, str>> {
     if !contains_secret(location.as_bytes(), secrets) {
-        return true;
+        return Some(Cow::Borrowed(location));
     }
     let (target, fragment) = location
         .split_once('#')
-        .map_or((location.as_str(), None), |(target, fragment)| {
+        .map_or((location, None), |(target, fragment)| {
             (target, Some(fragment))
         });
     let (path, query) = target
         .split_once('?')
         .map_or((target, None), |(path, query)| (path, Some(query)));
     if contains_secret(path.as_bytes(), secrets) {
-        return false;
+        return None;
     }
     let mut clean = path.to_owned();
     if let Some(query) = query {
@@ -229,10 +264,9 @@ fn clean_location(location: &mut String, secrets: &AhoCorasick) -> bool {
         clean.push_str(fragment);
     }
     if clean.is_empty() || contains_secret(clean.as_bytes(), secrets) {
-        return false;
+        return None;
     }
-    *location = clean;
-    true
+    Some(Cow::Owned(clean))
 }
 
 #[cfg(test)]
@@ -257,6 +291,7 @@ mod tests {
                 false,
             )
             .unwrap()
+            .0
     }
 
     #[test]
@@ -296,6 +331,39 @@ mod tests {
         let body = b"\xff%zz=%61+b%2bc&keep=%2F%ff+%&label=a%20b+c\0";
         let response = protect("/ordinary", body, &["a b+c"]);
         assert_eq!(response.body, b"\xff%zz=*&keep=%2F%ff+%&label=*\0");
+    }
+
+    #[test]
+    fn json_string_filter_preserves_unrelated_fields_and_escapes() {
+        let response = protect(
+            "/catalog",
+            br#"{"label":"edition\"a\\b\nc","path":"a\\b"}"#,
+            &["edition\"a\\b\nc"],
+        );
+        assert_eq!(response.body, br#"{"label":"*","path":"a\\b"}"#);
+    }
+
+    #[test]
+    fn complete_chunked_response_is_allowed_after_transport_decodes_framing() {
+        let filter = ResponseCredentials::from_injected(&[(
+            "Authorization".into(),
+            "Bearer catalog-fixture".into(),
+        )])
+        .unwrap();
+        for (coding, expected_ok) in [("chunked", true), ("gzip, chunked", false)] {
+            let response = HttpResponse {
+                status: 200,
+                headers: vec![("Transfer-Encoding".into(), coding.into())],
+                body: b"page".to_vec(),
+                version: "1.1".into(),
+                reason: "OK".into(),
+            };
+            assert_eq!(
+                filter.protect(response, false).is_ok(),
+                expected_ok,
+                "{coding}"
+            );
+        }
     }
 
     #[test]
