@@ -882,6 +882,7 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "seq",
             "sha256sum",
             "sort",
+            "tac",
             "tail",
             "tee",
             "touch",
