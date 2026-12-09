@@ -15016,6 +15016,20 @@ fn seq_stops_at_the_deadline() {
 expect!(seq_format_long_double_modifier, "seq -f %Lg 2", "1\n2");
 expect!(seq_plus_sign_is_not_printed, "seq -w +5 7", "5\n6\n7");
 expect_status!(seq_rejects_a_doubled_sign, "seq ++5", 1);
+expect_output!(
+    seq_rejects_a_flag_after_the_width,
+    "seq -f %1+f 1",
+    "",
+    "strands-shell: seq: format '%1+f' has unknown %+ directive\n",
+    1
+);
+expect_output!(
+    seq_rejects_a_second_precision_point,
+    "seq -f %1.2.3f 1",
+    "",
+    "strands-shell: seq: format '%1.2.3f' has unknown %. directive\n",
+    1
+);
 // ── nl ──────────────────────────────────────────────────────────────
 
 expect_output!(

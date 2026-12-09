@@ -108,14 +108,20 @@ fn parse_format(fmt: &str) -> Result<Format, String> {
             prefix.push('%');
             continue;
         }
+        // Flags, then width, then precision, in that order. A flag after the
+        // width or a second `.` ends the spec, so it falls through to the
+        // unknown-directive error below, as in GNU.
         let mut spec = String::new();
+        let mut stage = 0; // 0 = flags, 1 = width, 2 = precision
         while let Some(&c) = chars.peek() {
-            if "-+ #0".contains(c) || c.is_ascii_digit() || c == '.' {
-                spec.push(c);
-                chars.next();
-            } else {
-                break;
+            match c {
+                '-' | '+' | ' ' | '#' | '0' if stage == 0 => {}
+                '0'..='9' => stage = stage.max(1),
+                '.' if stage < 2 => stage = 2,
+                _ => break,
             }
+            spec.push(c);
+            chars.next();
         }
         // `%Lg` from C examples: the long double modifier changes nothing here.
         if chars.peek() == Some(&'L') {
