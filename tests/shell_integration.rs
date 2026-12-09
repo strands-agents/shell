@@ -15205,6 +15205,21 @@ fn head_bytes_in_a_substitution_leaves_the_rest_of_stdin() {
     }));
 }
 
+/// `command NAME ARGS` expands its arguments once, so a substitution reads stdin once (#364).
+#[test]
+fn command_expands_its_arguments_once() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(
+            r#"n=0; command echo $((n += 1)) "got: $(cat)""#,
+            b"l1\nl2\n",
+        )
+        .await;
+        assert_eq!(out.stdout, "1 got: l1\nl2\n", "stderr={}", out.stderr);
+        assert_eq!(out.status, 0);
+    }));
+}
+
 /// `exec < file` with no command replaces the shell's stdin for later commands.
 #[test]
 fn exec_without_a_command_replaces_stdin() {
