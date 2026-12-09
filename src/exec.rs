@@ -633,7 +633,8 @@ fn expand_part_split<'a>(
                     // A quoted expansion is one field even when it comes out empty.
                     segments.last_mut().unwrap().push("", false, false);
                 }
-                if uses_alternate_word(proc, name, op, *colon) {
+                let val = resolve_var(proc, name);
+                if uses_alternate_word(val.as_deref(), op, *colon) {
                     for p in word {
                         if !quoted && let WordPart::Literal(s) = p {
                             // Unquoted, the word's own text is split like an expansion.
@@ -643,7 +644,7 @@ fn expand_part_split<'a>(
                         }
                     }
                 } else if op == "-"
-                    && let Some(v) = resolve_var(proc, name)
+                    && let Some(v) = val
                 {
                     segments.last_mut().unwrap().push(&v, !quoted, false);
                 }
@@ -680,8 +681,8 @@ fn expand_part_split<'a>(
 }
 
 /// Whether `${name-word}` or `${name+word}` expands to `word` rather than to the value.
-fn uses_alternate_word(proc: &Process, name: &str, op: &str, colon: bool) -> bool {
-    let is_unset_or_null = match resolve_var(proc, name) {
+fn uses_alternate_word(val: Option<&str>, op: &str, colon: bool) -> bool {
+    let is_unset_or_null = match val {
         None => true,
         Some(v) => colon && v.is_empty(),
     };
@@ -989,9 +990,7 @@ impl<'a> ArithParser<'a> {
 
     /// Resolve a variable name to its integer value.
     fn var_val(&self, name: &str) -> i64 {
-        self.proc
-            .env
-            .get(name)
+        resolve_var(self.proc, name)
             // Like bash, accept blanks and newlines around the number.
             .and_then(|v| {
                 v.trim_matches(|c| matches!(c, ' ' | '\t' | '\n'))
@@ -1435,6 +1434,7 @@ fn resolve_var(proc: &Process, name: &str) -> Option<String> {
         "$" => Some(proc.pid.to_string()),
         "!" => proc.last_bg_pid.map(|p| p.to_string()),
         "#" => Some(proc.args.len().to_string()),
+        "RANDOM" => Some(proc.next_random().to_string()),
         "-" => {
             let mut flags = String::new();
             if proc.opt_errexit {
@@ -1481,7 +1481,7 @@ fn check_nounset(proc: &mut Process, name: &str) -> bool {
     }
     // Special variables never trigger nounset
     match name {
-        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" => return false,
+        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" | "RANDOM" => return false,
         n if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => return false,
         _ => {}
     }
@@ -1969,6 +1969,12 @@ async fn run_capturing_status(
                 proc.err_msg(msg);
                 return (output, Err(ControlFlow::Exit(1)));
             }
+            // A left side of && or || ignores errexit throughout its body.
+            let ignored = u32::from(matches!(
+                connector,
+                Some(Connector::And) | Some(Connector::Or)
+            ));
+            proc.errexit_ignored += ignored;
             let (exit, out) = match item {
                 Item::Pipeline(pipeline, negated) if is_control_flow(pipeline) => {
                     match execute_captured_control_flow(os.clone(), proc, pipeline).await {
@@ -2132,7 +2138,7 @@ async fn run_capturing_status(
                     for arm in arms {
                         let mut matched = false;
                         for pat in &arm.patterns {
-                            let p = expand_word(os.clone(), proc, pat).await;
+                            let p = expand_pattern(os.clone(), proc, pat).await;
                             if case_match(&p, &value) {
                                 matched = true;
                                 break;
@@ -2213,6 +2219,7 @@ async fn run_capturing_status(
                     proc.close(STDIN);
                     give_stdin(proc, saved_stdin);
                     if let Err(flow) = stop_at_deadline(proc) {
+                        proc.errexit_ignored -= ignored;
                         output.push_str(&out);
                         return (output, Err(flow));
                     }
@@ -2244,6 +2251,7 @@ async fn run_capturing_status(
                         expanded.push((redir.clone(), target));
                     }
                     if let Some(msg) = proc.check_limits() {
+                        proc.errexit_ignored -= ignored;
                         proc.err_msg(msg);
                         return (output, Err(ControlFlow::Exit(1)));
                     }
@@ -2305,6 +2313,7 @@ async fn run_capturing_status(
                     }
                 }
             };
+            proc.errexit_ignored -= ignored;
             last_exit = exit;
             proc.last_exit = exit;
             output.push_str(&out);
@@ -2374,13 +2383,20 @@ async fn execute_command_line_inner(
 
             // Determine if this item is in a "tested" context (suppresses errexit).
             // Tested = followed by && or ||, or inverted by `!`.
-            let tested = matches!(connector, Some(Connector::And) | Some(Connector::Or))
+            let and_or = matches!(connector, Some(Connector::And) | Some(Connector::Or));
+            let tested = and_or
                 || matches!(
                     item,
                     Item::Pipeline(_, true) | Item::CompoundPipeline { negated: true, .. }
                 );
 
-            last_exit = execute_item(os.clone(), proc, item).await?;
+            // Like `!`, a left side of && or || ignores errexit throughout its
+            // body, including function, group and eval bodies it runs.
+            let ignored = u32::from(and_or);
+            proc.errexit_ignored += ignored;
+            let result = execute_item(os.clone(), proc, item).await;
+            proc.errexit_ignored -= ignored;
+            last_exit = result?;
             proc.last_exit = last_exit;
             if last_exit == 0
                 && let Some(msg) = proc.check_limits()
@@ -2780,7 +2796,7 @@ async fn execute_case(
     for arm in arms {
         let mut matched = false;
         for pat in &arm.patterns {
-            let pattern = expand_word(os.clone(), proc, pat).await;
+            let pattern = expand_pattern(os.clone(), proc, pat).await;
             if case_match(&pattern, &value) {
                 matched = true;
                 break;
@@ -2846,17 +2862,33 @@ async fn cond_pattern(os: Arc<dyn Kernel>, proc: &mut Process, term: &CondTerm) 
     let CondTerm::Operand(word) = term else {
         return cond_operand(os, proc, term).await;
     };
+    expand_pattern(os, proc, word).await
+}
+
+/// Expand a pattern word, backslash-escaping glob characters that came from quotes
+/// so they match literally under [`escaped_glob_match`].
+async fn expand_pattern(os: Arc<dyn Kernel>, proc: &mut Process, word: &Word) -> String {
     let mut pattern = String::new();
+    if parser::is_array_literal(word) {
+        refuse_array(proc);
+        return pattern;
+    }
     for part in word {
         let mut text = String::new();
         expand_part(os.clone(), proc, part, &mut text).await;
-        if matches!(part, WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_)) {
+        if matches!(
+            part,
+            WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_) | WordPart::Tilde(_)
+        ) {
             for ch in text.chars() {
                 if matches!(ch, '\\' | '*' | '?' | '[') {
                     pattern.push('\\');
                 }
                 pattern.push(ch);
             }
+        } else if matches!(part, WordPart::Literal(_)) {
+            // The parser already consumed escapes here, so any backslash left is literal.
+            pattern.push_str(&text.replace('\\', "\\\\"));
         } else {
             pattern.push_str(&text);
         }
@@ -3043,9 +3075,9 @@ fn skip_conditional_not(terms: &[CondTerm], pos: &mut usize) -> Result<(), Condi
     Ok(())
 }
 
-/// Simple glob-style pattern matching for case statements.
+/// Match a case pattern built by [`expand_pattern`].
 fn case_match(pattern: &str, value: &str) -> bool {
-    glob_match(pattern.as_bytes(), value.as_bytes())
+    escaped_glob_match(pattern, value)
 }
 
 /// Glob matching where a backslash makes the next pattern byte literal.
@@ -3074,7 +3106,7 @@ fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool) -> bool {
             }
         } else if pi < pat.len() && pat[pi] == b'[' {
             // Character class
-            if let Some((matched, end)) = glob_bracket(pat, pi, val[vi]) {
+            if let Some((matched, end)) = glob_bracket(pat, pi, val[vi], escapes) {
                 if matched {
                     pi = end;
                     vi += 1;
@@ -3122,12 +3154,20 @@ fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool) -> bool {
 /// Parse a bracket expression `[...]` starting at `pat[start]`.
 /// Returns `Some((matched, end_index))` where `end_index` is past the `]`,
 /// or `None` if the bracket is malformed (no closing `]`).
-fn glob_bracket(pat: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
+fn glob_bracket(pat: &[u8], start: usize, ch: u8, escapes: bool) -> Option<(bool, usize)> {
     let mut i = start + 1;
     let negate = i < pat.len() && (pat[i] == b'!' || pat[i] == b'^');
     if negate {
         i += 1;
     }
+    // One set member at `i` and the index after it; `\x` is `x` when escapes are on.
+    let member = |i: usize| {
+        if escapes && pat[i] == b'\\' && i + 1 < pat.len() {
+            (pat[i + 1], i + 2)
+        } else {
+            (pat[i], i + 1)
+        }
+    };
     // First char after `[` (or `[!`) can be `]` as a literal
     let mut matched = false;
     let mut first = true;
@@ -3136,29 +3176,29 @@ fn glob_bracket(pat: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
             return Some((matched ^ negate, i + 1));
         }
         first = false;
+        let (lo, next) = member(i);
         // Range: a-z
-        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
-            let lo = pat[i];
-            let hi = pat[i + 2];
-            if ch >= lo && ch <= hi {
-                matched = true;
-            }
-            i += 3;
+        if next + 1 < pat.len() && pat[next] == b'-' && pat[next + 1] != b']' {
+            let (hi, end) = member(next + 1);
+            matched |= ch >= lo && ch <= hi;
+            i = end;
         } else {
-            if pat[i] == ch {
-                matched = true;
-            }
-            i += 1;
+            matched |= lo == ch;
+            i = next;
         }
     }
     None // no closing ]
 }
 
-/// A builtin that runs shell code in the current shell.
+/// A builtin that runs in the current shell, handled before normal dispatch.
 #[derive(Clone, Copy)]
 enum Special {
     Eval,
     Source,
+    /// `command -v` (`verbose: false`) or `command -V` (`verbose: true`).
+    CommandLookup {
+        verbose: bool,
+    },
 }
 
 async fn run_special(
@@ -3168,6 +3208,35 @@ async fn run_special(
     args: Vec<String>,
 ) -> Result<i32, ControlFlow> {
     match special {
+        Special::CommandLookup { verbose } => {
+            let mut status = 0;
+            for name in &args {
+                match lookup_command(&*os, proc, name, true).await {
+                    Some(CommandLookup::Builtin) => {
+                        if verbose {
+                            let label = if is_special(name) {
+                                "a special shell builtin"
+                            } else {
+                                "a shell builtin"
+                            };
+                            proc.out_msg(&format!("{name} is {label}"));
+                        } else {
+                            proc.out_msg(name);
+                        }
+                    }
+                    Some(CommandLookup::Function) => {
+                        if verbose {
+                            proc.out_msg(&format!("{name} is a shell function"));
+                        } else {
+                            proc.out_msg(name);
+                        }
+                    }
+                    Some(CommandLookup::Path(path)) => proc.out_msg(&path),
+                    None => status = 1,
+                }
+            }
+            Ok(status)
+        }
         Special::Eval => {
             let code = args.join(" ");
             if code.is_empty() {
@@ -3229,7 +3298,7 @@ async fn run_special(
     }
 }
 
-/// Run `eval` or `source` in the current shell with the command's redirections.
+/// Run a [`Special`] builtin in the current shell with the command's redirections.
 async fn run_special_redirected(
     os: Arc<dyn Kernel>,
     proc: &mut Process,
@@ -3506,11 +3575,15 @@ async fn execute_pipeline_checked(
                         }
                         return Ok(0);
                     }
-                    // exec with args — try to run as a command
-                    // For now, treat it like running the command directly
+                    // exec with args — run the command, then exit. The args are
+                    // already expanded, so pass them as single-quoted words to keep
+                    // substitutions from running a second time.
                     let fake_cmd = parser::Command {
                         env: pipeline[0].env.clone(),
-                        args: pipeline[0].args[1..].to_vec(),
+                        args: args
+                            .into_iter()
+                            .map(|a| vec![WordPart::SingleQuoted(a)])
+                            .collect(),
                         redirects: pipeline[0].redirects.clone(),
                     };
                     let exit = execute_pipeline(os, proc, &[fake_cmd]).await;
@@ -3526,33 +3599,10 @@ async fn execute_pipeline_checked(
                         || args.first().map(|s| s.as_str()) == Some("-V")
                     {
                         let verbose = args[0] == "-V";
-                        let mut status = 0;
-                        for name in &args[1..] {
-                            match lookup_command(&*os, proc, name, true).await {
-                                Some(CommandLookup::Builtin) => {
-                                    if verbose {
-                                        let label = if is_special(name) {
-                                            "a special shell builtin"
-                                        } else {
-                                            "a shell builtin"
-                                        };
-                                        proc.out_msg(&format!("{name} is {label}"));
-                                    } else {
-                                        proc.out_msg(name);
-                                    }
-                                }
-                                Some(CommandLookup::Function) => {
-                                    if verbose {
-                                        proc.out_msg(&format!("{name} is a shell function"));
-                                    } else {
-                                        proc.out_msg(name);
-                                    }
-                                }
-                                Some(CommandLookup::Path(path)) => proc.out_msg(&path),
-                                None => status = 1,
-                            }
-                        }
-                        return Ok(status);
+                        let names = args[1..].to_vec();
+                        let special = Special::CommandLookup { verbose };
+                        return run_special_redirected(os, proc, &pipeline[0], special, names)
+                            .await;
                     }
                     // `command name args...` — run name bypassing functions
                     let fake_cmd = parser::Command {
@@ -3722,6 +3772,17 @@ fn take_stdin(proc: &mut Process) -> Option<TakenFd> {
 fn give_stdin(proc: &mut Process, stdin: Option<TakenFd>) {
     if let Some(stdin) = stdin {
         proc.put_fd(STDIN, stdin);
+    }
+}
+
+/// Put back the variables a builtin's prefix assignments replaced, last first.
+fn restore_env(proc: &mut Process, saved: Vec<(String, (Option<String>, bool))>) {
+    for (key, (value, exported)) in saved.into_iter().rev() {
+        match value {
+            Some(value) => proc.set_plain_env(&key, &value),
+            None => proc.unset_env(&key),
+        };
+        proc.set_exported(&key, exported);
     }
 }
 
@@ -3944,6 +4005,24 @@ async fn run_pipeline(
             let name = expanded_args[0][0].clone();
             let args: Vec<String> = expanded_args[0][1..].to_vec();
 
+            // A regular builtin sees its prefix assignments, exported, for this command
+            // only; the previous values come back when it ends. `local` is left out, since
+            // it would save the temporary value as the one to restore when the function returns.
+            let mut saved_env = Vec::new();
+            if !is_special(&name) && name != "local" {
+                // A plain set, so `RANDOM=` passes through instead of reseeding the shell.
+                for (k, v) in &expanded_env[0] {
+                    let prev = (
+                        shell_proc.get_env(k).map(str::to_string),
+                        shell_proc.is_exported(k),
+                    );
+                    if shell_proc.set_plain_env(k, v) {
+                        shell_proc.set_exported(k, true);
+                        saved_env.push((k.clone(), prev));
+                    }
+                }
+            }
+
             let mut io_proc = shell_proc.fork();
             // Inherit stdin from shell_proc if present (e.g. CompoundPipeline). A stdin
             // redirect sets the caller's stdin aside until the builtin ends.
@@ -3973,6 +4052,7 @@ async fn run_pipeline(
                 shell_proc.err_msg(&format!("strands-shell: {e}"));
                 shell_proc.clear_err_tx();
                 give_stdin(shell_proc, kept_stdin);
+                restore_env(shell_proc, saved_env);
                 return (1, String::new());
             }
             // Builtin diagnostics follow the command's own stderr redirection.
@@ -4056,6 +4136,7 @@ async fn run_pipeline(
                     }),
                 )
                 .await;
+            restore_env(shell_proc, saved_env);
             if let Err(e) = &result {
                 shell_proc.err_msg(&format!("strands-shell: {name}: {e}"));
             }
@@ -4163,10 +4244,11 @@ async fn run_pipeline(
     let (stdin_back, mut stdin_returned) = tokio::sync::oneshot::channel();
     let mut stdin_back = (!redirects_stdin).then_some(stdin_back);
 
-    // Apply per-command env prefixes, which the command sees exported
+    // Apply per-command env prefixes, which the command sees exported. A plain set, so
+    // `RANDOM=` reaches the command as a value rather than seeding the stage.
     for (i, env) in expanded_env.iter().enumerate() {
         for (k, v) in env {
-            procs[i].set_env(k, v);
+            procs[i].set_plain_env(k, v);
             procs[i].set_exported(k, true);
         }
     }
@@ -4263,7 +4345,8 @@ async fn run_pipeline(
                 state_proc.arg0 = name.clone();
                 // A child shell starts with only the exported variables.
                 state_proc.keep_exported_only();
-                // A child shell starts with default options, not the parent's `set` flags.
+                // A child shell starts with default options, not the parent's `set` flags,
+                // and a tested context around `sh` doesn't reach the child's own `set -e`.
                 state_proc.opt_errexit = false;
                 state_proc.opt_nounset = false;
                 state_proc.opt_xtrace = false;

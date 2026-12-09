@@ -1,0 +1,60 @@
+name: Deliver review queue
+
+on:
+  workflow_call:
+    secrets:
+      role:
+        required: true
+      publisher:
+        required: true
+
+permissions: {}
+
+jobs:
+  deliver:
+    if: >-
+      github.repository == 'strands-agents/shell' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    concurrency: shell-review-queue-delivery
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect the review queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ vars.SHELL_REVIEW_MODE == 'publish' }}
+        shell: bash
+        run: |
+          args=()
+          if [[ "$PUBLISH" == true ]]; then args+=(--publish); fi
+          python3 scripts/collect_review_queue.py "$RUNNER_TEMP/review-queue.json" "${args[@]}"
+      - name: Assume the report delivery role
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          role-to-assume: ${{ secrets.role }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+      - name: Send the snapshot to the report publisher
+        env:
+          PUBLISHER: ${{ secrets.publisher }}
+          PUBLISH: ${{ vars.SHELL_REVIEW_MODE == 'publish' }}
+        run: |
+          aws lambda invoke --function-name "$PUBLISHER" --payload "fileb://$RUNNER_TEMP/review-queue.json" \
+            "$RUNNER_TEMP/response.json" > "$RUNNER_TEMP/invocation.json"
+          jq -e '.StatusCode == 200 and .FunctionError == null' "$RUNNER_TEMP/invocation.json" > /dev/null
+          if [[ "$PUBLISH" == true ]]; then
+            jq -e '.status == "updated" or .status == "posted" or .status == "superseded"' "$RUNNER_TEMP/response.json" > /dev/null
+          else
+            python3 scripts/collect_review_queue.py "$RUNNER_TEMP/review-queue.json" \
+              --verify-preview "$RUNNER_TEMP/response.json"
+          fi

@@ -188,7 +188,7 @@ impl VfsKernel {
             drop(tx);
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
-                buf: Vec::new(),
+                buf: bytes::Bytes::new(),
             })
         } else if flags.write {
             let (tx, rx) = crate::os::pipe(8192);
@@ -246,7 +246,7 @@ impl VfsKernel {
             drop(tx);
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
-                buf: Vec::new(),
+                buf: bytes::Bytes::new(),
             })
         } else if flags.write {
             let (tx, rx) = crate::os::pipe(8192);
@@ -295,6 +295,7 @@ impl Kernel for VfsKernel {
         env.insert("PWD".into(), "/home/lash".into());
         env.insert("PATH".into(), "/usr/bin:/bin".into());
         env.insert("USER".into(), "lash".into());
+        env.insert("SHELL".into(), "/bin/sh".into());
         Process::new(cwd, env)
     }
 
@@ -395,7 +396,7 @@ impl Kernel for VfsKernel {
             drop(tx);
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
-                buf: Vec::new(),
+                buf: bytes::Bytes::new(),
             })
         } else if flags.read && flags.write {
             // Read-write (<>): provide existing data as a reader.
@@ -406,7 +407,7 @@ impl Kernel for VfsKernel {
             drop(tx);
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
-                buf: Vec::new(),
+                buf: bytes::Bytes::new(),
             })
         } else if flags.write {
             // For writes, we use a channel that collects data and flushes to VFS
@@ -877,7 +878,7 @@ impl Kernel for VfsKernel {
         };
         let method_upper = method.to_uppercase();
         for cred in &self.creds {
-            if !url_matches_prefix(&parsed, &cred.url) || leaves_path_scope(&parsed, &cred.url) {
+            if !url_matches_prefix(&parsed, &cred.url) {
                 continue;
             }
             if !cred.methods.is_empty() && !cred.methods.contains(&method_upper) {
@@ -1307,7 +1308,7 @@ fn make_dev_null_fd(proc: &mut Process, flags: &OpenFlags) -> io::Result<Fd> {
         // tx dropped immediately → reader gets EOF
         proc.alloc_fd(FdKind::ChannelReader {
             rx,
-            buf: Vec::new(),
+            buf: bytes::Bytes::new(),
         })
     } else {
         let (tx, _rx) = crate::os::pipe(8192);
@@ -1335,7 +1336,7 @@ fn make_dev_zero_fd(proc: &mut Process, flags: &OpenFlags) -> io::Result<Fd> {
     });
     proc.alloc_fd(FdKind::ChannelReader {
         rx,
-        buf: Vec::new(),
+        buf: bytes::Bytes::new(),
     })
 }
 
@@ -1388,7 +1389,7 @@ fn make_dev_urandom_fd(proc: &mut Process, flags: &OpenFlags) -> io::Result<Fd> 
     });
     proc.alloc_fd(FdKind::ChannelReader {
         rx,
-        buf: Vec::new(),
+        buf: bytes::Bytes::new(),
     })
 }
 
@@ -1484,30 +1485,33 @@ fn url_matches_prefix(url: &url::Url, prefix: &str) -> bool {
     if pre == "/" || pre.is_empty() {
         return true;
     }
-    if req == pre {
-        return true;
-    }
     let boundary = pre.strip_suffix('/').unwrap_or(pre);
-    req.starts_with(boundary) && req.as_bytes().get(boundary.len()) == Some(&b'/')
+    let inside = req == pre
+        || (req.starts_with(boundary) && req.as_bytes().get(boundary.len()) == Some(&b'/'));
+    inside && !leaves_path_scope(req)
 }
 
-/// Whether a server could read `url` as leaving the path of the credential bound
-/// to `prefix`. The URL parser keeps `/alpha/..%2Fbeta` as one segment under
-/// `/alpha/`, but a server that decodes `%2F` or `%5C` before it resolves dot
-/// segments serves `/beta`. A credential bound to a whole host has no path to
-/// leave.
-fn leaves_path_scope(url: &url::Url, prefix: &str) -> bool {
-    let bound_to_path = url::Url::parse(prefix).is_ok_and(|p| !matches!(p.path(), "" | "/"));
-    if !bound_to_path {
-        return false;
+/// Check each decoding stage because intermediaries can decode a path more than
+/// once. Inspect bytes so non-UTF-8 filenames retain their original boundaries.
+fn leaves_path_scope(path: &str) -> bool {
+    use std::borrow::Cow;
+
+    let mut bytes = Cow::Borrowed(path.as_bytes());
+    // Bound work on deeply nested escapes. Ordinary encoded filenames stabilize
+    // after one or two passes, including filenames containing a literal percent.
+    for _ in 0..8 {
+        if bytes
+            .split(|&b| matches!(b, b'/' | b'\\'))
+            .any(|segment| segment.split(|&b| b == b';').next() == Some(b".."))
+        {
+            return true;
+        }
+        match Cow::from(percent_encoding::percent_decode(&bytes)) {
+            Cow::Borrowed(_) => return false,
+            Cow::Owned(decoded) => bytes = Cow::Owned(decoded),
+        }
     }
-    let decoded = url
-        .path()
-        .to_ascii_lowercase()
-        .replace("%2e", ".")
-        .replace("%2f", "/")
-        .replace("%5c", "/");
-    decoded.split('/').any(|segment| segment == "..")
+    true
 }
 
 /// Check if an IP address is private/loopback/link-local/IMDS.
@@ -1665,11 +1669,12 @@ fn without_query(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
 }
 
-/// Refuse a `Host` header that names another host than the URL. The SSRF guard,
-/// the allowlist, and the credential match all judge the URL's host, but a front
-/// end that serves several sites from one address picks the site by `Host`. A
-/// different `Host` would send the request, and any credential on it, to a site
-/// none of them judged.
+/// Check `Host`, each `X-Forwarded-Host` entry, and each actual `host` parameter
+/// in `Forwarded` against the URL. URL-based access and credential checks do not
+/// inspect this proxy metadata. `Forwarded` parameter boundaries and quoted
+/// values follow RFC 7239; extension names and text inside quoted values are not
+/// host parameters. This check does not model nonstandard interpretations in
+/// downstream frameworks or other headers a server may use to select a site.
 fn check_host_header(req: &HttpRequest) -> io::Result<()> {
     let refused = |reason: String| io::Error::new(io::ErrorKind::PermissionDenied, reason);
     let url = url::Url::parse(&req.url).map_err(|_| {
@@ -1679,13 +1684,90 @@ fn check_host_header(req: &HttpRequest) -> io::Result<()> {
         ))
     })?;
     for (name, value) in &req.headers {
-        if name.eq_ignore_ascii_case("host") && !names_host(&url, value) {
+        let matches = if name.eq_ignore_ascii_case("host") {
+            names_host(&url, value)
+        } else if name.eq_ignore_ascii_case("x-forwarded-host") {
+            value.split(',').all(|host| names_host(&url, host))
+        } else if name.eq_ignore_ascii_case("forwarded") {
+            let hosts = forwarded_hosts(value)
+                .ok_or_else(|| refused("access denied: malformed Forwarded header".into()))?;
+            hosts.iter().all(|host| names_host(&url, host))
+        } else {
+            continue;
+        };
+        if !matches {
             return Err(refused(format!(
-                "access denied: Host header {value:?} does not name the host of the URL"
+                "access denied: {name} header {value:?} does not name the host of the URL"
             )));
         }
     }
     Ok(())
+}
+
+/// Read actual `host` parameters in a `Forwarded` header, decoding quoted pairs.
+/// Delimiters inside quoted strings belong to the value, not the parameter list.
+/// Reject unparseable syntax rather than skip a possible host parameter.
+fn forwarded_hosts(mut rest: &str) -> Option<Vec<String>> {
+    let is_token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let mut hosts = Vec::new();
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return Some(hosts);
+        }
+        // RFC 7239 permits empty pairs, and HTTP lists permit empty elements.
+        if rest.starts_with([',', ';']) {
+            rest = &rest[1..];
+            continue;
+        }
+        let key_end = rest.bytes().take_while(|b| is_token(*b)).count();
+        if key_end == 0 {
+            return None;
+        }
+        let is_host = rest[..key_end].eq_ignore_ascii_case("host");
+        rest = rest[key_end..].trim_start_matches([' ', '\t']);
+        rest = rest.strip_prefix('=')?.trim_start_matches([' ', '\t']);
+        let value = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut decoded = String::new();
+            let mut chars = quoted.char_indices();
+            loop {
+                let (i, mut c) = chars.next()?;
+                if c == '"' {
+                    rest = &quoted[i + 1..];
+                    break;
+                }
+                if c == '\\' {
+                    c = chars.next()?.1;
+                }
+                if c.is_ascii_control() && c != '\t' {
+                    return None;
+                }
+                decoded.push(c);
+            }
+            decoded
+        } else {
+            // Keep accepting unquoted `ip:port` and `[v6]` values for every
+            // parameter. RFC 7239 wants them quoted, but clients often send
+            // `for=192.0.2.43:47011`, and none of these bytes can end a pair.
+            let end = rest
+                .bytes()
+                .take_while(|b| is_token(*b) || matches!(*b, b':' | b'[' | b']'))
+                .count();
+            if end == 0 {
+                return None;
+            }
+            let value = rest[..end].to_string();
+            rest = &rest[end..];
+            value
+        };
+        rest = rest.trim_start_matches([' ', '\t']);
+        if !rest.is_empty() && !rest.starts_with([',', ';']) {
+            return None;
+        }
+        if is_host {
+            hosts.push(value);
+        }
+    }
 }
 
 /// Whether a `Host` header `value` names `url`'s host, and its port when it gives one.
@@ -1740,7 +1822,10 @@ impl reqwest::dns::Resolve for SafeResolver {
 
 #[cfg(test)]
 mod url_safety_tests {
-    use super::{check_url_safe, names_host, url_matches_prefix};
+    use super::{
+        check_host_header, check_url_safe, forwarded_hosts, names_host, url_matches_prefix,
+    };
+    use crate::os::HttpRequest;
 
     // A1: IPv6 literals (incl. IPv4-mapped IMDS) must be blocked by
     // `check_url_safe` ITSELF — not merely by the SafeResolver/connection
@@ -1851,6 +1936,128 @@ mod url_safety_tests {
     }
 
     #[test]
+    fn forwarded_hosts_reads_every_host_pair() {
+        assert_eq!(forwarded_hosts("host=a.example").unwrap(), ["a.example"]);
+        assert_eq!(
+            forwarded_hosts(r#"for=192.0.2.1;Host="a.example:8080";proto=https"#).unwrap(),
+            ["a.example:8080"]
+        );
+        assert_eq!(
+            forwarded_hosts("host=a.example, for=192.0.2.1;host=b.example").unwrap(),
+            ["a.example", "b.example"]
+        );
+        assert_eq!(
+            forwarded_hosts("host=a.example;host=b.example").unwrap(),
+            ["a.example", "b.example"]
+        );
+        assert_eq!(
+            forwarded_hosts("host=127.0.0.1:8080,host=[2001:db8::1]:8080").unwrap(),
+            ["127.0.0.1:8080", "[2001:db8::1]:8080"]
+        );
+    }
+
+    #[test]
+    fn forwarded_hosts_preserves_quoted_values() {
+        for (field, expected) in [
+            (
+                r#"ext="hello;host=other.example";host=a.example"#,
+                "a.example",
+            ),
+            (
+                r#"ext="hello,host=other.example";host=a.example"#,
+                "a.example",
+            ),
+            (
+                r#"ext="hello\";host=other.example";host=a.example"#,
+                "a.example",
+            ),
+            (r#"ext="hello\\";host=a.example"#, "a.example"),
+            (r#"host="a.ex\ample.com""#, "a.example.com"),
+        ] {
+            assert_eq!(forwarded_hosts(field).unwrap(), [expected], "{field}");
+        }
+        for field in [
+            "for=192.0.2.1;proto=https",
+            r#"ext="hello;host=other.example""#,
+            r#"ext="hello,host=other.example""#,
+            r#"ext="""#,
+            " , ; for=unknown; , ",
+        ] {
+            assert!(forwarded_hosts(field).unwrap().is_empty(), "{field}");
+        }
+    }
+
+    #[test]
+    fn forwarded_hosts_accepts_unquoted_addresses() {
+        for field in [
+            "for=192.0.2.43:47011",
+            "for=[2001:db8::1]",
+            "for=[2001:db8::1]:4711;proto=https",
+        ] {
+            assert_eq!(forwarded_hosts(field), Some(vec![]), "{field:?}");
+        }
+        assert_eq!(
+            forwarded_hosts("for=192.0.2.43:47011;host=other.example"),
+            Some(vec!["other.example".to_string()])
+        );
+    }
+
+    #[test]
+    fn forwarded_hosts_rejects_malformed_fields() {
+        for field in [
+            "host",
+            "host=",
+            "=a.example",
+            "host=a.example host=other.example",
+            r#"host="a.example"host=other.example"#,
+            r#"ext="unterminated;host=other.example"#,
+            "ext=\"trailing\\",
+            r#"ext=bare"quote;host=other.example"#,
+            "ext=bad\\escape;host=other.example",
+            "ext=bad/value;host=other.example",
+            "höst=a.example",
+            "ext=\"line\rbreak\";host=a.example",
+            "ext=\"line\nbreak\";host=a.example",
+            "ext=\"escaped\\\nbreak\";host=a.example",
+        ] {
+            assert!(forwarded_hosts(field).is_none(), "{field:?}");
+        }
+    }
+
+    #[test]
+    fn host_header_checks_every_forwarded_host() {
+        let request = |value: &str| HttpRequest {
+            method: "GET".into(),
+            url: "https://api.example.com/x".into(),
+            headers: vec![("Forwarded".into(), value.into())],
+            body: None,
+            insecure: false,
+            max_response: 0,
+        };
+        for value in [
+            "host=api.example.com",
+            r#"host="api.exam\ple.com""#,
+            r#"ext="hello;host=other.example";host=api.example.com"#,
+            r#"ext="hello,host=other.example""#,
+            "for=192.0.2.1;proto=https",
+            r#"host=api.example.com,for=192.0.2.2;host="api.example.com:443""#,
+        ] {
+            assert!(check_host_header(&request(value)).is_ok(), "{value}");
+        }
+        for value in [
+            "host=other.example",
+            "host=api.example.com,host=other.example",
+            "host=api.example.com;host=other.example",
+            r#"ext="hello;host=api.example.com";host=other.example"#,
+            r#"host="other\.example""#,
+            r#"ext="unterminated;host=api.example.com"#,
+        ] {
+            let err = check_host_header(&request(value)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{value}");
+        }
+    }
+
+    #[test]
     fn check_url_safe_allows_public_hosts() {
         for u in [
             "http://example.com/",
@@ -1910,6 +2117,54 @@ mod url_safety_tests {
             "http://h.example.com/v1",
             "http://h.example.com/v1"
         ));
+    }
+
+    #[test]
+    fn path_grants_check_decoded_segments() {
+        use crate::os::Kernel;
+        use crate::vfs_config::{CredKind, ResolvedCred};
+
+        let prefix = "http://127.0.0.1/catalog";
+        let credential = ResolvedCred {
+            url: prefix.into(),
+            methods: vec!["GET".into()],
+            kind: CredKind::Bearer,
+            api_key: "test-value".into(),
+            param: None,
+        };
+        let mut kernel = super::VfsKernel::new(super::Vfs::new(), vec![credential]);
+        kernel.allowed_url_prefixes.push(prefix.into());
+        // An ordinary space encoded beyond the inspection limit.
+        let deeply_encoded = format!("/catalog/book%{}20list", "25".repeat(8));
+        for (path, granted) in [
+            ("/catalog", true),
+            ("/catalog/book%20list%3Bedition?discount=10%25", true),
+            ("/catalogue", false),
+            ("/catalog/discount%2520name", true),
+            ("/catalog/50%25", true),
+            // Both paths stay inside the fixture directory. Only an exact
+            // parent segment, visible after two decoding passes, denies a grant.
+            ("/catalog/shelf/%252e%252e", false),
+            ("/catalog/shelf/%252e%252ebook", true),
+            // A decoded backslash also separates the final parent segment.
+            ("/catalog/shelf%5C..", false),
+            (deeply_encoded.as_str(), false),
+        ] {
+            let url = format!("http://127.0.0.1{path}");
+            assert_eq!(kernel.check_url(&url).is_ok(), granted, "{path}");
+            assert_eq!(
+                !kernel.resolve_credential(&url, "GET").is_empty(),
+                granted,
+                "{path}"
+            );
+            assert!(kernel.resolve_credential(&url, "POST").is_empty());
+        }
+        let host = "http://127.0.0.1";
+        kernel.allowed_url_prefixes = vec![host.into()];
+        kernel.creds[0].url = host.into();
+        let url = format!("{host}{deeply_encoded}");
+        assert!(kernel.check_url(&url).is_ok());
+        assert!(!kernel.resolve_credential(&url, "GET").is_empty());
     }
 
     #[test]

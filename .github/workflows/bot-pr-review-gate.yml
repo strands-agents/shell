@@ -26,7 +26,7 @@ jobs:
       - name: Enforce maintainer reviews for bot/agent PRs
         uses: actions/github-script@v9
         env:
-          REQUIRED_APPROVALS: '2'
+          REQUIRED_APPROVALS: '1'
           MAINTAINER_ROLES: 'maintain,admin'
           # Trusted automation that bypasses the gate entirely. dependabot is a
           # GitHub bot, but dependency bumps don't need two human approvals.

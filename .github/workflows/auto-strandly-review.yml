@@ -1,0 +1,187 @@
+name: Strands pull request review
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+  issue_comment:
+    types: [created]
+
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: Pull request number to review
+        required: true
+        type: string
+      head_sha:
+        description: Full commit ID from the pull request event
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pull_number || github.event.comment.id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
+jobs:
+  authorization:
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       !contains(fromJSON(vars.STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS || '[]'), github.event.pull_request.user.login)) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       github.event.comment.body == '/strands review')
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.manual-target.outputs.result == 'draft' && 'manual-approval' || steps.check.outputs.approval-env }}
+      head-sha: ${{ github.event.pull_request.head.sha || steps.check.outputs.head-sha }}
+    steps:
+      - id: check
+        uses: strands-agents/devtools/authorization-check@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+        with:
+          username: ${{ github.event.comment.user.login || github.event.pull_request.user.login }}
+          allowed-roles: 'triage,write,maintain,admin'
+      - name: Check draft status for a manual request
+        if: github.event_name == 'issue_comment'
+        id: manual-target
+        uses: actions/github-script@v9
+        with:
+          result-encoding: string
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: context.payload.issue.number
+            });
+            return pr.draft ? 'draft' : 'ready';
+
+  request-review:
+    needs: authorization
+    environment:
+      name: ${{ needs.authorization.outputs.environment }}
+      deployment: false
+    permissions:
+      actions: write
+      pull-requests: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch a review for the current commit
+        uses: actions/github-script@v9
+        env:
+          HEAD_SHA: ${{ needs.authorization.outputs.head-sha }}
+        with:
+          script: |
+            const number = context.payload.pull_request?.number ?? context.payload.issue.number;
+            const target = { ...context.repo, pull_number: number };
+            const { data: current } = await github.rest.pulls.get(target);
+            if (current.state === 'open' && current.base.ref === 'main' && current.head.sha === process.env.HEAD_SHA) {
+              await github.rest.actions.createWorkflowDispatch({
+                ...context.repo,
+                workflow_id: 'auto-strandly-review.yml',
+                ref: 'main',
+                inputs: { pull_number: String(number), head_sha: current.head.sha }
+              });
+            }
+
+  prepare-review:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      current: ${{ steps.target.outputs.current }}
+    steps:
+      - name: Check the requested commit
+        id: target
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { pull_number, head_sha } = context.payload.inputs;
+            if (!/^[1-9][0-9]*$/.test(pull_number) || !/^[0-9a-f]{40}$/.test(head_sha)) {
+              throw new Error('Supply a pull request number and full commit ID.');
+            }
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
+            if (pr.state !== 'open' || pr.base.ref !== 'main' || pr.head.sha !== head_sha) return;
+            core.setOutput('head-repo', pr.head.repo.full_name);
+            core.setOutput('head-ref', pr.head.ref);
+            core.setOutput('current', 'true');
+      - name: Prepare the review
+        if: steps.target.outputs.current == 'true'
+        uses: strands-agents/devtools/strands-command/actions/strands-input-parser@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+        with:
+          command: review
+          issue_id: ${{ inputs.pull_number }}
+          head_sha: ${{ inputs.head_sha }}
+          head_repo: ${{ steps.target.outputs.head-repo }}
+          head_ref: ${{ steps.target.outputs.head-ref }}
+          system_prompt_suffix: >-
+            Read CONTRIBUTING.md from the trusted target branch. Follow the reviewer’s
+            evidence-based guidance: inspect the diff as source, cite affected lines,
+            explain the impact, and distinguish observed behavior from assumptions.
+            Submit findings for the requested commit only while the PR is open and current.
+            Start the summary comment with the line **Assessment**: VERDICT (reviewed at `SHA`),
+            where VERDICT is Approve, Request Changes or Comment and SHA is the first 7
+            characters of the commit you reviewed. The review queue reads that line.
+
+  review:
+    needs: prepare-review
+    if: needs.prepare-review.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Run the read-only Strands reviewer
+        env:
+          UV_NO_CONFIG: 'true'
+        uses: strands-agents/devtools/strands-command/actions/strands-agent-runner@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+        with:
+          aws_role_arn: ${{ secrets.AWS_ROLE_ARN }}
+          sessions_bucket: ${{ secrets.AGENT_SESSIONS_BUCKET }}
+          write_permission: 'false'
+          model_id: global.anthropic.claude-opus-5-5
+          reasoning_effort: high
+
+  publish:
+    needs: [prepare-review, review]
+    if: always() && needs.prepare-review.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Check that the reviewed commit is still current
+        id: target
+        if: ${{ !cancelled() && needs.prepare-review.result == 'success' }}
+        uses: actions/github-script@v9
+        with:
+          result-encoding: string
+          script: |
+            const { pull_number, head_sha } = context.payload.inputs;
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
+            return pr.state === 'open' && pr.base.ref === 'main' && pr.head.sha === head_sha;
+      - name: Publish review results and clean up the running label
+        id: finalize
+        if: ${{ !cancelled() && steps.target.outputs.result == 'true' }}
+        uses: strands-agents/devtools/strands-command/actions/strands-finalize@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+      - name: Remove the running label if publication did not finish
+        if: always() && steps.finalize.outcome != 'success'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            try {
+              await github.rest.issues.removeLabel({
+                ...context.repo,
+                issue_number: Number(context.payload.inputs.pull_number),
+                name: 'strands-running'
+              });
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
