@@ -14,11 +14,11 @@ treated as a security issue, including:
 
 - Reading or writing files beyond explicitly bound paths (filesystem
   mediation bypass)
-- Defeating SSRF and metadata-service protections (e.g. reaching RFC1918,
-  link-local, loopback, or IMDS/ECS-task-role addresses through `curl` or
-  `http_request`)
-- Exfiltrating or misrouting injected HTTP credentials (credential injection
-  bypass)
+- Bypassing the URL checks for `curl` or `http_request`, or the address checks
+  on hostnames Shell resolves, to reach private networks or metadata services
+- Exposing injected HTTP credentials outside the documented trust boundary,
+  including sending them to a URL outside their configured prefix or forwarding
+  them on a redirect (see [Trusted HTTP proxies](#trusted-http-proxies))
 - Escaping Kernel mediation to make direct syscalls, `fork`/`exec`, or
   otherwise reach the host environment
 - Crafted input that causes the shell engine to panic, consume unbounded
@@ -32,8 +32,6 @@ treated as a security issue, including:
 - Discrepancies between how the SSRF guard parses a URL and how the HTTP
   client interprets it (e.g. userinfo injection, encoding tricks, scheme
   confusion)
-- Any mechanism that causes credentials to be sent to a destination other
-  than the originally-matched URL prefix, including via redirects
 - One MCP client session accessing state (VFS, environment, credentials)
   belonging to another session on the same server process
 
@@ -46,8 +44,10 @@ network, and credential operations flow through this interface. The default
 
 1. **Filesystem isolation** — in-memory VFS with explicit bind mounts; no path
    can escape declared mounts
-2. **Network SSRF guard** — two-layer check: URL-level parse + DNS-resolution-time
-   IP filtering via `SafeResolver`. Blocks RFC1918, link-local, loopback, IMDS,
+2. **Network access** — Shell checks the requested URL. By default, its native
+   resolver (`SafeResolver`) also filters the addresses returned for the hostname
+   Shell connects to, whether it belongs to the destination or a proxy.
+   The filter blocks RFC1918, link-local, loopback, IMDS,
    `0.0.0.0/8`, two cloud metadata addresses outside `169.254.0.0/16`, and
    the IPv4 address inside IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64
    (`64:ff9b::/96`; all of `64:ff9b:1::/48`), 6to4, and Teredo IPv6 addresses.
@@ -60,6 +60,29 @@ Custom Kernel implementations (for embedding in other runtimes) carry their own
 security properties. Reports about the `VfsKernel` implementation are in scope;
 reports about third-party Kernel implementations should go to those maintainers.
 
+### Trusted HTTP proxies
+
+The default native kernel trusts the proxy you configure in the host process
+environment. Keep these settings under operator control. `HTTP_PROXY` and
+`HTTPS_PROXY` select proxies for HTTP and HTTPS destinations. `ALL_PROXY`
+provides a fallback. `NO_PROXY` lists destinations to reach directly. Each
+variable also has a lowercase form. Uppercase takes precedence. To use direct
+connections for all destinations, unset both forms of `HTTP_PROXY`, `HTTPS_PROXY`,
+and `ALL_PROXY`.
+When `REQUEST_METHOD` is set, the native client ignores environment proxies.
+
+Shell checks the requested URL on either route. By default, it rejects a proxy
+hostname that resolves only to blocked addresses. If the proxy resolves the
+destination, configure the proxy to enforce your destination address restrictions.
+
+A proxy can read injected credentials on plain HTTP requests or when it
+terminates TLS for inspection. A proxy that only tunnels a verified HTTPS
+connection cannot read the headers. The default native client uses bundled
+Mozilla roots, so it rejects an inspection certificate trusted only by the host
+operating system. Shell's `curl -k` (`--insecure`) disables
+certificate verification, so Shell cannot authenticate the destination. The
+agent can read response bodies. Trust the destination and any proxy that can
+read credentials to keep them out of responses.
 
 ## Out of Scope
 
