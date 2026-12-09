@@ -11,6 +11,35 @@ from review_publication import WORKFLOW, candidate_runs, parser_review_head, pub
 
 
 class ReviewQueueTests(unittest.TestCase):
+    def test_report_credits_use_the_report_day_and_latest_human_writer_opinions(self):
+        # 05:00 Pacific is 13:00 UTC in December.
+        start = '2026-12-09T13:00:00Z'
+        observed = int(queue.datetime.fromisoformat('2026-12-09T15:00:00+00:00').timestamp())
+        def review(login, when=start, state='APPROVED', kind='User'):
+            return {'state': state, 'submittedAt': when, 'author': {'login': login, '__typename': kind}}
+        def connection(nodes, more=False):
+            return {'nodes': nodes, 'pageInfo': {'hasNextPage': more, 'endCursor': 'cursor'}}
+        def pr(number, reviews, **extra):
+            return dict({'id': 'PR_id', 'number': number, 'author': {'login': 'author'}, 'state': 'OPEN',
+                         'updatedAt': start, 'mergedAt': None, 'reviewDecision': 'APPROVED',
+                         'reviews': connection(reviews)}, **extra)
+        opinions = [review('ada'), review('author'), review('strandly-the-agent'), review('strandly-box'),
+                    review('old', '2026-12-09T12:59:59Z'), review('bot', kind='Bot'),
+                    review('comment', state='COMMENTED'), review('former', state='DISMISSED')]
+        first = pr(1, [])
+        first['reviews'] = connection(opinions, True)
+        merged = pr(2, [review('lin'), review('late', '2026-12-09T14:30:00Z')], state='MERGED',
+                    mergedAt='2026-12-09T14:00:00Z')
+        pages = [dict(repository={'pullRequests': connection([first, pr(3, [review('ada')], reviewDecision='REVIEW_REQUIRED')], True)}),
+                 dict(node={'page': connection([review('lin')])}),
+                 dict(repository={'pullRequests': connection([merged, pr(4, [review('ada'), review('lin', state='CHANGES_REQUESTED')]),
+                                      pr(5, [], updatedAt='2026-12-09T12:59:59Z')], True)})]
+        with patch.object(queue, 'gh', side_effect=[subprocess.CompletedProcess('gh', 0, json.dumps({'data': data}), '') for data in pages]) as gh:
+            result = queue.report_approvals(observed)
+        self.assertEqual(gh.call_count, 3)
+        self.assertEqual(result, {'1': {'merged': False, 'reviewers': {'ada': observed-7200, 'lin': observed-7200}},
+                                  '2': {'merged': True, 'reviewers': {'lin': observed-7200}}})
+
     def test_only_the_trusted_review_workflow_can_supply_a_run_by_id(self):
         when = '2026-12-02T18:55:39Z'
         run = dict(id=9, path=f'.github/workflows/{WORKFLOW}', head_branch='main',
