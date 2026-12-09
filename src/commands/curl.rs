@@ -467,7 +467,6 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 req_headers.push(("Authorization".to_string(), format!("Basic {}", b64)));
             }
         }
-        credentials.prepare_request(&mut req_headers);
         let http_req = crate::os::HttpRequest {
             method: method.clone(),
             url: request_url,
@@ -481,12 +480,9 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
             max_response,
         };
 
-        let result = within(
-            deadline,
-            os.http_request_with_encoding_policy(http_req, credentials.is_active()),
-        )
-        .await
-        .and_then(|response| credentials.protect(response, redirects_left > 0, &method));
+        let result = within(deadline, credentials.send(os, http_req))
+            .await
+            .and_then(|response| credentials.protect(response, redirects_left > 0, &method));
         let (r, modified) = match result {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {

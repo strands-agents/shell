@@ -60,8 +60,8 @@ network, and credential operations flow through this interface. The default
    representation when it has no body.
    Before following a redirect or returning headers or body bytes to the agent,
    `curl` filters the injected value in its literal, URL-encoded, form-encoded,
-   and common JSON-escaped spellings, including Unicode escapes in JSON
-   strings. This is a best-effort defense against
+   and JSON-escaped spellings. Shell recognizes those escapes even when a
+   response mixes text with JSON. This is a best-effort defense against
    accidental reflection. Grant credentials only to services you trust with the
    original value. A service that receives a key can transform it in other ways.
 4. **No syscalls** — pure userspace shell; no `fork`, `exec`, or raw syscall paths

@@ -1549,16 +1549,6 @@ pub trait Kernel: Send + Sync {
             "HTTP not available",
         ))
     }
-    /// Send a request for `curl`. When `preserve_encoding` is true, keep the
-    /// response's encoding headers and bytes together so `curl` can inspect them.
-    /// Kernels that already return the wire representation can use this default.
-    async fn http_request_with_encoding_policy(
-        &self,
-        req: HttpRequest,
-        _preserve_encoding: bool,
-    ) -> io::Result<HttpResponse> {
-        self.http_request(req).await
-    }
     /// Return the handler for commands that Shell does not implement.
     ///
     /// The default is `None`, which keeps `command not found` and status 127.

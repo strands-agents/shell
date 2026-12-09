@@ -4,17 +4,26 @@ use std::io;
 use aho_corasick::{AhoCorasick, MatchKind};
 use percent_encoding::percent_decode;
 
-use crate::os::HttpResponse;
+use crate::os::{HttpRequest, HttpResponse, Kernel};
+
+tokio::task_local! {
+    // Scope this to the transport future. Concurrent public downloads keep their
+    // native decoding behavior, even when an embedding app enables gzip.
+    static PRESERVE_RESPONSE_ENCODING: bool;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn preserve_response_encoding() -> bool {
+    PRESERVE_RESPONSE_ENCODING
+        .try_with(|active| *active)
+        .unwrap_or(false)
+}
 
 /// Protect every hop using only the values the kernel supplied for the original request.
 #[derive(Default)]
 pub(crate) struct ResponseCredentials(Option<AhoCorasick>);
 
 impl ResponseCredentials {
-    pub(crate) fn is_active(&self) -> bool {
-        self.0.is_some()
-    }
-
     pub(crate) fn from_injected(fields: &[(String, String)]) -> io::Result<Self> {
         let mut patterns = Vec::new();
         for (name, value) in fields {
@@ -42,15 +51,25 @@ impl ResponseCredentials {
     }
 
     /// Ask every hop of an authenticated transfer for one complete, inspectable body.
-    pub(crate) fn prepare_request(&self, headers: &mut Vec<(String, String)>) {
-        if self.is_active() {
-            headers.retain(|(name, _)| {
+    pub(crate) async fn send(
+        &self,
+        kernel: &dyn Kernel,
+        mut request: HttpRequest,
+    ) -> io::Result<HttpResponse> {
+        let active = self.0.is_some();
+        if active {
+            request.headers.retain(|(name, _)| {
                 !["accept-encoding", "te", "range", "if-range"]
                     .iter()
                     .any(|field| name.eq_ignore_ascii_case(field))
             });
-            headers.push(("Accept-Encoding".into(), "identity".into()));
+            request
+                .headers
+                .push(("Accept-Encoding".into(), "identity".into()));
         }
+        PRESERVE_RESPONSE_ENCODING
+            .scope(active, kernel.http_request(request))
+            .await
     }
 
     /// Return the response and whether its body or headers changed.
@@ -147,15 +166,6 @@ fn add_patterns(patterns: &mut Vec<String>, key: &str) {
         return;
     }
     patterns.push(key.to_owned());
-    // JSON encoders can escape quotes, backslashes, control characters and slashes.
-    let quoted = serde_json::Value::String(key.to_owned()).to_string();
-    let escaped = &quoted[1..quoted.len() - 1];
-    if escaped != key {
-        patterns.push(escaped.to_owned());
-    }
-    if escaped.contains('/') {
-        patterns.push(escaped.replace('/', r"\/"));
-    }
     let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
     if encoded != key {
         if encoded.contains('+') {
@@ -172,14 +182,57 @@ fn withheld() -> io::Error {
     )
 }
 
-/// Inspect raw bytes, percent-decoded bytes, and form-decoded bytes. Decoding is only
-/// for matching: callers keep the wire spelling of everything outside a match.
-fn any_view(bytes: &[u8], mut visit: impl FnMut(&[u8]) -> bool) -> bool {
-    if visit(bytes) {
+#[derive(Clone, Copy)]
+enum Spelling {
+    Wire,
+    Url,
+    Json,
+}
+
+/// Return the Unicode scalar and number of source bytes of one JSON escape.
+fn json_escape(bytes: &[u8]) -> Option<(char, usize)> {
+    let [b'\\', next, ..] = bytes else {
+        return None;
+    };
+    let ch = match next {
+        b'"' | b'\\' | b'/' => char::from(*next),
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => {
+            let code_unit = |source: &[u8]| {
+                source
+                    .strip_prefix(br"\u")?
+                    .get(..4)?
+                    .iter()
+                    .try_fold(0u16, |n, &digit| {
+                        Some((n << 4) | char::from(digit).to_digit(16)? as u16)
+                    })
+            };
+            let first = code_unit(bytes)?;
+            if let Some(ch) = char::from_u32(u32::from(first)) {
+                return Some((ch, 6));
+            }
+            let second = code_unit(&bytes[6..])?;
+            return char::decode_utf16([first, second])
+                .next()?
+                .ok()
+                .map(|ch| (ch, 12));
+        }
+        _ => return None,
+    };
+    Some((ch, 2))
+}
+
+/// Decoding is only for comparison. Preserve the spelling of bytes outside a match.
+fn any_view(bytes: &[u8], mut visit: impl FnMut(&[u8], Spelling) -> bool) -> bool {
+    if visit(bytes, Spelling::Wire) {
         return true;
     }
     let decoded: Cow<'_, [u8]> = percent_decode(bytes).into();
-    if matches!(decoded, Cow::Owned(_)) && visit(&decoded) {
+    if matches!(decoded, Cow::Owned(_)) && visit(&decoded, Spelling::Url) {
         return true;
     }
     if bytes.contains(&b'+') {
@@ -188,53 +241,34 @@ fn any_view(bytes: &[u8], mut visit: impl FnMut(&[u8]) -> bool) -> bool {
             .map(|&b| if b == b'+' { b' ' } else { b })
             .collect();
         let decoded: Cow<'_, [u8]> = percent_decode(&form).into();
-        return visit(&decoded);
+        if visit(&decoded, Spelling::Url) {
+            return true;
+        }
+    }
+    if bytes.contains(&b'\\') {
+        let mut view = Vec::with_capacity(bytes.len());
+        let mut remaining = bytes;
+        while let Some((&byte, rest)) = remaining.split_first() {
+            if let Some((ch, width)) = json_escape(remaining) {
+                view.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                remaining = &remaining[width..];
+            } else {
+                view.push(byte);
+                remaining = rest;
+            }
+        }
+        return view.len() < bytes.len() && visit(&view, Spelling::Json);
     }
     false
 }
 
 fn contains_secret(bytes: &[u8], secrets: &AhoCorasick) -> bool {
-    any_view(bytes, |view| secrets.is_match(view))
+    any_view(bytes, |view, _| secrets.is_match(view))
 }
 
 fn redacted(bytes: &[u8], secrets: &AhoCorasick) -> io::Result<Option<Vec<u8>>> {
-    if !bytes.contains(&b'\\') {
-        return redact_wire_bytes(bytes, secrets);
-    }
-
-    // Decode individual JSON strings so optional Unicode escapes, including
-    // surrogate pairs, compare equal to literal characters. Preserve the wire
-    // spelling of other fields, duplicate keys, numbers, and whitespace.
-    let mut scan = 0;
-    let mut copied = 0;
-    let mut safe = Vec::new();
-    while let Some(quote) = bytes[scan..].iter().position(|&b| b == b'"') {
-        let start = scan + quote;
-        let mut strings =
-            serde_json::Deserializer::from_slice(&bytes[start..]).into_iter::<String>();
-        let Some(Ok(text)) = strings.next() else {
-            break;
-        };
-        scan = start + strings.byte_offset();
-        if bytes[start..scan].contains(&b'\\')
-            && let Some(clean) = redact_wire_bytes(text.as_bytes(), secrets)?
-        {
-            safe.extend_from_slice(&bytes[copied..start]);
-            let clean = std::str::from_utf8(&clean).map_err(|_| withheld())?;
-            serde_json::to_writer(&mut safe, clean).map_err(|_| withheld())?;
-            copied = scan;
-        }
-    }
-    if copied == 0 {
-        return redact_wire_bytes(bytes, secrets);
-    }
-    safe.extend_from_slice(&bytes[copied..]);
-    Ok(Some(redact_wire_bytes(&safe, secrets)?.unwrap_or(safe)))
-}
-
-fn redact_wire_bytes(bytes: &[u8], secrets: &AhoCorasick) -> io::Result<Option<Vec<u8>>> {
     let mut covered = Vec::new();
-    any_view(bytes, |view| {
+    any_view(bytes, |view, spelling| {
         let mut decoded_pos = 0;
         let mut wire_pos = 0;
         // Matches arrive in order. Translate their endpoints back to wire offsets
@@ -244,11 +278,20 @@ fn redact_wire_bytes(bytes: &[u8], secrets: &AhoCorasick) -> io::Result<Option<V
                 return end;
             }
             while decoded_pos < end {
-                wire_pos += match &bytes[wire_pos..] {
-                    [b'%', hi, lo, ..] if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() => 3,
-                    _ => 1,
+                let remaining = &bytes[wire_pos..];
+                let (consumed, produced) = match (spelling, remaining) {
+                    (Spelling::Json, _) => {
+                        json_escape(remaining).map_or((1, 1), |(ch, width)| (width, ch.len_utf8()))
+                    }
+                    (Spelling::Url, [b'%', hi, lo, ..])
+                        if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() =>
+                    {
+                        (3, 1)
+                    }
+                    _ => (1, 1),
                 };
-                decoded_pos += 1;
+                wire_pos += consumed;
+                decoded_pos += produced;
             }
             wire_pos
         };
@@ -397,6 +440,16 @@ mod tests {
         assert_eq!(
             response.body,
             br#"{ "label":"*", "label":"*", "mark":"*", "keep":"\u0026" }"#
+        );
+    }
+
+    #[test]
+    fn mixed_text_keeps_unmatched_bytes_around_json_escapes() {
+        let body = br#"12" print: {"edition":"spring\u002Bsummer"} / \u2603 / \uD800"#;
+        let response = protect("/catalog", body, &["spring+summer"]);
+        assert_eq!(
+            response.body,
+            br#"12" print: {"edition":"*"} / \u2603 / \uD800"#
         );
     }
 
