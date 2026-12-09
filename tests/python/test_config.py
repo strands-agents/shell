@@ -31,6 +31,7 @@ def test_default_shell_reports_default_config():
     assert cfg.binds == ()
     assert cfg.credentials == ()
     assert cfg.allowed_urls == ()
+    assert cfg.default_url_access == "public"
     assert cfg.env == {}
     assert cfg.umask == 0o022
     # The builder defaults to a 30s per-command timeout, and the snapshot
@@ -74,6 +75,37 @@ def test_config_reports_allowed_urls_env_umask_timeout():
     assert cfg.env == {"PROJECT": "demo", "STAGE": "prod"}
     assert cfg.umask == 0o027
     assert cfg.timeout == 12.5
+
+
+def test_config_reports_default_url_access():
+    cfg = Shell(default_url_access="deny", allowed_urls=["https://api.example.com/"]).config
+    assert cfg.default_url_access == "deny"
+    assert cfg.allowed_urls == ("https://api.example.com/",)
+
+
+def test_default_url_access_rejects_unknown_values():
+    with pytest.raises(ValueError, match="default_url_access"):
+        Shell(default_url_access="open")
+
+
+def test_default_url_access_all_rejects_allowed_urls():
+    with pytest.raises(RuntimeError, match="remove allowed_urls"):
+        Shell(default_url_access="all", allowed_urls=["https://api.example.com/"])
+
+
+def test_default_url_access_argument_wins_over_config_file(host_dir):
+    config_path = os.path.join(host_dir, "shell.toml")
+    with open(config_path, "w") as f:
+        f.write('default_url_access = "deny"\n')
+    assert Shell(config_file=config_path).config.default_url_access == "deny"
+    cfg = Shell(config_file=config_path, default_url_access="all").config
+    assert cfg.default_url_access == "all"
+
+
+def test_default_url_access_deny_refuses_curl():
+    out = Shell(default_url_access="deny").run("curl -sS https://example.com/")
+    assert out.status == 1
+    assert "is not in allowed_urls" in out.stderr
 
 
 def test_config_reports_overridden_limits():

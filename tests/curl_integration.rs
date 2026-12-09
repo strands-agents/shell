@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
-use strands_shell::Shell;
 use strands_shell::os::{
     DirEntry, Fd, FileStat, HttpRequest, HttpResponse, Kernel, OpenFlags, Process,
 };
+use strands_shell::{Shell, UrlAccess};
 
 fn rt() -> (tokio::runtime::Runtime, tokio::task::LocalSet) {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -2472,4 +2472,205 @@ fn curl_requests_complete_responses_and_withholds_unsupported_representations() 
             }
         }
     }));
+}
+
+#[test]
+fn curl_deny_refuses_unlisted_urls_before_resolving_them() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_server().await;
+        let mut shell = Shell::builder()
+            .default_url_access(UrlAccess::Deny)
+            .build()
+            .unwrap();
+
+        // `.invalid` never resolves, so a DNS error here would mean the
+        // request got past the check.
+        for url in [
+            format!("{base}/hello"),
+            "https://unresolvable.invalid/?api_key=secret".to_string(),
+        ] {
+            let out = shell.run(&format!("curl -sS '{url}'")).await;
+            assert_eq!(out.status, 1, "{url}: {}", out.stderr);
+            assert!(
+                out.stderr.contains("is not in allowed_urls"),
+                "{url}: {}",
+                out.stderr
+            );
+            assert!(!out.stderr.contains("secret"), "{}", out.stderr);
+        }
+    }));
+}
+
+#[test]
+fn curl_deny_reaches_only_allowed_urls() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let listed = start_server().await;
+        let unlisted = start_server().await;
+        let mut shell = Shell::builder()
+            .default_url_access(UrlAccess::Deny)
+            .allow_url(&listed)
+            .build()
+            .unwrap();
+
+        let out = shell.run(&format!("curl -sS {listed}/hello")).await;
+        assert_eq!(out.stdout, "Hello, World!", "{}", out.stderr);
+
+        let out = shell.run(&format!("curl -sS {unlisted}/hello")).await;
+        assert_eq!(out.status, 1, "{}", out.stderr);
+        assert!(
+            out.stderr.contains("is not in allowed_urls"),
+            "{}",
+            out.stderr
+        );
+    }));
+}
+
+#[test]
+fn curl_deny_refuses_a_redirect_to_an_unlisted_url() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let target = start_server().await;
+        let source = start_redirect_server(format!("{target}/hello")).await;
+        let mut shell = Shell::builder()
+            .default_url_access(UrlAccess::Deny)
+            .allow_url(&source)
+            .build()
+            .unwrap();
+
+        let out = shell.run(&format!("curl -sSL {source}/redirect")).await;
+        assert_eq!(out.status, 1, "{}", out.stderr);
+        assert!(
+            out.stderr.contains("is not in allowed_urls"),
+            "{}",
+            out.stderr
+        );
+    }));
+}
+
+#[test]
+fn curl_deny_applies_to_curl_run_from_lua() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_server().await;
+        let mut shell = Shell::builder()
+            .default_url_access(UrlAccess::Deny)
+            .build()
+            .unwrap();
+
+        let out = shell
+            .run(&format!(
+                "lua -e 'print(io.popen(\"curl -sS {base}/hello 2>&1\"):read(\"a\"))'"
+            ))
+            .await;
+        assert!(!out.stdout.contains("Hello, World!"), "{}", out.stdout);
+        assert!(
+            out.stdout.contains("is not in allowed_urls"),
+            "{}",
+            out.stdout
+        );
+    }));
+}
+
+#[test]
+fn curl_all_reaches_private_addresses_without_an_allowlist() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_server().await;
+        let mut shell = Shell::builder()
+            .default_url_access(UrlAccess::All)
+            .build()
+            .unwrap();
+
+        // The server is on 127.0.0.1, which `public` refuses.
+        let out = shell.run(&format!("curl -sS {base}/hello")).await;
+        assert_eq!(out.stdout, "Hello, World!", "{}", out.stderr);
+        // So is `localhost`, a name the SafeResolver would filter.
+        let port = base.rsplit(':').next().unwrap();
+        let out = shell
+            .run(&format!("curl -sS http://localhost:{port}/hello"))
+            .await;
+        assert_eq!(out.stdout, "Hello, World!", "{}", out.stderr);
+    }));
+}
+
+#[test]
+fn curl_all_still_refuses_non_http_schemes() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .default_url_access(UrlAccess::All)
+            .build()
+            .unwrap();
+        let out = shell.run("curl -sS ftp://example.com/file").await;
+        assert_ne!(out.status, 0, "{}", out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+    }));
+}
+
+#[test]
+fn all_with_allowed_urls_fails_to_build() {
+    let result = Shell::builder()
+        .default_url_access(UrlAccess::All)
+        .allow_url("https://api.example.com/")
+        .build();
+    let err = result.err().expect("build should fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("remove allowed_urls"),
+        "error: {err}"
+    );
+}
+
+#[test]
+fn default_url_access_via_toml_config() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_server().await;
+        let dir = TestDir::new("lsh_curl_toml_url_access_test");
+        let config_path = dir.join("access.toml");
+        std::fs::write(&config_path, "default_url_access = \"all\"\n").unwrap();
+
+        let mut shell = Shell::builder()
+            .config_file(&config_path)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(shell.config().default_url_access, UrlAccess::All);
+        let out = shell.run(&format!("curl -sS {base}/hello")).await;
+        assert_eq!(out.stdout, "Hello, World!", "{}", out.stderr);
+    }));
+}
+
+#[test]
+fn toml_without_default_url_access_keeps_the_builder_value() {
+    let dir = TestDir::new("lsh_curl_toml_url_access_keep_test");
+    let config_path = dir.join("keep.toml");
+    std::fs::write(
+        &config_path,
+        "allowed_urls = [\"https://api.example.com/\"]\n",
+    )
+    .unwrap();
+
+    let shell = Shell::builder()
+        .default_url_access(UrlAccess::Deny)
+        .config_file(&config_path)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(shell.config().default_url_access, UrlAccess::Deny);
+}
+
+#[test]
+fn toml_rejects_an_unknown_default_url_access() {
+    let dir = TestDir::new("lsh_curl_toml_url_access_bad_test");
+    let config_path = dir.join("bad.toml");
+    std::fs::write(&config_path, "default_url_access = \"open\"\n").unwrap();
+
+    let err = Shell::builder()
+        .config_file(&config_path)
+        .err()
+        .expect("config_file should fail");
+    assert!(err.to_string().contains("unknown variant"), "error: {err}");
 }

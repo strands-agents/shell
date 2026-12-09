@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -223,6 +223,9 @@ pub struct ShellConfig {
     pub credentials: Vec<CredInfo>,
     #[pyo3(get)]
     pub allowed_urls: Vec<String>,
+    /// `"deny"`, `"public"` or `"all"`.
+    #[pyo3(get)]
+    pub default_url_access: String,
     /// List of `(key, value)` pairs, in declaration order.
     #[pyo3(get)]
     pub env: Vec<(String, String)>,
@@ -239,10 +242,11 @@ pub struct ShellConfig {
 impl ShellConfig {
     fn __repr__(&self) -> String {
         format!(
-            "ShellConfig(binds={} entries, credentials={} entries, allowed_urls={:?}, env={} vars, umask={:#o}, timeout={:?})",
+            "ShellConfig(binds={} entries, credentials={} entries, allowed_urls={:?}, default_url_access={:?}, env={} vars, umask={:#o}, timeout={:?})",
             self.binds.len(),
             self.credentials.len(),
             self.allowed_urls,
+            self.default_url_access,
             self.env.len(),
             self.umask,
             self.timeout
@@ -397,6 +401,18 @@ impl ShellBuilder {
         chain(slf, |b| b.allow_url(prefix))
     }
 
+    /// Set what curl may reach beyond `allow_url` prefixes: `"deny"`,
+    /// `"public"` (default) or `"all"`.
+    fn default_url_access<'py>(
+        slf: PyRefMut<'py, Self>,
+        access: &str,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let access: crate::UrlAccess = access
+            .parse()
+            .map_err(|e: std::io::Error| PyValueError::new_err(e.to_string()))?;
+        chain(slf, |b| b.default_url_access(access))
+    }
+
     /// Load config from a TOML file.
     fn config_file<'py>(mut slf: PyRefMut<'py, Self>, path: &str) -> PyResult<PyRefMut<'py, Self>> {
         let b = slf
@@ -545,6 +561,7 @@ impl Shell {
                 })
                 .collect(),
             allowed_urls: c.allowed_urls.clone(),
+            default_url_access: c.default_url_access.as_str().to_string(),
             env: c.env.clone(),
             umask: c.umask,
             timeout: c.timeout_secs,

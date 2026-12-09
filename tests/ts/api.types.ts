@@ -19,6 +19,7 @@ import {
   type ShellLimits,
   type ShellErrorCode,
   type ShellConfigSnapshot,
+  type UrlAccess,
   type BindInfo,
   type CredInfo,
   type LimitsInfo,
@@ -44,6 +45,7 @@ async function usage(): Promise<void> {
     binds: [bind, directBind],
     credentials: [cred, literalCred],
     allowedUrls: ['https://api.example.com/'],
+    defaultUrlAccess: 'deny',
     env: { PROJECT: 'demo' },
     umask: 0o022,
     timeout: 30,
@@ -88,6 +90,9 @@ async function usage(): Promise<void> {
   const _envVar: string | null = snapshot.credentials[0].envVar
   const _fromLiteral: boolean = snapshot.credentials[0].fromLiteral
   const _allowed: readonly string[] = snapshot.allowedUrls
+  const _access: UrlAccess = snapshot.defaultUrlAccess
+  // @ts-expect-error defaultUrlAccess accepts only 'deny' | 'public' | 'all'
+  const _badAccess: ShellConfig = { defaultUrlAccess: 'open' }
   const _snapshotEnv: Readonly<Record<string, string>> = snapshot.env
   const _umask: number = snapshot.umask
   const _timeout: number | null = snapshot.timeout

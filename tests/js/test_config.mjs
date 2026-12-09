@@ -23,6 +23,7 @@ test('default shell reports default config', async () => {
   assert.deepEqual(cfg.binds, [])
   assert.deepEqual(cfg.credentials, [])
   assert.deepEqual(cfg.allowedUrls, [])
+  assert.equal(cfg.defaultUrlAccess, 'public')
   assert.deepEqual(cfg.env, {})
   assert.equal(cfg.umask, 0o022)
   // The builder defaults to a 30s per-command timeout; the snapshot reports
@@ -132,4 +133,45 @@ test('config is a snapshot, not a live view', async () => {
   const cfg = await shell.config()
   await shell.setEnv('A', '2')
   assert.equal(cfg.env.A, '1')
+})
+
+test('config reports defaultUrlAccess', async () => {
+  const shell = await Shell.create({
+    defaultUrlAccess: 'deny',
+    allowedUrls: ['https://api.example.com/'],
+  })
+  const cfg = await shell.config()
+  assert.equal(cfg.defaultUrlAccess, 'deny')
+  assert.deepEqual(cfg.allowedUrls, ['https://api.example.com/'])
+})
+
+test('defaultUrlAccess rejects unknown values', async () => {
+  await assert.rejects(Shell.create({ defaultUrlAccess: 'open' }), /default_url_access/)
+})
+
+test("defaultUrlAccess 'all' rejects allowedUrls", async () => {
+  await assert.rejects(
+    Shell.create({ defaultUrlAccess: 'all', allowedUrls: ['https://api.example.com/'] }),
+    /remove allowed_urls/,
+  )
+})
+
+test('defaultUrlAccess wins over configFile', async () => {
+  const hostDir = await makeHostDir()
+  try {
+    const configPath = path.join(hostDir, 'shell.toml')
+    await fs.writeFile(configPath, 'default_url_access = "deny"\n')
+    assert.equal((await (await Shell.create({ configFile: configPath })).config()).defaultUrlAccess, 'deny')
+    const shell = await Shell.create({ configFile: configPath, defaultUrlAccess: 'all' })
+    assert.equal((await shell.config()).defaultUrlAccess, 'all')
+  } finally {
+    await fs.rm(hostDir, { recursive: true, force: true })
+  }
+})
+
+test("defaultUrlAccess 'deny' refuses curl", async () => {
+  const shell = await Shell.create({ defaultUrlAccess: 'deny' })
+  const out = await shell.run('curl -sS https://example.com/')
+  assert.equal(out.status, 1)
+  assert.match(out.stderr, /is not in allowed_urls/)
 })

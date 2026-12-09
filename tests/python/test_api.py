@@ -46,6 +46,7 @@ CONSTRUCTOR_SIGNATURES = {
         "(*, binds: 'list[Bind] | None' = None, "
         "credentials: 'list[Cred] | None' = None, "
         "allowed_urls: 'list[str] | None' = None, "
+        "default_url_access: \"Literal['deny', 'public', 'all'] | None\" = None, "
         "env: 'dict[str, str] | None' = None, "
         "umask: 'int | None' = None, "
         "timeout: 'float | None' = None, "
@@ -70,7 +71,9 @@ CONSTRUCTOR_SIGNATURES = {
     "ShellConfig": (
         "(binds: 'tuple[ConfigBind, ...]', "
         "credentials: 'tuple[ConfigCred, ...]', "
-        "allowed_urls: 'tuple[str, ...]', env: 'dict[str, str]', "
+        "allowed_urls: 'tuple[str, ...]', "
+        "default_url_access: \"Literal['deny', 'public', 'all']\", "
+        "env: 'dict[str, str]', "
         "umask: 'int', timeout: 'float | None', "
         "limits: 'ConfigLimits') -> None"
     ),

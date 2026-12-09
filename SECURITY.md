@@ -44,7 +44,10 @@ network, and credential operations flow through this interface. The default
 
 1. **Filesystem isolation** — in-memory VFS with explicit bind mounts; no path
    can escape declared mounts
-2. **Network access** — Shell checks the requested URL. By default, its native
+2. **Network access** — Shell checks the requested URL against `allowed_urls`
+   and `default_url_access`. `"deny"` refuses every URL that `allowed_urls` does
+   not list. `"all"` turns off the address checks below, which then belong to the
+   embedder. Under the default, `"public"`, and under `"deny"`, its native
    resolver (`SafeResolver`) also filters the addresses returned for the hostname
    Shell connects to, whether it belongs to the destination or a proxy.
    The filter blocks RFC1918, link-local, loopback, IMDS,

@@ -144,6 +144,26 @@ shell = strands_shell.Shell(
 
 > ⚠️ **`mode: "direct"` mounts are live.** The agent can read and modify host files in real time. Use only for designated output directories. Never direct-bind directories containing secrets, credentials, or configuration you don't want the agent to modify.
 
+### Network access
+
+`default_url_access` decides what `curl` may reach beyond the URLs in `allowed_urls`:
+
+| `default_url_access` | URLs not in `allowed_urls` |
+|---|---|
+| `"deny"` | Refused. With an empty `allowed_urls`, the shell has no network access. |
+| `"public"` (default) | Public addresses only. Private, loopback, link-local and cloud metadata addresses are refused. |
+| `"all"` | Every `http://` and `https://` URL, with no address checks. Use it only when something outside the shell limits what it can reach. |
+
+```python
+# Only api.example.com, nothing else.
+shell = strands_shell.Shell(
+    default_url_access="deny",
+    allowed_urls=["https://api.example.com/"],
+)
+```
+
+`"all"` together with `allowed_urls` is an error, because the list would have no effect. Under `"deny"` and `"public"`, an `allowed_urls` entry whose host is a name still has the addresses it resolves to checked, so a name that resolves to a private address is refused. Grant an internal endpoint by its IP address, for example `http://10.0.0.5:8080/`.
+
 ### Inspecting configuration
 
 A constructed shell exposes a read-only snapshot of how it was configured. This
@@ -160,6 +180,7 @@ shell = strands_shell.Shell(
 
 cfg = shell.config           # a frozen ShellConfig snapshot
 cfg.allowed_urls             # ('https://api.example.com/',)
+cfg.default_url_access       # 'public'
 cfg.timeout                  # 30.0
 cfg.credentials[0].url       # 'https://api.example.com/'
 cfg.credentials[0].env_var   # 'API_TOKEN'  (the secret value is never exposed)
@@ -174,11 +195,12 @@ const shell = await Shell.create({
 
 const cfg = await shell.config()   // a deep-frozen snapshot object
 cfg.allowedUrls                    // ['https://api.example.com/']
+cfg.defaultUrlAccess               // 'public'
 cfg.timeout                        // 30
 cfg.credentials[0].envVar          // 'API_TOKEN'  (the secret value is never exposed)
 ```
 
-The snapshot reports binds, credentials, the network allowlist, environment
+The snapshot reports binds, credentials, the network allowlist and `default_url_access`, environment
 variables, umask, timeout, and resource limits. Credential **secrets are never
 included** — each entry reports its URL pattern, kind, and source (a literal
 token was supplied, or the name of the environment variable it is read from),
@@ -190,6 +212,9 @@ seeing the secret itself.
 You can load all of this from a config file instead:
 
 ```toml
+default_url_access = "deny"
+allowed_urls = ["https://api.openai.com/v1/"]
+
 [[bind]]
 mode = "copy"
 source = "/host/project"
@@ -231,7 +256,7 @@ If you declare `[[mcp]]` servers in your TOML config, they show up as Lua module
 **What the default Kernel controls**
 
 - Files: only bound paths exist, everything else is hidden.
-- Network: The native kernel checks the requested URL and, by default, blocks private addresses when it resolves a destination or proxy hostname. Configure a [trusted HTTP proxy](SECURITY.md#trusted-http-proxies) to check the destination addresses it resolves.
+- Network: The native kernel checks the requested URL against `allowed_urls` and `default_url_access`. By default it blocks private addresses, including when it resolves a destination or proxy hostname. `"deny"` blocks everything not listed, and `"all"` turns the address checks off. Configure a [trusted HTTP proxy](SECURITY.md#trusted-http-proxies) to check the destination addresses it resolves.
 - Secrets: The kernel adds credentials to matching requests without putting them in the agent's environment. It never re-injects them on redirects, even back to the same host.
 - Syscalls: there are none; no `fork`, no `exec` because the shell is pure userspace.
 
@@ -247,7 +272,8 @@ Grant only the access your agent needs.
 
 - **Prefer `mode: "copy"` over `mode: "direct"` for source code.** Copy-on-create isolates the agent from your live files. Use `direct` only for output directories where the agent needs to persist results.
 - **Scope binds narrowly.** Bind `/my/project/src` rather than `/my/project` or `/`. The agent doesn't need your `.git/`, `.env`, or `node_modules/`.
-- **Limit internal access.** Use the Shell configuration's `allowed_urls` list to grant access to specific internal endpoints.
+- **Limit internal access.** Use the Shell configuration's `allowed_urls` list to grant access to specific internal endpoints, by IP address.
+- **Turn off what you don't need.** If the agent needs no network, or only a few APIs, set `default_url_access="deny"` and list those APIs in `allowed_urls`. This also limits where the agent can send data.
 - **Rely on adjustable timeouts.** Commands run under an adjustable per-command timeout, defaulting to 30 seconds, which bounds runaway commands out of the box. Set `timeout` to raise or lower it for your agent loop.
 - **Use limits.** Set `max_output` to prevent agents from filling memory with unbounded command output (1MB is a good default).
 

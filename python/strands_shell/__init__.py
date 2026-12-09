@@ -171,6 +171,7 @@ class ShellConfig:
     binds: tuple[ConfigBind, ...]
     credentials: tuple[ConfigCred, ...]
     allowed_urls: tuple[str, ...]
+    default_url_access: Literal["deny", "public", "all"]
     env: dict[str, str]
     umask: int
     timeout: float | None
@@ -201,6 +202,7 @@ def _snapshot_from_native(native_config: object) -> ShellConfig:
             for c in native_config.credentials
         ),
         allowed_urls=tuple(native_config.allowed_urls),
+        default_url_access=native_config.default_url_access,  # type: ignore[arg-type]
         env=dict(native_config.env),
         umask=native_config.umask,
         timeout=native_config.timeout,
@@ -291,6 +293,7 @@ class Shell:
         binds: list[Bind] | None = None,
         credentials: list[Cred] | None = None,
         allowed_urls: list[str] | None = None,
+        default_url_access: Literal["deny", "public", "all"] | None = None,
         env: dict[str, str] | None = None,
         umask: int | None = None,
         timeout: float | None = None,
@@ -325,6 +328,8 @@ class Shell:
 
         for prefix in allowed_urls or []:
             builder.allow_url(prefix)
+        if default_url_access is not None:
+            builder.default_url_access(default_url_access)
 
         for key, value in (env or {}).items():
             builder.env(key, value)

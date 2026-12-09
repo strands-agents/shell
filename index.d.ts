@@ -48,11 +48,25 @@ export interface ShellLimits {
   maxDepth?: number
 }
 
+/**
+ * What `curl` may reach beyond `allowedUrls`.
+ *
+ * - `'deny'`: refuse everything else. With no `allowedUrls`, no network access.
+ * - `'public'`: allow public addresses; refuse private, loopback, link-local
+ *   and cloud metadata addresses.
+ * - `'all'`: allow every `http://` and `https://` URL with no address checks.
+ *   Rejected together with `allowedUrls`, which would have no effect.
+ */
+export type UrlAccess = 'deny' | 'public' | 'all'
+
 /** Options accepted by `Shell.create()`. All fields optional. */
 export interface ShellConfig {
   binds?: BindConfig[]
   credentials?: CredConfig[]
+  /** URL prefixes `curl` may reach whatever `defaultUrlAccess` says. */
   allowedUrls?: string[]
+  /** What `curl` may reach beyond `allowedUrls`. Default `'public'`. */
+  defaultUrlAccess?: UrlAccess
   env?: Record<string, string>
   /** File-creation umask. Default 0o022. */
   umask?: number
@@ -111,6 +125,7 @@ export interface ShellConfigSnapshot {
   readonly binds: readonly BindInfo[]
   readonly credentials: readonly CredInfo[]
   readonly allowedUrls: readonly string[]
+  readonly defaultUrlAccess: UrlAccess
   readonly env: Readonly<Record<string, string>>
   readonly umask: number
   /** Per-command timeout in seconds, or `null` for no timeout. */

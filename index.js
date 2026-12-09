@@ -75,6 +75,7 @@ class Shell {
       binds = [],
       credentials = [],
       allowedUrls = [],
+      defaultUrlAccess,
       env = {},
       umask,
       timeout,
@@ -121,6 +122,9 @@ class Shell {
 
     for (const prefix of allowedUrls) {
       b.allowUrl(prefix)
+    }
+    if (defaultUrlAccess !== undefined) {
+      b.defaultUrlAccess(defaultUrlAccess)
     }
 
     for (const [key, value] of Object.entries(env)) {
@@ -194,7 +198,7 @@ class Shell {
 
   /**
    * A read-only snapshot of how this shell was configured. Resolves to an
-   * object reporting binds, credentials, allowedUrls, env, umask, timeout,
+   * object reporting binds, credentials, allowedUrls, defaultUrlAccess, env, umask, timeout,
    * and limits.
    *
    * Secret values are never included: each credential reports its `url`
@@ -224,6 +228,7 @@ class Shell {
         }),
       ),
       allowedUrls: c.allowedUrls,
+      defaultUrlAccess: c.defaultUrlAccess,
       env: c.env,
       umask: c.umask,
       timeout: c.timeout ?? null,
