@@ -212,8 +212,10 @@ const OUTPUT_LIMIT_MESSAGE: &str = "strands-shell: output size limit exceeded\n"
 #[derive(Default)]
 struct PrefixScope {
     saved: HashMap<String, (Option<String>, bool)>,
-    /// For a function call, the names `export` or `readonly` kept, which its caller keeps too.
-    kept: Option<Vec<String>>,
+    /// Whether the command is a function call rather than a builtin.
+    function: bool,
+    /// For a function call, the names `export` kept, which its callers keep too.
+    kept: Vec<String>,
     /// How many local scopes existed when the prefix assignment started.
     locals: usize,
 }
@@ -1112,16 +1114,16 @@ impl Process {
                 saved.entry(key.clone()).or_insert(prev);
             }
         }
-        let kept = function.then(Vec::new);
         let locals = self.local_scopes.len();
         self.prefix_scopes.push(PrefixScope {
             saved,
-            kept,
+            function,
+            kept: Vec::new(),
             locals,
         });
     }
 
-    /// Put back the variables the innermost prefix assignments replaced.
+    /// Put back the variables the innermost prefix assignments replaced, except readonly ones.
     pub(crate) fn pop_prefix_scope(&mut self) {
         let scope = self.prefix_scopes.pop().unwrap_or_default();
         for (key, (value, exported)) in scope.saved {
@@ -1134,24 +1136,24 @@ impl Process {
             };
             self.set_exported(&key, exported);
         }
-        for key in scope.kept.unwrap_or_default() {
+        for key in scope.kept {
             self.keep_prefix_value(&key);
         }
     }
 
     /// Keep `key`'s current value when the innermost prefix assignment to it ends, as bash
-    /// does once `export` or `readonly` names it.
+    /// does once `export` names it. `readonly` names are skipped in `pop_prefix_scope` instead.
     pub(crate) fn keep_prefix_value(&mut self, key: &str) {
         let mut scopes = self.prefix_scopes.iter_mut().rev();
         if let Some(scope) = scopes.find(|s| s.saved.contains_key(key)) {
             // A local declared during the call shadows its prefix value.
             let inner = &self.local_scopes[scope.locals.min(self.local_scopes.len())..];
-            if scope.kept.is_some() && inner.iter().any(|s| s.contains_key(key)) {
+            if scope.function && inner.iter().any(|s| s.contains_key(key)) {
                 return;
             }
             scope.saved.remove(key);
-            if let Some(kept) = &mut scope.kept {
-                kept.push(key.to_string());
+            if scope.function {
+                scope.kept.push(key.to_string());
             }
         }
     }

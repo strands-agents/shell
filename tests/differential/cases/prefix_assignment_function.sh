@@ -1,4 +1,5 @@
 # A prefix assignment on a function call applies, exported, for that call only (#361).
+# Follows bash 5.2.15, which keeps an exported prefix value after the call; bash 5.3 differs (#423).
 greet() { echo "hello ${NAME-nobody}"; }
 NAME=world greet
 echo "after: ${NAME-unset}"
