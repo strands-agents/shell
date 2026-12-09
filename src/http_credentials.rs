@@ -187,6 +187,41 @@ fn contains_secret(bytes: &[u8], secrets: &AhoCorasick) -> bool {
 }
 
 fn redacted(bytes: &[u8], secrets: &AhoCorasick) -> io::Result<Option<Vec<u8>>> {
+    if !bytes.contains(&b'\\') {
+        return redact_wire_bytes(bytes, secrets);
+    }
+
+    // Decode individual JSON strings so optional Unicode escapes, including
+    // surrogate pairs, compare equal to literal characters. Preserve the wire
+    // spelling of other fields, duplicate keys, numbers, and whitespace.
+    let mut scan = 0;
+    let mut copied = 0;
+    let mut safe = Vec::new();
+    while let Some(quote) = bytes[scan..].iter().position(|&b| b == b'"') {
+        let start = scan + quote;
+        let mut strings =
+            serde_json::Deserializer::from_slice(&bytes[start..]).into_iter::<String>();
+        let Some(Ok(text)) = strings.next() else {
+            break;
+        };
+        scan = start + strings.byte_offset();
+        if bytes[start..scan].contains(&b'\\')
+            && let Some(clean) = redact_wire_bytes(text.as_bytes(), secrets)?
+        {
+            safe.extend_from_slice(&bytes[copied..start]);
+            let clean = std::str::from_utf8(&clean).map_err(|_| withheld())?;
+            serde_json::to_writer(&mut safe, clean).map_err(|_| withheld())?;
+            copied = scan;
+        }
+    }
+    if copied == 0 {
+        return redact_wire_bytes(bytes, secrets);
+    }
+    safe.extend_from_slice(&bytes[copied..]);
+    Ok(Some(redact_wire_bytes(&safe, secrets)?.unwrap_or(safe)))
+}
+
+fn redact_wire_bytes(bytes: &[u8], secrets: &AhoCorasick) -> io::Result<Option<Vec<u8>>> {
     let mut covered = Vec::new();
     any_view(bytes, |view| {
         let mut decoded_pos = 0;
@@ -341,6 +376,16 @@ mod tests {
             &["edition\"a\\b\nc"],
         );
         assert_eq!(response.body, br#"{"label":"*","path":"a\\b"}"#);
+    }
+
+    #[test]
+    fn json_string_filter_recognizes_unicode_and_preserves_unrelated_spelling() {
+        let body = br#"{ "label":"edition\u002bA", "label":"edition\u002BA", "mark":"\ud83d\udcda", "keep":"\u0026" }"#;
+        let response = protect("/catalog", body, &["edition+A", "📚"]);
+        assert_eq!(
+            response.body,
+            br#"{ "label":"*", "label":"*", "mark":"*", "keep":"\u0026" }"#
+        );
     }
 
     #[test]
