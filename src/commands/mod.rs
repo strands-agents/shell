@@ -1,7 +1,9 @@
 mod base64;
 mod basename;
 mod cat;
+mod checksum;
 mod chmod;
+mod comm;
 mod cp;
 mod curl;
 mod cut;
@@ -17,9 +19,11 @@ mod id;
 mod jq;
 mod ln;
 mod ls;
+mod md5sum;
 mod mkdir;
 mod mktemp;
 mod mv;
+mod nl;
 mod paste;
 mod pwd;
 mod readlink;
@@ -27,8 +31,11 @@ mod rev;
 mod rm;
 mod rmdir;
 mod sed;
+mod seq;
+mod sha256sum;
 mod sleep;
 mod sort;
+mod tac;
 mod tail;
 mod tee;
 mod touch;
@@ -83,6 +90,7 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "basename" => |os, args| Box::pin(basename::cmd_basename(os, args)),
             "cat" => |os, args| Box::pin(cat::cmd_cat(os, args)),
             "chmod" => |os, args| Box::pin(chmod::cmd_chmod(os, args)),
+            "comm" => |os, args| Box::pin(comm::cmd_comm(os, args)),
             "cp" => |os, args| Box::pin(cp::cmd_cp(os, args)),
             "curl" => |os, args| Box::pin(curl::cmd_curl(os, args)),
             "cut" => |os, args| Box::pin(cut::cmd_cut(os, args)),
@@ -98,9 +106,11 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "jq" => |os, args| Box::pin(jq::cmd_jq(os, args)),
             "ln" => |os, args| Box::pin(ln::cmd_ln(os, args)),
             "ls" => |os, args| Box::pin(ls::cmd_ls(os, args)),
+            "md5sum" => |os, args| Box::pin(md5sum::cmd_md5sum(os, args)),
             "mkdir" => |os, args| Box::pin(mkdir::cmd_mkdir(os, args)),
             "mktemp" => |os, args| Box::pin(mktemp::cmd_mktemp(os, args)),
             "mv" => |os, args| Box::pin(mv::cmd_mv(os, args)),
+            "nl" => |os, args| Box::pin(nl::cmd_nl(os, args)),
             "paste" => |os, args| Box::pin(paste::cmd_paste(os, args)),
             "pwd" => |os, args| Box::pin(pwd::cmd_pwd(os, args)),
             "readlink" => |os, args| Box::pin(readlink::cmd_readlink(os, args)),
@@ -108,8 +118,11 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "rm" => |os, args| Box::pin(rm::cmd_rm(os, args)),
             "rmdir" => |os, args| Box::pin(rmdir::cmd_rmdir(os, args)),
             "sed" => |os, args| Box::pin(sed::cmd_sed(os, args)),
+            "seq" => |os, args| Box::pin(seq::cmd_seq(os, args)),
+            "sha256sum" => |os, args| Box::pin(sha256sum::cmd_sha256sum(os, args)),
             "sleep" => |os, args| Box::pin(sleep::cmd_sleep(os, args)),
             "sort" => |os, args| Box::pin(sort::cmd_sort(os, args)),
+            "tac" => |os, args| Box::pin(tac::cmd_tac(os, args)),
             "tail" => |os, args| Box::pin(tail::cmd_tail(os, args)),
             "tee" => |os, args| Box::pin(tee::cmd_tee(os, args)),
             "touch" => |os, args| Box::pin(touch::cmd_touch(os, args)),

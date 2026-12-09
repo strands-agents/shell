@@ -35,14 +35,14 @@
 
 Agents run shell commands in tight loops: Install deps, run tests, grep for errors, iterate. Those loops need speed and isolation. 
 
-Strands Shell is a Bourne-compatible shell that runs in-process. `grep`, `sed`, `jq`, `curl`, `find`, 50+ commands and it does this without fork, exec, syscalls, or cold starts. You declare what the agent can reach (files, URLs, credentials) and everything else doesn't exist to the agent.
+Strands Shell is a Bourne-compatible shell that runs in-process. `grep`, `sed`, `jq`, `curl`, `find`, 50+ commands and it does this without fork, exec, syscalls, or cold starts. You choose which host files to expose and which URLs receive credentials. The default native kernel permits public destinations and restricts access to private networks.
 
 | | Docker | Cloud sandbox | Strands Shell |
 |---|---|---|---|
 | **Cold start** | ~200ms | ~1s (network) | <1ms |
 | **Isolation** | Container namespace | MicroVM | In-process VFS |
-| **Network** | iptables / sidecar | Platform policy | URL allowlist + SSRF guard |
-| **Secrets** | Env vars (agent can read them) | Platform-specific | Injected per-request, agent never sees them |
+| **Network** | iptables / sidecar | Platform policy | URL checks and address filtering |
+| **Secrets** | Env vars (agent can read them) | Platform-specific | Kernel injects credentials into matching requests |
 | **Setup** | Docker daemon | API key + network | `pip install strands-shell` |
 | **Platforms** | Linux | Cloud-only | macOS, Linux, WASM |
 
@@ -115,7 +115,7 @@ flowchart TB
             creds["Credentials: injected per-URL"]
             limits["Limits: timeout, output, fds"]
         end
-        engine["Shell engine: parser, 25 builtins, 40 commands, Lua 5.4"]
+        engine["Shell engine: parser, 25 builtins, 46 commands, Lua 5.4"]
     end
 ```
 
@@ -220,15 +220,13 @@ If you declare `[[mcp]]` servers in your TOML config, they show up as Lua module
 
 ## Security Model
 
-> **Strands Shell is a mediation layer, not a security sandbox.** It enforces what the agent *should* access via Kernel-mediated deny-by-default. It does NOT protect against: memory-safety exploits in the shell engine itself, timing side-channels, or an attacker who controls the host process. For multi-tenant or adversarial workloads, run each Shell instance inside a container or microVM.
+> **Strands Shell is a mediation layer, not a security sandbox.** Its Kernel checks file and network operations in the same process as your application. Memory-safety exploits in the shell engine, timing side channels, and attackers who control the host process are outside this boundary. For multi-tenant or adversarial workloads, run each Shell instance inside a container or microVM.
 
-The Kernel mediates everything; it runs in the same process as your code, not in a VM. If your threat model is "untrusted tenant running arbitrary code," put Strands Shell inside a container too. For "my agent shouldn't access things I haven't explicitly allowed," the Kernel handles it.
-
-**Default-deny. You allowlist what the agent can reach:**
+**What the default Kernel controls**
 
 - Files: only bound paths exist, everything else is hidden.
-- Network: `curl` blocks private ranges (RFC1918, link-local, loopback, IMDS, `0.0.0.0/8`, and two cloud metadata addresses outside `169.254.0.0/16`, plus their IPv4-mapped, IPv4-compatible, IPv4-translated, 6to4, Teredo, and `64:ff9b::/96` NAT64 encodings and all of `64:ff9b:1::/48`) by default while letting public URLs pass through. Use `allowed_urls` to permit specific internal hosts.
-- Secrets: the Kernel injects credentials per-URL at request time, ensuring the agent never holds them. The Kernel never re-injects on redirects, even back to the same host.
+- Network: The native kernel checks the requested URL and, by default, blocks private addresses when it resolves a destination or proxy hostname. Configure a [trusted HTTP proxy](SECURITY.md#trusted-http-proxies) to check the destination addresses it resolves.
+- Secrets: The kernel adds credentials to matching requests without putting them in the agent's environment. It never re-injects them on redirects, even back to the same host.
 - Syscalls: there are none; no `fork`, no `exec` because the shell is pure userspace.
 
 If you bypass any of these, report it. See [SECURITY.md](SECURITY.md).
@@ -239,11 +237,11 @@ If you bypass any of these, report it. See [SECURITY.md](SECURITY.md).
 
 ### Secure Defaults
 
-Out of the box, the shell is an empty sandbox — no files, no network, no credentials. When you grant access, follow least privilege:
+Grant only the access your agent needs.
 
 - **Prefer `mode: "copy"` over `mode: "direct"` for source code.** Copy-on-create isolates the agent from your live files. Use `direct` only for output directories where the agent needs to persist results.
 - **Scope binds narrowly.** Bind `/my/project/src` rather than `/my/project` or `/`. The agent doesn't need your `.git/`, `.env`, or `node_modules/`.
-- **Allowlist URLs explicitly.** Don't use `allowed_urls: ["https://"]` — this disables SSRF protection entirely. List the specific API endpoints the agent needs.
+- **Limit internal access.** Use the Shell configuration's `allowed_urls` list to grant access to specific internal endpoints.
 - **Rely on adjustable timeouts.** Commands run under an adjustable per-command timeout, defaulting to 30 seconds, which bounds runaway commands out of the box. Set `timeout` to raise or lower it for your agent loop.
 - **Use limits.** Set `max_output` to prevent agents from filling memory with unbounded command output (1MB is a good default).
 

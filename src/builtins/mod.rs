@@ -10,7 +10,7 @@ mod hash;
 mod local;
 pub mod lua;
 mod lua_pattern;
-mod printf;
+pub(crate) mod printf;
 mod pwd;
 mod read;
 mod set;

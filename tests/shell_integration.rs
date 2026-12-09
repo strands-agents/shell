@@ -724,6 +724,44 @@ fn state_persists_across_runs() {
 }
 
 #[test]
+fn random_seed_persists_across_runs() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("RANDOM=42").await;
+        let out = shell.run("echo $RANDOM $RANDOM").await;
+        assert_eq!(out.stdout.trim(), "17772 26794");
+    }));
+}
+
+#[test]
+fn random_changes_between_expansions() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("for i in 1 2 3 4 5 6 7 8; do echo $RANDOM; done")
+            .await;
+        let values: std::collections::HashSet<&str> = out.stdout.lines().collect();
+        assert!(values.len() > 1, "{}", out.stdout);
+    }));
+}
+
+#[test]
+fn random_in_subshell_differs_from_parent() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("RANDOM=42; echo $(echo $RANDOM $RANDOM $RANDOM); echo $RANDOM $RANDOM $RANDOM")
+            .await;
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        assert_eq!(lines[1], "17772 26794 1435");
+        assert_ne!(lines[0], lines[1]);
+    }));
+}
+
+#[test]
 fn cd_persists_across_runs() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
@@ -4561,6 +4599,59 @@ fn mktemp_template() {
     }));
 }
 
+// ── md5sum coverage ─────────────────────────────────────────────────
+
+const MD5_OF_EVERY_BYTE: &str = "e2c865db4162bed963bfaa9ef6ac18f0";
+
+#[test]
+fn md5sum_hashes_non_utf8_bytes_from_a_file_and_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum /tmp/bin; md5sum < /tmp/bin").await;
+        assert_eq!(out.status, 0);
+        assert_eq!(
+            out.stdout,
+            format!("{MD5_OF_EVERY_BYTE}  /tmp/bin\n{MD5_OF_EVERY_BYTE}  -\n")
+        );
+    }));
+}
+
+#[test]
+fn md5sum_check_notices_a_changed_byte() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let mut data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum -b /tmp/bin > /tmp/sums").await;
+        assert_eq!(out.status, 0);
+        let out = shell.run("md5sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (0, "/tmp/bin: OK\n"));
+        data[200] ^= 1;
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (1, "/tmp/bin: FAILED\n"));
+        assert!(out.stderr.contains("1 computed checksum did NOT match"));
+    }));
+}
+
+shell_test!(
+    md5sum_check_rejects_lines_of_another_digest_length,
+    "printf '%s  f\\n' 0123456789abcdef0123456789abcdef01234567 > /tmp/sums; md5sum -c /tmp/sums",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(
+            out.stderr
+                .contains("no properly formatted MD5 checksum lines"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
 // ── base64 coverage ─────────────────────────────────────────────────
 
 #[test]
@@ -4635,6 +4726,59 @@ shell_test!(
     |_shell: &mut Shell, out: strands_shell::Output| {
         assert_eq!(out.status, 1);
         assert!(out.stderr.contains("extra operand"), "{}", out.stderr);
+    }
+);
+
+// ── sha256sum coverage ──────────────────────────────────────────────
+
+const SHA256_OF_EVERY_BYTE: &str =
+    "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880";
+
+#[test]
+fn sha256sum_hashes_non_utf8_bytes_from_a_file_and_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum /tmp/bin; sha256sum < /tmp/bin").await;
+        assert_eq!(out.status, 0);
+        assert_eq!(
+            out.stdout,
+            format!("{SHA256_OF_EVERY_BYTE}  /tmp/bin\n{SHA256_OF_EVERY_BYTE}  -\n")
+        );
+    }));
+}
+
+#[test]
+fn sha256sum_check_notices_a_changed_byte() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let mut data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum -b /tmp/bin > /tmp/sums").await;
+        assert_eq!(out.status, 0);
+        let out = shell.run("sha256sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (0, "/tmp/bin: OK\n"));
+        data[200] ^= 1;
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (1, "/tmp/bin: FAILED\n"));
+        assert!(out.stderr.contains("1 computed checksum did NOT match"));
+    }));
+}
+
+shell_test!(
+    sha256sum_rejects_status_without_check,
+    "echo hi | sha256sum --status",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(
+            out.stderr.contains("only when verifying checksums"),
+            "{}",
+            out.stderr
+        );
     }
 );
 
@@ -14816,6 +14960,153 @@ expect!(
     "in\nafter"
 );
 
+// ── seq ─────────────────────────────────────────────────────────────
+
+expect!(seq_last_only, "seq 3", "1\n2\n3");
+expect!(seq_first_increment_last, "seq 10 -3 1", "10\n7\n4\n1");
+expect!(seq_decimal_step, "seq 0 0.1 0.3", "0.0\n0.1\n0.2\n0.3");
+expect!(seq_precision_ignores_last, "seq 1 1 2.50", "1\n2");
+expect!(seq_equal_width, "seq -w 8 10", "08\n09\n10");
+expect!(seq_equal_width_negative, "seq -w -10 5 0", "-10\n-05\n000");
+expect!(seq_equal_width_decimal, "seq -w 0.5 2.5 6", "0.5\n3.0\n5.5");
+expect!(seq_negative_operands, "seq -3 -1", "-3\n-2\n-1");
+expect!(seq_format, "seq -f 'n%03g%%' 1 2", "n001%\nn002%");
+expect!(
+    seq_big_integers_stay_exact,
+    "seq 99999999999999999999 100000000000000000001",
+    "99999999999999999999\n100000000000000000000\n100000000000000000001"
+);
+shell_test!(
+    seq_separator_ends_with_newline,
+    "seq -s ', ' 3; seq 5 1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1, 2, 3\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    seq_rejects_zero_increment_and_bad_numbers,
+    "seq 1 0 5; echo $?; seq abc; echo $?; seq -f %d 3; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n1\n");
+        assert_eq!(out.stderr.lines().count(), 3, "stderr={:?}", out.stderr);
+    }
+);
+expect_output!(
+    seq_stops_quietly_when_the_reader_goes_away,
+    "seq 100000000000 | head -2",
+    "1\n2\n",
+    "",
+    0
+);
+
+#[test]
+fn seq_stops_at_the_deadline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let out = shell.run("seq 100000000000 > /tmp/seq").await;
+        assert_eq!(out.status, 1);
+        assert!(out.stderr.contains("timeout"), "stderr={:?}", out.stderr);
+    }));
+}
+expect!(seq_format_long_double_modifier, "seq -f %Lg 2", "1\n2");
+expect!(seq_plus_sign_is_not_printed, "seq -w +5 7", "5\n6\n7");
+expect_status!(seq_rejects_a_doubled_sign, "seq ++5", 1);
+expect_output!(
+    seq_rejects_a_flag_after_the_width,
+    "seq -f %1+f 1",
+    "",
+    "strands-shell: seq: format '%1+f' has unknown %+ directive\n",
+    1
+);
+expect_output!(
+    seq_rejects_a_second_precision_point,
+    "seq -f %1.2.3f 1",
+    "",
+    "strands-shell: seq: format '%1.2.3f' has unknown %. directive\n",
+    1
+);
+// ── nl ──────────────────────────────────────────────────────────────
+
+expect_output!(
+    nl_numbers_nonempty_lines_by_default,
+    "printf 'a\\n\\nb\\n' | nl",
+    "     1\ta\n       \n     2\tb\n",
+    "",
+    0
+);
+expect_output!(
+    nl_numbers_all_or_no_lines,
+    "printf 'a\\n\\n' | nl -b a; printf 'a\\n' | nl -b n",
+    "     1\ta\n     2\t\n       a\n",
+    "",
+    0
+);
+expect_output!(
+    nl_number_formats,
+    "printf 'a\\n' | nl -n ln; printf 'a\\n' | nl -n rz; printf 'a\\n' | nl -n rn",
+    "1     \ta\n000001\ta\n     1\ta\n",
+    "",
+    0
+);
+expect_output!(
+    nl_width_and_separator,
+    "printf 'a\\n\\nb\\n' | nl -w 3 -s ': '",
+    "  1: a\n     \n  2: b\n",
+    "",
+    0
+);
+expect_output!(
+    nl_ends_an_unterminated_line_and_numbers_across_files,
+    "printf 'x\\n' > /tmp/n1; printf 'a\\nb' | nl /tmp/n1 - /tmp/n1",
+    "     1\tx\n     2\ta\n     3\tb\n     4\tx\n",
+    "",
+    0
+);
+shell_test!(
+    nl_rejects_an_unknown_style,
+    "echo a | nl -b x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    nl_reports_each_missing_file_and_continues,
+    "printf 'x\\n' > /tmp/n1; nl /tmp/nope /tmp/nope2 /tmp/n1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "     1\tx\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    nl_second_dash_reads_nothing,
+    "printf 'x\\n' > /tmp/n1; printf 'a\\nb\\n' | nl - - /tmp/n1",
+    "     1\ta\n     2\tb\n     3\tx\n",
+    "",
+    0
+);
+shell_test!(
+    nl_rejects_a_width_too_large_to_format,
+    "echo a | nl -w 65536; echo $?; echo a | nl -w 100000000000; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n");
+        assert_eq!(out.stderr.lines().count(), 2, "stderr={:?}", out.stderr);
+    }
+);
+expect_status!(nl_short_h_is_not_help, "echo a | nl -h a", 1);
+
 // ── rev ─────────────────────────────────────────────────────────────
 
 expect_output!(
@@ -15213,4 +15504,148 @@ shell_test!(
         assert_eq!(out.stdout, "done\n");
         assert_eq!(out.stderr, "");
     }
+);
+
+// ── comm ────────────────────────────────────────────────────────────
+
+const COMM_FILES: &str = "printf 'a\\nb\\nd\\n' > /tmp/c1; printf 'b\\nc\\nd\\ne\\n' > /tmp/c2; ";
+
+shell_test!(
+    comm_three_columns,
+    &format!("{COMM_FILES}comm /tmp/c1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n\t\tb\n\tc\n\t\td\n\te\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_suppresses_columns,
+    &format!(
+        "{COMM_FILES}comm -12 /tmp/c1 /tmp/c2; echo -; comm -3 /tmp/c1 /tmp/c2; echo -; comm -1 /tmp/c1 /tmp/c2"
+    ),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "b\nd\n-\na\n\tc\n\te\n-\n\tb\nc\n\td\ne\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_output_delimiter_and_stdin,
+    &format!("{COMM_FILES}comm --output-delimiter=, - /tmp/c2 < /tmp/c1"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n,,b\n,c\n,,d\n,e\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_warns_about_unsorted_input_and_fails,
+    &format!("{COMM_FILES}printf 'b\\na\\n' > /tmp/u1; comm /tmp/u1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tb\na\n\tc\n\td\n\te\n");
+        assert_eq!(
+            out.stderr,
+            "comm: file 1 is not in sorted order\ncomm: input is not in sorted order\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    comm_check_order_stops_at_the_first_unsorted_line,
+    &format!("{COMM_FILES}printf 'x\\nc\\n' > /tmp/u2; comm --check-order /tmp/c1 /tmp/u2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\nb\nd\n\tx\n");
+        assert_eq!(out.stderr, "comm: file 2 is not in sorted order\n");
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    comm_nocheck_order_ignores_unsorted_input,
+    &format!("{COMM_FILES}printf 'b\\na\\n' > /tmp/u1; comm --nocheck-order /tmp/u1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tb\na\n\tc\n\td\n\te\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }
+);
+expect_status!(comm_needs_two_files, "comm /tmp/c1", 1);
+shell_test!(
+    comm_unsorted_but_fully_paired_input_is_silent,
+    "printf 'c\\nb\\na\\n' > /tmp/u3; comm /tmp/u3 /tmp/u3",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tc\n\t\tb\n\t\ta\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_empty_output_delimiter_is_nul,
+    &format!("{COMM_FILES}comm --output-delimiter= /tmp/c1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n\0\0b\n\0c\n\0\0d\n\0e\n");
+    }
+);
+
+// ── tac ─────────────────────────────────────────────────────────────
+
+expect_output!(
+    tac_reverses_stdin,
+    "printf 'a\\nb\\nc\\n' | tac",
+    "c\nb\na\n",
+    "",
+    0
+);
+expect_output!(
+    tac_keeps_an_unterminated_last_line_unterminated,
+    "printf 'a\\nb' | tac",
+    "ba\n",
+    "",
+    0
+);
+expect_output!(
+    tac_reverses_each_file_and_dash_is_stdin,
+    "printf '1\\n2\\n' > /tmp/t1; printf 'x\\ny\\n' | tac /tmp/t1 - /tmp/t1",
+    "2\n1\ny\nx\n2\n1\n",
+    "",
+    0
+);
+expect_output!(
+    tac_string_separator,
+    "printf 'aXYbXYc' | tac -s XY",
+    "cbXYaXY",
+    "",
+    0
+);
+expect_output!(
+    tac_separator_before,
+    "printf ',a,b,c' | tac -b -s ,",
+    ",c,b,a",
+    "",
+    0
+);
+shell_test!(
+    tac_reports_each_missing_file_and_continues,
+    "printf '1\\n2\\n' > /tmp/t1; tac /tmp/nope /tmp/nope2 /tmp/t1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "2\n1\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    tac_finds_an_overlapping_separator_from_the_end,
+    "printf 'xaaay' | tac -s aa",
+    "yxaaa",
+    "",
+    0
+);
+expect_output!(
+    tac_second_dash_reads_nothing,
+    "printf 'a\\nb\\n' | tac - -",
+    "b\na\n",
+    "",
+    0
 );
