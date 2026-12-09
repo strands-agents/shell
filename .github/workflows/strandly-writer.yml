@@ -21,7 +21,7 @@ jobs:
        (inputs.mention_queued && contains(fromJSON('["issues","issue_comment"]'), github.event_name)))
     concurrency:
       group: strandly-box-publisher
-      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
