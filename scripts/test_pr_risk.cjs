@@ -187,6 +187,8 @@ test('the review and push jobs reconcile the same PR with the trusted publisher'
     assert.ok(text.includes('group: pr-risk-${{ ' + pr + ' }}'));
     assert.ok(text.includes('ref: ${{ github.sha }}'));
     assert.ok(text.includes('actions: read'));
+    assert.match(text, /^      pull-requests: write$/m);
+    assert.match(text, /^      issues: write$/m);
     assert.ok(text.includes('GH_TOKEN: ${{ github.token }}'));
     assert.ok(text.includes('            scripts/review_publication.py'));
     assert.ok(text.includes('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'));
