@@ -141,7 +141,7 @@ class WriterTest(unittest.TestCase):
                                 )
                             )
                             return state['comments'][0]
-                        self.fail(path)
+                        raise AssertionError(path)
 
                     def broker(op, **fields):
                         if op == 'authorize':
@@ -154,7 +154,7 @@ class WriterTest(unittest.TestCase):
                             return {'status': 'pending'}
                         if op == 'delivered':
                             return {'status': 'done'}
-                        self.fail(op)
+                        raise AssertionError(op)
 
                     with patch.dict(os.environ, GITHUB_REPOSITORY=repo), patch.object(
                         writer, 'api', api
@@ -206,8 +206,13 @@ class WriterTest(unittest.TestCase):
 
     def test_edit_update_and_comment(self):
         for repo in writer.PREFIX:
-            for action in ('edit', 'update', 'comment'):
-                r = self.request(repo, action, source='github')
+            for action, source in [
+                ('edit', 'github'),
+                ('update', 'github'),
+                ('comment', 'github'),
+                ('comment', 'slack'),
+            ]:
+                r = self.request(repo, action, source=source)
                 branch = writer.PREFIX[repo] + 'a' * 64
                 url = f'https://github.com/{repo}/pull/3'
                 new = '2' * 40
@@ -231,7 +236,9 @@ class WriterTest(unittest.TestCase):
                         self.assertEqual(payload['variables'], {'id': 'pr-node'})
                         self.assertIn('convertPullRequestToDraft', payload['query'])
                         return {
-                            'data': {'convertPullRequestToDraft': {'pullRequest': {'isDraft': True}}}
+                            'data': {
+                                'convertPullRequestToDraft': {'pullRequest': {'isDraft': True}}
+                            }
                         }
                     if path == '/pulls/3':
                         if payload is not None:
@@ -246,7 +253,7 @@ class WriterTest(unittest.TestCase):
                         return []
                     if path == '/issues/3/comments':
                         return {'html_url': url + '#issuecomment-45'}
-                    self.fail(path)
+                    raise AssertionError(path)
 
                 def broker(op, **args):
                     if op == 'authorize':
@@ -255,14 +262,14 @@ class WriterTest(unittest.TestCase):
                         return {'record': args['record']}
                     if op in ('finish', 'delivered'):
                         return {'status': 'done'}
-                    self.fail(op)
+                    raise AssertionError(op)
 
                 plan = {
-                    'title': 'New title',
+                    'title': 'docs: clarify the tests',
                     'body': 'Verified answer',
                     'files': {'a': 'b'} if action == 'update' else {},
                 }
-                with self.subTest(repo=repo, action=action), patch.dict(
+                with self.subTest(repo=repo, action=action, source=source), patch.dict(
                     os.environ, GITHUB_REPOSITORY=repo
                 ), patch.object(writer, 'broker', broker), patch.object(
                     writer, 'api', api
@@ -274,7 +281,7 @@ class WriterTest(unittest.TestCase):
                     writer.publish(r)
                 generated.assert_called_once()
                 if action == 'edit':
-                    self.assertEqual(writes[0][1]['title'], 'New title')
+                    self.assertEqual(writes[0][1]['title'], 'docs: clarify the tests')
                     self.assertIn('@original', writes[0][1]['body'])
                     self.assertIn('@actual-user', writes[0][1]['body'])
                 if action == 'update':
@@ -283,8 +290,46 @@ class WriterTest(unittest.TestCase):
                     )
                 if action == 'comment':
                     self.assertEqual(len(writes), 1)
+                    channel = 'Slack' if source == 'slack' else 'GitHub'
+                    self.assertIn(f'via {channel}. Prepared by Strandly-Box.', writes[0][1]['body'])
                     self.assertIn('Verified answer', writes[0][1]['body'])
                     self.assertNotIn('requested comment', writes[0][1]['body'])
+
+    def test_edit_checks_changed_title_before_publication_even_on_retry(self):
+        repo = 'strands-agents/box'
+        old_title = 'Original title'
+        for title, allowed in [
+            ('Explain the tests', False),
+            ('feature: explain tests', False),
+            ('docs: Explain tests', False),
+            ('docs: x', False),
+            ('docs(cli)!: explain tests', True),
+            (old_title, True),
+        ]:
+            request = self.request(repo, action='edit')
+            request['record'] = dict(
+                title=title, body='Updated', previous_title=old_title, previous_body='Old'
+            )
+            with self.subTest(title=title), patch.dict(
+                os.environ, GITHUB_REPOSITORY=repo
+            ), patch.object(writer, 'authorized', return_value=request), patch.object(
+                writer, 'target_pr', return_value={'title': old_title, 'body': 'Old'}
+            ), patch.object(
+                writer,
+                'api',
+                return_value={'html_url': 'https://github.com/strands-agents/box/pull/3'},
+            ) as api, patch.object(
+                writer, 'broker'
+            ):
+                if allowed:
+                    writer.publish(request)
+                    api.assert_called_once_with(
+                        repo, '/pulls/3', {'title': title, 'body': 'Updated'}, 'PATCH'
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Invalid pull request title'):
+                        writer.publish(request)
+                    api.assert_not_called()
 
     def test_commit_uses_checked_tree_modes_and_a_single_parent(self):
         repo = 'strands-agents/box'
@@ -387,7 +432,7 @@ class WriterTest(unittest.TestCase):
                     return {'status': 'pending', 'receipt': {'error': True, 'message': msg}}
                 if op == 'delivered':
                     return {'status': 'done'}
-                self.fail(op)
+                raise AssertionError(op)
 
             with patch.dict(
                 os.environ,

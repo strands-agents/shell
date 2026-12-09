@@ -16,6 +16,12 @@ PREFIX = {
     'strands-agents/shell': 'agent-tasks/strandly-box-',
 }
 
+# Same types and lowercase subject as .github/workflows/pr-title.yml.
+PR_TITLE = re.compile(
+    r'(?:feat|fix|docs|refactor|perf|test|build|ci|chore|revert)'
+    r'(?:\([^()\r\n]+\))?!?: [a-z].+'
+)
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -259,23 +265,19 @@ def publish(r):
     credit = f'Requested by @{r["requester_login"]} via {source}. Prepared by Strandly-Box.'
     if action == 'edit':
         credit = 'Edit ' + credit[0].lower() + credit[1:]
+    record = r.get('record') or prepare_record(r, claim, marker, credit)
+    authorized(r, claim)
     if action == 'comment':
-        if r['source'] == 'slack':
-            target_pr(repo, number)
-            body = r['value']
-        else:
-            record = r.get('record') or prepare_record(r, claim, marker, credit)
-            body = record['body']
-        authorized(r, claim)
-        url = comment(repo, number, credit + '\n\n' + body, marker)
+        url = comment(repo, number, credit + '\n\n' + record['body'], marker)
     else:
-        record = r.get('record') or prepare_record(r, claim, marker, credit)
-        authorized(r, claim)
         if action == 'edit':
             pr = target_pr(repo, number)
             if (pr['title'], pr['body'] or '') == (record['title'], record['body']):
                 url = pr['html_url']
             elif (pr['title'], pr['body'] or '') == (record['previous_title'], record['previous_body']):
+                # GitHub does not run pr-title.yml for a title edited with GITHUB_TOKEN.
+                if pr['title'] != record['title'] and not PR_TITLE.fullmatch(record['title']):
+                    raise ValueError('Invalid pull request title')
                 url = api(
                     repo,
                     f'/pulls/{number}',
@@ -342,6 +344,7 @@ PUBLIC_ERRORS = {
     'PR details changed after the request was prepared',
     'The proposal has no file changes',
     'Unsupported file change',
+    'Invalid pull request title',
     'The agent returned an invalid comment',
     'Strandly-Box could not finish the proposal. Send a new mention to retry.',
 }
