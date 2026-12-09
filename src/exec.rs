@@ -2612,7 +2612,7 @@ async fn execute_item(
                     };
                     let dup_to_file =
                         matches!(redir, Redirect::DupWrite(STDOUT, _)) && names_file(target);
-                    if let (Redirect::DupWrite(..), false) = (redir, dup_to_file) {
+                    if matches!(redir, Redirect::DupWrite(..)) && !dup_to_file {
                         sinks[index] = match target.as_str() {
                             "1" => sinks[0],
                             "2" => sinks[1],
@@ -3765,9 +3765,10 @@ async fn report_finished(
     }
 }
 
-/// Whether the target of `>&target` names a file rather than an fd number or `-`.
+/// Whether the target of `>&target` names a file rather than an fd: not `N`, `-`, `N-` or `-…`.
 fn names_file(target: &str) -> bool {
-    target != "-" && !target.bytes().all(|b| b.is_ascii_digit())
+    let fd = target.strip_suffix('-').unwrap_or(target);
+    !target.starts_with('-') && !fd.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether `redirects` replace stdin, other than `0<&0`.

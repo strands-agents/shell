@@ -1378,6 +1378,13 @@ fn redir_both_streams_to_file() {
                 "",
             ),
             ("echo a&>/tmp/f; cat /tmp/f", 0, "a\n", ""),
+            (
+                "echo old >/tmp/f; echo new &>/tmp/f; cat /tmp/f",
+                0,
+                "new\n",
+                "",
+            ),
+            ("echo hi &>/tmp/f | cat; cat /tmp/f", 0, "hi\n", ""),
             ("echo n &>2; cat 2", 0, "n\n", ""),
             ("ls /missing >&/dev/null", 2, "", ""),
             (
@@ -1405,6 +1412,25 @@ fn redir_both_streams_to_file() {
             ("echo bg & wait", 0, "bg\n", ""),
             ("echo e >&2", 0, "", "e\n"),
             ("echo a >&- 2>/dev/null; echo b", 0, "b\n", ""),
+            // Only fd 1 can take a file name; `N-` and `-…` aren't file names.
+            (
+                "{ echo hi 2>&f; } 2>/dev/null; echo rc=$?; [ -e f ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "",
+            ),
+            (
+                "{ echo hi >&2-; } 2>/dev/null; [ -e 2- ] || echo none",
+                0,
+                "none\n",
+                "",
+            ),
+            (
+                "{ echo hi >&-1; } 2>/dev/null; [ -e -1 ] || echo none",
+                0,
+                "none\n",
+                "",
+            ),
         ] {
             let mut shell = Shell::builder().build().unwrap();
             let out = shell.run(cmd).await;
