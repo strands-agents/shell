@@ -214,6 +214,8 @@ When automatic reviews are configured, the Strands reviewer runs in GitHub Actio
 
 To opt out of automatic review for your pull requests, ask a maintainer to add your GitHub login to the repository’s `STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS` Actions variable. The variable takes a JSON array of logins, such as `["octocat"]`. Manual review requests still work for excluded authors.
 
+Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. A commit without a complete assessment has no risk label.
+
 ### Human review queue
 
 The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved discussion explicitly marked as blocking. Ordinary review comments can remain open. The snapshot lists other open pull requests with a reason and omits pull requests that already have the required human approval. Shell also requires a passing `CI Gate` check.
