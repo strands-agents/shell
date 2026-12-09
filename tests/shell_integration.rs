@@ -228,6 +228,29 @@ expect!(test_int_gt, "[ 5 -gt 3 ] && echo yes", "yes");
 expect!(test_int_lt, "[ 3 -lt 5 ] && echo yes", "yes");
 expect!(test_z_empty, "[ -z '' ] && echo yes", "yes");
 expect!(test_n_nonempty, "[ -n hello ] && echo yes", "yes");
+expect!(test_binary_op_missing_right, "[ a != ] || echo no", "no");
+shell_test!(
+    test_binary_op_missing_right_is_a_usage_error,
+    "[ x = ]; echo \"rc=$?\"; test x -eq; echo \"rc=$?\"; [ a = a -a b = ]; echo \"rc=$?\"",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "rc=2\nrc=2\nrc=2\n");
+        assert!(
+            out.stderr.contains("[: x: unary operator expected"),
+            "stderr: {:?}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("test: x: unary operator expected"),
+            "stderr: {:?}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("[: too many arguments"),
+            "stderr: {:?}",
+            out.stderr
+        );
+    }
+);
 expect!(
     test_file_exists,
     "touch /tmp/tf; [ -f /tmp/tf ] && echo yes",
@@ -646,6 +669,47 @@ expect!(
     "X=hello"
 );
 
+expect!(
+    unexported_hidden_from_env,
+    "X=hello; env | grep '^X=' || echo hidden; echo $X",
+    "hidden\nhello"
+);
+
+expect!(
+    prefix_assignment_visible_to_env,
+    "X=hello env | grep '^X='",
+    "X=hello"
+);
+
+expect!(
+    default_vars_exported,
+    "env | grep -E '^(HOME|PATH|PWD|USER)=' | wc -l",
+    "4"
+);
+
+expect!(
+    cd_exports_oldpwd,
+    "cd /tmp; env | grep -E '^(OLDPWD|PWD)='",
+    "OLDPWD=/home/lash\nPWD=/tmp"
+);
+
+expect!(
+    lua_sees_only_exported,
+    "X=1; lua -e 'print(os.getenv(\"X\"))'; export X; lua -e 'print(os.getenv(\"X\"))'",
+    "nil\n1"
+);
+
+#[test]
+fn embedder_vars_exported() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().env("BUILT", "1").build().unwrap();
+        shell.set_env("SET", "2");
+        let out = shell.run("env | grep -E '^(BUILT|SET)='").await;
+        assert_eq!(out.stdout, "BUILT=1\nSET=2\n");
+    }));
+}
+
 // ── State persistence across runs ───────────────────────────────────
 
 #[test]
@@ -656,6 +720,44 @@ fn state_persists_across_runs() {
         shell.run("X=persistent").await;
         let out = shell.run("echo $X").await;
         assert_eq!(out.stdout.trim(), "persistent");
+    }));
+}
+
+#[test]
+fn random_seed_persists_across_runs() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("RANDOM=42").await;
+        let out = shell.run("echo $RANDOM $RANDOM").await;
+        assert_eq!(out.stdout.trim(), "17772 26794");
+    }));
+}
+
+#[test]
+fn random_changes_between_expansions() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("for i in 1 2 3 4 5 6 7 8; do echo $RANDOM; done")
+            .await;
+        let values: std::collections::HashSet<&str> = out.stdout.lines().collect();
+        assert!(values.len() > 1, "{}", out.stdout);
+    }));
+}
+
+#[test]
+fn random_in_subshell_differs_from_parent() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("RANDOM=42; echo $(echo $RANDOM $RANDOM $RANDOM); echo $RANDOM $RANDOM $RANDOM")
+            .await;
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        assert_eq!(lines[1], "17772 26794 1435");
+        assert_ne!(lines[0], lines[1]);
     }));
 }
 
@@ -765,6 +867,28 @@ fn builder_env() {
         let mut shell = Shell::builder().env("MY_VAR", "my_value").build().unwrap();
         let out = shell.run("echo $MY_VAR").await;
         assert_eq!(out.stdout.trim(), "my_value");
+    }));
+}
+
+#[test]
+fn shell_var_runs_this_shell() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("env | grep '^SHELL='; \"$SHELL\" -c 'echo from $0'")
+            .await;
+        assert_eq!(out.stdout, "SHELL=/bin/sh\nfrom sh\n");
+    }));
+}
+
+#[test]
+fn builder_env_overrides_shell_var() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().env("SHELL", "/bin/lash").build().unwrap();
+        let out = shell.run("echo $SHELL").await;
+        assert_eq!(out.stdout.trim(), "/bin/lash");
     }));
 }
 
@@ -1463,6 +1587,38 @@ fn heredoc_preserves_blank_lines() {
         let mut shell = Shell::builder().build().unwrap();
         let out = shell.run("cat <<EOF\na\n\nb\nEOF").await;
         assert_eq!(out.stdout, "a\n\nb\n");
+    }));
+}
+
+// ── while read over a large redirected file ─────────────────────────
+
+#[test]
+fn while_read_over_a_large_redirected_file_takes_linear_time() {
+    // Eight times the lines should take about eight times as long; the quadratic read took about
+    // forty. Comparing two sizes in one run keeps the bound independent of machine speed.
+    async fn time_to_read(lines: usize) -> std::time::Duration {
+        let mut shell = Shell::builder().build().unwrap();
+        let data = format!("{}\n", "a".repeat(76)).repeat(lines);
+        shell.write_file("/tmp/big", data.as_bytes()).await.unwrap();
+        let started = std::time::Instant::now();
+        let out = shell
+            .run("n=0; while read -r l; do n=$((n+1)); done < /tmp/big; echo $n")
+            .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            (out.status, out.stdout, out.stderr),
+            (0, format!("{lines}\n"), String::new())
+        );
+        elapsed
+    }
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let short = time_to_read(2_500).await;
+        let long = time_to_read(20_000).await;
+        assert!(
+            long < short * 16 + std::time::Duration::from_secs(1),
+            "20000 lines took {long:?}, 2500 took {short:?}"
+        );
     }));
 }
 
@@ -2712,6 +2868,83 @@ expect!(
     "1"
 );
 
+// ── which ───────────────────────────────────────────────────────────
+
+expect_output!(
+    which_agrees_with_command_v,
+    "for n in ls cd echo; do [ \"$(which $n)\" = \"$(command -v $n)\" ] || echo differ $n; done; which ls cd",
+    "ls\ncd\n",
+    "",
+    0
+);
+expect_output!(
+    which_missing_prints_nothing,
+    "which nonexistent_cmd_xyz",
+    "",
+    "",
+    1
+);
+expect_output!(
+    which_some_missing_exits_one,
+    "which ls nonexistent_cmd_xyz cat",
+    "ls\ncat\n",
+    "",
+    1
+);
+expect_output!(
+    which_finds_a_script_on_path,
+    "mkdir -p /tmp/bin; printf '#!/bin/sh\\n' > /tmp/bin/tool; chmod +x /tmp/bin/tool; \
+     PATH=/tmp/bin:$PATH; which tool; command -v tool",
+    "/tmp/bin/tool\n/tmp/bin/tool\n",
+    "",
+    0
+);
+expect_output!(
+    which_all_lists_every_path_match,
+    "mkdir -p /tmp/bin; printf '#!/bin/sh\\n' > /tmp/bin/ls; chmod +x /tmp/bin/ls; \
+     PATH=/tmp/bin:$PATH; which -a ls; which ls",
+    "ls\n/tmp/bin/ls\n/bin/ls\nls\n",
+    "",
+    0
+);
+expect_output!(
+    which_skips_functions,
+    "f() { :; }; which f; echo $?; command -v f",
+    "1\nf\n",
+    "",
+    0
+);
+expect_output!(
+    which_rejects_unknown_option,
+    "which -x ls",
+    "",
+    "strands-shell: which: -x: invalid option\nusage: which [-a] name ...\n",
+    2
+);
+expect_output!(
+    which_without_names_prints_usage,
+    "which",
+    "",
+    "usage: which [-a] name ...\n",
+    1
+);
+expect_output!(
+    which_rejects_unknown_long_option,
+    "which --all ls",
+    "",
+    "strands-shell: which: --all: invalid option\nusage: which [-a] name ...\n",
+    2
+);
+expect_output!(
+    which_checks_a_name_with_a_slash_as_a_path,
+    "mkdir -p /tmp/b; printf '#!/bin/sh\\n' > /tmp/b/s; chmod +x /tmp/b/s; cd /tmp/b; \
+     which -a /bin/ls ./s; command -v ./s; cd /tmp; PATH=/tmp:$PATH which b/s ./missing; echo $?",
+    "/bin/ls\n./s\n./s\nb/s\n1\n",
+    "",
+    0
+);
+expect_output!(which_double_dash_ends_options, "which -- -a", "", "", 1);
+
 // ── builtin builtin ─────────────────────────────────────────────────
 
 expect!(builtin_runs_echo, "builtin echo hello", "hello");
@@ -3019,6 +3252,104 @@ fn compound_pipe_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+/// Runs `script` through the CLI binary and returns its stdout (#383).
+fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
+    let dir = TestDir::new(name);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("-c")
+        .arg(script)
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+// In process, since a function call inside `$( )` overflows the 1 MiB main
+// thread stack of a Windows debug build of the CLI.
+#[test]
+fn compound_pipe_into_function_in_substitution_from_execute() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .execute("g() { cat; }; x=$( { echo a; } | g ); y=$( (echo b) | g )")
+            .await;
+        let out = shell.run("echo \"[$x][$y]\"").await;
+        assert_eq!(out.stdout, "[a][b]\n");
+    }));
+}
+
+#[test]
+fn compound_pipe_into_function_redirected_from_cli() {
+    let out = compound_pipe_into_function_cli(
+        "compound_pipe_fn_redirect_cli",
+        "g() { cat; }; { { echo a; } | g; } > f; echo \"file:$(cat f)\"",
+    );
+    assert_eq!(out, "file:a\n");
+}
+
+// On Windows the main thread's stack is only 1 MiB (#406), so the CLI spawns
+// a worker thread with 8 MiB. On Unix the main thread's stack is already large
+// and no extra thread is needed; `ulimit -s` works as expected. The Windows CI
+// job exercises the spawned-thread path — there is no Unix-side counterpart
+// because the fix is simply to stay on the main thread.
+
+#[test]
+fn compound_pipe_into_function_piped_from_cli() {
+    let out = compound_pipe_into_function_cli(
+        "compound_pipe_fn_pipe_cli",
+        "g() { cat; }; { echo a; } | g | cat; for i in 1 2; do { echo $i; } | g; done | tr 12 xy",
+    );
+    assert_eq!(out, "a\nx\ny\n");
+}
+
+// A compound piped into a compound runs the second one as a function (#337).
+#[test]
+fn compound_pipe_into_compound_in_substitution_from_execute() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .execute(
+                "x=$( { echo a; echo b; } | while read l; do echo \"w:$l\"; done ); \
+                 y=$( (echo c) | { cat; } )",
+            )
+            .await;
+        let out = shell.run("echo \"[$x][$y]\"").await;
+        assert_eq!(out.stdout, "[w:a\nw:b][c]\n");
+    }));
+}
+
+// In process too: this form overflows the 1 MiB main thread stack of a Windows
+// debug build of the CLI.
+#[test]
+fn compound_pipe_into_compound_redirected_from_execute() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .execute(
+                "{ { echo a; } | { cat; }; } > f; \
+                 ( echo b ) | while read l; do echo $l; done > g",
+            )
+            .await;
+        let out = shell.run("echo \"file:$(cat f)$(cat g)\"").await;
+        assert_eq!(out.stdout, "file:ab\n");
+    }));
+}
+
+#[test]
+fn compound_pipe_into_compound_piped_from_cli() {
+    let out = compound_pipe_into_function_cli(
+        "compound_pipe_compound_pipe_cli",
+        "{ echo a; } | if true; then cat; fi | cat; \
+         for i in 1 2; do { echo $i; } | { cat; }; done | tr 12 xy",
+    );
+    assert_eq!(out, "a\nx\ny\n");
+}
+
 // ── Subshell stderr in captured paths ───────────────────────────────
 
 expect_streams!(subshell_stderr_plain, "( echo e >&2 )", "", "e\n");
@@ -3174,6 +3505,42 @@ expect!(
 );
 expect!(test_string_lt, "[ abc \\< def ] && echo yes", "yes");
 expect!(test_string_gt, "[ def \\> abc ] && echo yes", "yes");
+
+// ── test builtin: integer operands (#334) ───────────────────────────
+
+shell_test!(
+    test_int_empty_operand_is_an_error,
+    "[ '' -lt 3 ]",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: [: : integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
+shell_test!(
+    test_int_non_numeric_operand_is_an_error,
+    "test 0 -eq abc",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: test: abc: integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
+shell_test!(
+    test_int_error_names_the_operand_untrimmed,
+    "[ ' x ' -eq 0 ]",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stderr,
+            "strands-shell: [:  x : integer expression expected\n"
+        );
+        assert_eq!(out.status, 2);
+    }
+);
 
 // ── shift builtin ───────────────────────────────────────────────────
 
@@ -3339,6 +3706,69 @@ expect!(
     "b\nc\nd\ne\nf\ng\nh\ni\nj\nk"
 );
 
+// ── uname ───────────────────────────────────────────────────────────
+
+expect!(uname_default, "uname", "Linux");
+expect!(uname_s, "uname -s", "Linux");
+expect!(uname_n_default, "uname -n", "localhost");
+expect!(uname_n_follows_hostname, "HOSTNAME=box uname -n", "box");
+expect!(uname_n_empty_hostname, "HOSTNAME= uname -n", "localhost");
+expect!(uname_r, "uname -r", env!("CARGO_PKG_VERSION"));
+expect!(uname_v, "uname -v", "#1");
+expect!(uname_m, "uname -m", std::env::consts::ARCH);
+expect!(uname_o, "uname -o", "Linux");
+expect!(uname_p_i_unknown, "uname -p; uname -i", "unknown\nunknown");
+expect!(
+    uname_p_i_order,
+    "uname -iopm",
+    format!("{} unknown unknown Linux", std::env::consts::ARCH)
+);
+expect!(
+    uname_fixed_order,
+    "uname -m -s; uname --machine --nodename",
+    format!("Linux {0}\nlocalhost {0}", std::env::consts::ARCH)
+);
+expect!(
+    uname_a,
+    "uname -a; uname -a -p -i; uname -snrvmpio",
+    format!(
+        "Linux localhost {0} #1 {1} Linux\nLinux localhost {0} #1 {1} Linux\nLinux localhost {0} #1 {1} unknown unknown Linux",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH
+    )
+);
+expect!(
+    uname_help,
+    "uname --help | head -1",
+    "Usage: uname [OPTION]..."
+);
+shell_test!(
+    uname_extra_operand,
+    "uname x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("uname: unexpected argument \"x\""),
+            "{}",
+            out.stderr
+        );
+    }
+);
+shell_test!(
+    uname_bad_option,
+    "uname -z",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("uname: invalid option"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
 // ── basename/dirname ────────────────────────────────────────────────
 
 expect!(basename_basic, "basename /usr/local/bin/foo", "foo");
@@ -3348,6 +3778,51 @@ expect!(
     "dirname /usr/local/bin/foo",
     "/usr/local/bin"
 );
+
+// ── whoami ──────────────────────────────────────────────────────────
+
+expect!(whoami_default, "whoami", "lash");
+expect!(whoami_follows_user, "USER=agent whoami", "agent");
+expect!(whoami_unset_user, "unset USER; whoami", "lash");
+expect!(whoami_empty_user, "USER= whoami", "lash");
+expect!(whoami_help, "whoami --help | head -1", "Usage: whoami");
+shell_test!(
+    whoami_extra_operand,
+    "whoami x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("whoami: unexpected argument \"x\""),
+            "{}",
+            out.stderr
+        );
+    }
+);
+shell_test!(
+    whoami_bad_option,
+    "whoami -x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("whoami: invalid option"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
+#[test]
+fn whoami_uses_builder_user() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().env("USER", "agent").build().unwrap();
+        let out = shell.run("whoami").await;
+        assert_eq!(out.stdout, "agent\n");
+        assert_eq!(out.status, 0);
+    }));
+}
 
 // ── cat options ─────────────────────────────────────────────────────
 
@@ -4124,6 +4599,238 @@ fn mktemp_template() {
     }));
 }
 
+// ── md5sum coverage ─────────────────────────────────────────────────
+
+const MD5_OF_EVERY_BYTE: &str = "e2c865db4162bed963bfaa9ef6ac18f0";
+
+#[test]
+fn md5sum_hashes_non_utf8_bytes_from_a_file_and_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum /tmp/bin; md5sum < /tmp/bin").await;
+        assert_eq!(out.status, 0);
+        assert_eq!(
+            out.stdout,
+            format!("{MD5_OF_EVERY_BYTE}  /tmp/bin\n{MD5_OF_EVERY_BYTE}  -\n")
+        );
+    }));
+}
+
+#[test]
+fn md5sum_check_notices_a_changed_byte() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let mut data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum -b /tmp/bin > /tmp/sums").await;
+        assert_eq!(out.status, 0);
+        let out = shell.run("md5sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (0, "/tmp/bin: OK\n"));
+        data[200] ^= 1;
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (1, "/tmp/bin: FAILED\n"));
+        assert!(out.stderr.contains("1 computed checksum did NOT match"));
+    }));
+}
+
+shell_test!(
+    md5sum_check_rejects_lines_of_another_digest_length,
+    "printf '%s  f\\n' 0123456789abcdef0123456789abcdef01234567 > /tmp/sums; md5sum -c /tmp/sums",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(
+            out.stderr
+                .contains("no properly formatted MD5 checksum lines"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
+// ── base64 coverage ─────────────────────────────────────────────────
+
+#[test]
+fn base64_round_trips_every_byte_value() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell
+            .run("base64 /tmp/bin > /tmp/enc && base64 -d /tmp/enc > /tmp/dec")
+            .await;
+        assert_eq!((out.status, out.stderr.as_str()), (0, ""));
+        let enc = shell.read_file("/tmp/enc").await.unwrap();
+        let lines: Vec<&[u8]> = enc.split(|&b| b == b'\n').collect();
+        assert_eq!(lines.len(), 6, "five lines plus the empty tail");
+        assert!(lines[..4].iter().all(|line| line.len() == 76));
+        assert!(enc.starts_with(b"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygp"));
+        assert_eq!(shell.read_file("/tmp/dec").await.unwrap(), data);
+    }));
+}
+
+#[test]
+fn base64_decodes_non_utf8_bytes_from_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run("echo //79AIA= | base64 -d > /tmp/out").await;
+        assert_eq!((out.status, out.stderr.as_str()), (0, ""));
+        assert_eq!(
+            shell.read_file("/tmp/out").await.unwrap(),
+            [0xff, 0xfe, 0xfd, 0x00, 0x80]
+        );
+    }));
+}
+
+#[test]
+fn base64_encodes_non_utf8_bytes_from_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .write_file("/tmp/bin", &[0xff, 0xfe, 0xfd, 0x00, 0x80])
+            .await
+            .unwrap();
+        let out = shell.run("base64 -w 0 < /tmp/bin").await;
+        assert_eq!((out.status, out.stdout.as_str()), (0, "//79AIA="));
+    }));
+}
+
+shell_test!(
+    base64_rejects_a_bad_wrap_size,
+    "echo hi | base64 -w x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(out.stderr.contains("invalid wrap size"), "{}", out.stderr);
+    }
+);
+
+shell_test!(
+    base64_reports_a_closed_stdin,
+    "base64 <&-",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(!out.stderr.is_empty(), "expected an error on stderr");
+    }
+);
+
+shell_test!(
+    base64_rejects_a_second_file,
+    "base64 a b",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(out.stderr.contains("extra operand"), "{}", out.stderr);
+    }
+);
+
+// ── sha256sum coverage ──────────────────────────────────────────────
+
+const SHA256_OF_EVERY_BYTE: &str =
+    "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880";
+
+#[test]
+fn sha256sum_hashes_non_utf8_bytes_from_a_file_and_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum /tmp/bin; sha256sum < /tmp/bin").await;
+        assert_eq!(out.status, 0);
+        assert_eq!(
+            out.stdout,
+            format!("{SHA256_OF_EVERY_BYTE}  /tmp/bin\n{SHA256_OF_EVERY_BYTE}  -\n")
+        );
+    }));
+}
+
+#[test]
+fn sha256sum_check_notices_a_changed_byte() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let mut data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum -b /tmp/bin > /tmp/sums").await;
+        assert_eq!(out.status, 0);
+        let out = shell.run("sha256sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (0, "/tmp/bin: OK\n"));
+        data[200] ^= 1;
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (1, "/tmp/bin: FAILED\n"));
+        assert!(out.stderr.contains("1 computed checksum did NOT match"));
+    }));
+}
+
+shell_test!(
+    sha256sum_rejects_status_without_check,
+    "echo hi | sha256sum --status",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(
+            out.stderr.contains("only when verifying checksums"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
+// ── hostname ────────────────────────────────────────────────────────
+
+expect!(hostname_default, "hostname", "localhost");
+expect!(hostname_follows_variable, "HOSTNAME=box hostname", "box");
+expect!(hostname_empty_variable, "HOSTNAME= hostname", "localhost");
+expect!(
+    hostname_help,
+    "hostname --help | head -1",
+    "Usage: hostname"
+);
+shell_test!(
+    hostname_refuses_to_set,
+    "hostname newname",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr
+                .contains("hostname: unexpected argument \"newname\""),
+            "{}",
+            out.stderr
+        );
+    }
+);
+shell_test!(
+    hostname_bad_option,
+    "hostname -x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("hostname: invalid option"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
+#[test]
+fn hostname_uses_builder_variable() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().env("HOSTNAME", "box").build().unwrap();
+        let out = shell.run("hostname").await;
+        assert_eq!(out.stdout, "box\n");
+        assert_eq!(out.status, 0);
+    }));
+}
+
 // ── test builtin coverage ───────────────────────────────────────────
 
 expect!(
@@ -4404,6 +5111,46 @@ expect!(
 
 // ── tail coverage ───────────────────────────────────────────────────
 
+#[test]
+fn tail_large_line_counts_preserve_small_input() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for count in [usize::MAX, usize::MAX / 2] {
+            for (cmd, expected) in [
+                (format!("printf 'a\\nb\\nc' | tail -n {count}"), "a\nb\nc"),
+                (
+                    format!(
+                        "printf 'a\\nb\\nc' > /tmp/tail-large; tail -n {count} /tmp/tail-large"
+                    ),
+                    "a\nb\nc",
+                ),
+                (format!("printf '' | tail -n {count}"), ""),
+            ] {
+                let out = shell.run(&cmd).await;
+                assert_eq!(out.status, 0, "{cmd}: {}", out.stderr);
+                assert_eq!(out.stdout, expected, "{cmd}");
+                assert!(out.stderr.is_empty(), "{cmd}: {}", out.stderr);
+            }
+        }
+    }));
+}
+
+#[test]
+fn tail_line_count_boundaries() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for (count, expected) in [(0, ""), (1, "c"), (3, "a\nb\nc"), (4, "a\nb\nc")] {
+            let cmd = format!("printf 'a\\nb\\nc' | tail -n {count}");
+            let out = shell.run(&cmd).await;
+            assert_eq!(out.status, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout, expected, "{cmd}");
+            assert!(out.stderr.is_empty(), "{cmd}: {}", out.stderr);
+        }
+    }));
+}
+
 expect!(
     tail_from_file,
     "printf 'a\\nb\\nc\\nd\\ne\\n' > /tmp/tf; tail -n 2 /tmp/tf",
@@ -4468,6 +5215,91 @@ shell_test!(
         );
     }
 );
+expect_output!(
+    rm_refuses_root,
+    "mkdir /tmp/w; touch /tmp/w/f; rm -rf / //; echo $?; ls /tmp/w",
+    "1\nf\n",
+    "rm: /: refusing to remove the root directory\n\
+     rm: //: refusing to remove the root directory\n",
+    0
+);
+expect_output!(
+    rm_refuses_dot_and_dot_dot,
+    "mkdir -p /tmp/w/a; touch /tmp/w/a/f; cd /tmp/w/a; rm -rf . ../ /tmp/w/a/..; echo $?; ls",
+    "1\nf\n",
+    "rm: .: refusing to remove '.' or '..'\n\
+     rm: ../: refusing to remove '.' or '..'\n\
+     rm: /tmp/w/a/..: refusing to remove '.' or '..'\n",
+    0
+);
+expect_output!(
+    rm_refusal_order_matches_gnu,
+    "rm -rf /.; echo $?; rm -f / .; echo $?",
+    "1\n1\n",
+    "rm: /.: refusing to remove '.' or '..'\n\
+     rm: /: is a directory\n\
+     rm: .: is a directory\n",
+    0
+);
+expect_output!(
+    rm_refuses_dot_through_a_symlink_or_file,
+    "mkdir -p /tmp/real; touch /tmp/real/f /tmp/g; ln -s /tmp/real /tmp/cur; cd /tmp/cur; \
+     rm -rf . /tmp/cur/. /tmp/g/.; echo $?; [ -L /tmp/cur ] && echo link-kept; ls /tmp/real /tmp/g",
+    "1\nlink-kept\n/tmp/g\n\n/tmp/real:\nf\n",
+    "rm: .: refusing to remove '.' or '..'\n\
+     rm: /tmp/cur/.: refusing to remove '.' or '..'\n\
+     rm: /tmp/g/.: refusing to remove '.' or '..'\n",
+    0
+);
+expect!(
+    rm_removes_link_to_root,
+    "touch /tmp/f; ln -s / /tmp/L; rm -rf /tmp/L; echo $?; [ -L /tmp/L ] || echo gone; ls /tmp",
+    "0\ngone\nf"
+);
+
+// ── cat and mkdir keep going past a failing operand (#335) ──────────
+
+expect_output!(
+    cat_reports_each_failing_operand_and_exits_one,
+    "echo body > f; cat missing f nope",
+    "body\n",
+    "strands-shell: cat: no such file or directory: /home/lash/missing\n\
+     strands-shell: cat: no such file or directory: /home/lash/nope\n",
+    1
+);
+expect_output!(
+    mkdir_reports_each_failing_operand_and_creates_the_rest,
+    "mkdir nodir/a b other/c; echo $?; ls",
+    "1\nb\n",
+    "strands-shell: mkdir: no such file or directory: /home/lash/nodir\n\
+     strands-shell: mkdir: no such file or directory: /home/lash/other\n",
+    0
+);
+expect_output!(
+    cat_reports_a_read_error_after_an_open_error_and_goes_on,
+    "printf '\\377\\376\\n' > bin; echo ok > t; cat -n missing bin t",
+    "     1\tok\n",
+    "strands-shell: cat: no such file or directory: /home/lash/missing\n\
+     strands-shell: cat: invalid utf-8 sequence of 1 bytes from index 0\n",
+    1
+);
+
+#[test]
+fn cat_reports_a_write_error_after_an_open_error_and_stops() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().max_file_size(10).build().unwrap();
+        let out = shell
+            .run("printf 1234 > s; cat missing s s s nope > out; echo $?; cat out")
+            .await;
+        assert_eq!(out.stdout, "1\n12341234");
+        assert_eq!(
+            out.stderr,
+            "strands-shell: cat: no such file or directory: /home/lash/missing\n\
+             strands-shell: cat: file size limit exceeded\n"
+        );
+    }));
+}
 
 // ── head coverage ───────────────────────────────────────────────────
 
@@ -5835,6 +6667,47 @@ fn timeout_in_substitution_reports_once_and_stops_the_list() {
     }
 }
 
+// A command substitution that starts after the deadline reports the timeout,
+// not the recursion limit (#260). Commands that report nothing themselves,
+// like `[[ ]]`, `exit`, `return` and `command -v`, must not go silent.
+#[test]
+fn substitution_after_the_deadline_reports_the_timeout_not_recursion() {
+    for command in [
+        "echo $(sleep 5) $(echo second)",
+        "echo \"$(sleep 5)\" \"$(echo second)\"",
+        "x=$(sleep 5) y=$(echo second)",
+        "exec echo hi $(sleep 5) $(echo second)",
+        "for i in $(sleep 5) $(echo second); do echo $i; done",
+        "[[ $(sleep 5) != $(echo second) ]]",
+        "exit $(sleep 5)$(echo 0)",
+        "f() { return $(sleep 5)$(echo 0); }; f",
+        "command -v nope $(sleep 5) $(echo second)",
+    ] {
+        let (rt, local) = rt();
+        rt.block_on(local.run_until(async {
+            let mut shell = Shell::builder()
+                .timeout(std::time::Duration::from_millis(200))
+                .build()
+                .unwrap();
+            let out = shell.run(command).await;
+            assert_eq!(out.status, 1, "{command}: stderr={:?}", out.stderr);
+            assert_eq!(out.stdout, "", "{command}: the command ran");
+            assert!(
+                !out.stderr.contains("recursion"),
+                "{command}: stderr={:?}",
+                out.stderr
+            );
+            assert!(
+                out.stderr
+                    .lines()
+                    .any(|line| line == "strands-shell: execution timeout exceeded"),
+                "{command}: stderr={:?}",
+                out.stderr
+            );
+        }));
+    }
+}
+
 // A command substitution that ends in time still lets its command run.
 #[test]
 fn substitution_within_timeout_runs_the_command() {
@@ -6178,6 +7051,28 @@ fn printf_number_huge_field_is_capped() {
     }));
 }
 
+// A huge `%s` width is clamped like the numeric ones (#300).
+#[test]
+fn printf_string_huge_width_is_capped() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for (cmd, len, tail) in [
+            ("printf '%99999999999s|' a", 65536, " a|"),
+            ("printf '%99999999999999999999999s|' a", 65536, " a|"),
+            ("printf '%-99999999999s|' a", 65536, "  |"),
+            ("printf '%99999999999.1s|' ab", 65536, " a|"),
+            ("printf '%65535s|' a", 65536, " a|"),
+            ("printf '%5s|' a", 6, " a|"),
+        ] {
+            let out = shell.run(cmd).await;
+            assert_eq!(out.status, 0, "{cmd}: status");
+            assert_eq!(out.stdout.len(), len, "{cmd}: length");
+            assert!(out.stdout.ends_with(tail), "{cmd}: tail");
+        }
+    }));
+}
+
 // ── heredoc with tab strip ────────────────────────────────────────
 expect!(
     heredoc_tab_strip2,
@@ -6267,6 +7162,26 @@ shell_test!(
 
 // ── read with prompt ──────────────────────────────────────────────
 expect!(read_heredoc, "read x <<EOF\nhello\nEOF\necho $x", "hello");
+expect!(
+    read_utf8_multibyte,
+    "printf 'café 日本語 😀\\n' | { read l; printf '%s' \"$l\"; }",
+    "café 日本語 😀"
+);
+expect!(
+    read_utf8_multibyte_fields,
+    "printf 'é 日本\\n' | { read a b; printf '%s|%s' \"$a\" \"$b\"; }",
+    "é|日本"
+);
+expect!(
+    read_invalid_utf8_is_replaced,
+    "printf 'a\\351b caf\\303\\n' | { read x y; printf '%s|%s' \"$x\" \"$y\"; }",
+    "a\u{FFFD}b|caf\u{FFFD}"
+);
+expect!(
+    read_multibyte_ifs,
+    "printf 'a│日本│c\\n' | { IFS=│; read x y z; printf '%s,%s,%s' \"$x\" \"$y\" \"$z\"; }",
+    "a,日本,c"
+);
 
 // ── compound list with semicolons ─────────────────────────────────
 expect!(
@@ -8566,6 +9481,175 @@ fn bind_direct_readlink_does_not_follow_a_directory_out_of_the_bind() {
     }));
 }
 
+#[cfg(unix)]
+#[test]
+fn bind_direct_test_h_sees_symlinks() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_bind_test_h");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        std::os::unix::fs::symlink("d", dir.join("ld")).unwrap();
+        std::os::unix::fs::symlink("f", dir.join("lf")).unwrap();
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/b")
+            .build()
+            .unwrap();
+        for (expr, status) in [
+            ("test -L /b/ld", 0),
+            ("[ -h /b/ld ]", 0),
+            ("test -L /b/lf", 0),
+            ("cd /b && [ -h ld ]", 0),
+            ("test -L /b/d", 1),
+            ("[ -h /b/f ]", 1),
+            ("test -L /b", 1),
+            ("[ -d /b/ld ]", 0),
+        ] {
+            let out = shell.run(expr).await;
+            assert_eq!(out.status, status, "{expr}: {}", out.stderr);
+        }
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn bind_direct_rm_removes_symlinks_not_their_targets() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_bind_rm_symlink");
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/keep"), "keep").unwrap();
+        std::fs::create_dir(dir.join("w")).unwrap();
+        std::os::unix::fs::symlink("../d", dir.join("w/l")).unwrap();
+        std::fs::write(dir.join("f"), "f").unwrap();
+        std::os::unix::fs::symlink("f", dir.join("lf")).unwrap();
+        std::fs::create_dir(dir.join("e")).unwrap();
+        std::os::unix::fs::symlink("e", dir.join("le")).unwrap();
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/b")
+            .build()
+            .unwrap();
+
+        let out = shell.run("rm -r /b/w").await;
+        assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+        assert!(!dir.join("w").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("d/keep")).unwrap(), "keep");
+
+        let out = shell.run("rm /b/lf").await;
+        assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+        assert!(dir.join("lf").symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "f");
+
+        let out = shell.run("rmdir /b/le").await;
+        assert_ne!(out.status, 0);
+        assert!(dir.join("e").is_dir());
+        assert!(dir.join("le").symlink_metadata().is_ok());
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn bind_direct_trailing_slash_or_dot_follows_a_directory_link() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_bind_link_dot");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/keep"), "k").unwrap();
+        std::os::unix::fs::symlink("d", dir.join("ld")).unwrap();
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/b")
+            .build()
+            .unwrap();
+        for (script, stdout) in [
+            ("cd /b/ld && find . -name keep", "./keep\n"),
+            ("find /b/ld/ -name keep", "/b/ld/keep\n"),
+            ("ls /b/ld/", "keep\n"),
+            ("cd /b/ld && ls .", "keep\n"),
+            ("test -L /b/ld/; echo $?", "1\n"),
+            ("test -L /b/ld/.; echo $?", "1\n"),
+        ] {
+            let out = shell.run(script).await;
+            assert_eq!(out.stdout, stdout, "{script}: {}", out.stderr);
+        }
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn bind_direct_readonly_keeps_symlinks() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_bind_ro_symlink");
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/keep"), "keep").unwrap();
+        std::fs::create_dir(dir.join("w")).unwrap();
+        std::os::unix::fs::symlink("../d", dir.join("w/l")).unwrap();
+        std::fs::write(dir.join("f"), "f").unwrap();
+        std::os::unix::fs::symlink("f", dir.join("lf")).unwrap();
+        std::os::unix::fs::symlink("d", dir.join("ld")).unwrap();
+        let mut shell = Shell::builder()
+            .bind_direct_readonly(dir.to_str().unwrap(), "/b")
+            .build()
+            .unwrap();
+        for script in ["rm /b/lf", "rm /b/ld", "rmdir /b/ld", "rm -r /b/w"] {
+            let out = shell.run(script).await;
+            assert_ne!(out.status, 0, "{script}");
+        }
+        for link in ["lf", "ld", "w/l"] {
+            assert!(dir.join(link).symlink_metadata().unwrap().is_symlink());
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "f");
+        assert_eq!(std::fs::read_to_string(dir.join("d/keep")).unwrap(), "keep");
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn bind_direct_rm_of_links_leaving_the_bind() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_bind_rm_escape");
+        let mount = dir.join("mount");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink("secret", outside.join("inner")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), mount.join("out")).unwrap();
+        std::os::unix::fs::symlink("nowhere", mount.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(&outside, mount.join("escape")).unwrap();
+        let mut shell = Shell::builder()
+            .bind_direct(mount.to_str().unwrap(), "/b")
+            .build()
+            .unwrap();
+        for link in ["/b/out", "/b/dangling"] {
+            let out = shell.run(&format!("test -L {link} && rm {link}")).await;
+            assert_eq!(out.status, 0, "{link}: {}", out.stderr);
+        }
+        assert!(mount.join("out").symlink_metadata().is_err());
+        assert!(mount.join("dangling").symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret")).unwrap(),
+            "s"
+        );
+
+        let out = shell.run("test -L /b/escape/inner").await;
+        assert_eq!(out.status, 1);
+        for script in [
+            "rm /b/escape/inner",
+            "rm -rf /b/escape/inner",
+            "rmdir /b/escape/inner",
+        ] {
+            shell.run(script).await;
+            assert!(outside.join("inner").symlink_metadata().is_ok(), "{script}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret")).unwrap(),
+            "s"
+        );
+    }));
+}
+
 #[cfg(windows)]
 #[test]
 fn bind_direct_readlink_reads_only_one_host_name_on_windows() {
@@ -9175,6 +10259,30 @@ expect_output!(
     "sh: -c: option requires an argument\n",
     2
 );
+expect_output!(
+    lash_long_option_is_not_a_script,
+    "lash --help",
+    "",
+    "lash: --help: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    2
+);
+expect_output!(
+    sh_short_option_is_not_a_script,
+    "sh -x a",
+    "",
+    "sh: -x: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    2
+);
+expect!(
+    sh_double_dash_ends_options,
+    "echo 'echo hi $1' > /tmp/s; sh -- /tmp/s a",
+    "hi a"
+);
+expect!(
+    sh_double_dash_dash_named_script,
+    "cd /tmp; echo 'echo hi $1' > ./-s; sh -- -s b",
+    "hi b"
+);
 
 #[test]
 fn script_args_and_isolation_unchanged() {
@@ -9293,6 +10401,181 @@ fn the_shells_own_stdin_reaches_a_substitution() {
         let out = shell.run(r#"input=$(cat); echo "[$input]""#).await;
         assert_eq!(out.stdout, "[{\"event\":1}]\n");
         assert_eq!(out.stderr, "");
+    }));
+}
+
+/// The ways to give the shell a stdin that stays open.
+#[derive(Clone, Copy, Debug)]
+enum OpenStdin {
+    Channel,
+    Outside,
+}
+
+/// Run `script` with a 500 ms timeout, on a stdin that got `input` and has no end-of-file.
+async fn run_on_open_stdin(
+    script: &str,
+    stdin: OpenStdin,
+    input: &'static [u8],
+) -> (Shell, strands_shell::Output) {
+    let mut shell = Shell::builder()
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let (tx, rx) = strands_shell::os::pipe(4);
+    tx.send(bytes::Bytes::from_static(input)).await.unwrap();
+    match stdin {
+        OpenStdin::Channel => shell.proc.set_channel_reader(0, rx),
+        OpenStdin::Outside => shell.proc.set_outside_reader(0, rx),
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), shell.run(script))
+        .await
+        .unwrap_or_else(|_| panic!("{script} on {stdin:?} stdin: the deadline did not end it"));
+    drop(tx);
+    (shell, out)
+}
+
+#[test]
+fn a_read_from_stdin_with_no_end_stops_at_the_deadline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for stdin in [OpenStdin::Channel, OpenStdin::Outside] {
+            for script in [
+                "cat",
+                "read x",
+                "x=$(cat)",
+                "x=$(read y)",
+                "(cat)",
+                "cat | cat",
+                "sleep 10 | cat",
+                "grep x",
+                "grep x; touch /tmp/after",
+                "lua -e 'io.write(\"ran\")'; touch /tmp/after",
+                "x=$(cat); touch /tmp/after",
+            ] {
+                if matches!(stdin, OpenStdin::Outside) && script.starts_with("lua") {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let (mut shell, out) = run_on_open_stdin(script, stdin, b"first part").await;
+                assert!(
+                    !out.stdout.contains("ran"),
+                    "{script} on {stdin:?} stdin: ran after the deadline"
+                );
+                let (status, stderr) = (out.status, out.stderr);
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(3),
+                    "{script} on {stdin:?} stdin: {:?}",
+                    started.elapsed()
+                );
+                assert_eq!(status, 1, "{script} on {stdin:?} stdin: {stderr:?}");
+                let lines: Vec<&str> = stderr.lines().collect();
+                assert!(
+                    !lines.is_empty()
+                        && lines
+                            .iter()
+                            .all(|line| line.ends_with("execution timeout exceeded")),
+                    "{script} on {stdin:?} stdin: {stderr:?}"
+                );
+                assert!(
+                    lines
+                        .iter()
+                        .filter(|line| **line == "strands-shell: execution timeout exceeded")
+                        .count()
+                        <= 1,
+                    "{script} on {stdin:?} stdin: {stderr:?}"
+                );
+                let after = shell.run("test ! -e /tmp/after").await;
+                assert_eq!(
+                    after.status, 0,
+                    "{script} on {stdin:?} stdin: a later command ran"
+                );
+            }
+        }
+    }));
+}
+
+#[test]
+fn a_read_cut_off_by_the_deadline_leaves_its_partial_line_for_the_next_read() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let (mut shell, out) = run_on_open_stdin("read x", OpenStdin::Outside, b"abc").await;
+        assert_eq!(out.status, 1, "{}", out.stderr);
+        let next = shell.run("read y; echo \"[$y]\"").await;
+        assert_eq!(next.stdout, "[abc]\n", "{}", next.stderr);
+    }));
+}
+
+#[test]
+fn a_read_from_stdin_that_ends_in_time_is_unchanged() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (script, expected) in [
+            ("cat", "first\nsecond\n"),
+            ("read x; echo \"[$x]\"", "[first]\n"),
+            ("x=$(cat); echo \"[$x]\"", "[first\nsecond]\n"),
+            ("x=$(read y; echo \"$y\"); echo \"[$x]\"", "[first]\n"),
+            ("(cat)", "first\nsecond\n"),
+        ] {
+            let mut shell = Shell::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let (tx, rx) = strands_shell::os::pipe(4);
+            shell.proc.set_outside_reader(0, rx);
+            let feed = tokio::task::spawn_local(async move {
+                tx.send(bytes::Bytes::from_static(b"first\n"))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tx.send(bytes::Bytes::from_static(b"second\n"))
+                    .await
+                    .unwrap();
+            });
+            let out = shell.run(script).await;
+            feed.await.unwrap();
+            assert_eq!(out.stdout, expected, "{script}: {}", out.stderr);
+            assert_eq!(out.stderr, "", "{script}");
+            assert_eq!(out.status, 0, "{script}");
+        }
+    }));
+}
+
+#[test]
+fn a_closed_stdin_is_unchanged_by_the_deadline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (script, expected) in [
+            ("cat", "first part"),
+            ("read x; echo \"[$x]\"", "[first part]\n"),
+            ("x=$(cat); echo \"[$x]\"", "[first part]\n"),
+            ("x=$(read y; echo \"$y\"); echo \"[$x]\"", "[first part]\n"),
+            ("(cat)", "first part"),
+            ("read x; cat; echo \"[$x]\"", "[first part]\n"),
+        ] {
+            for stdin in [OpenStdin::Channel, OpenStdin::Outside] {
+                let mut shell = Shell::builder()
+                    .timeout(std::time::Duration::from_millis(500))
+                    .build()
+                    .unwrap();
+                let (tx, rx) = strands_shell::os::pipe(4);
+                tx.send(bytes::Bytes::from_static(b"first part"))
+                    .await
+                    .unwrap();
+                drop(tx);
+                match stdin {
+                    OpenStdin::Channel => shell.proc.set_channel_reader(0, rx),
+                    OpenStdin::Outside => shell.proc.set_outside_reader(0, rx),
+                }
+                let out = shell.run(script).await;
+                assert_eq!(
+                    out.stdout, expected,
+                    "{script} on {stdin:?}: {}",
+                    out.stderr
+                );
+                assert_eq!(out.stderr, "", "{script} on {stdin:?}");
+                assert_eq!(out.status, 0, "{script} on {stdin:?}");
+            }
+        }
     }));
 }
 
@@ -11662,6 +12945,65 @@ fn cred_no_match() {
     }
 }
 
+#[test]
+fn cred_path_prefix_matches_the_url_as_sent() {
+    let shell = Shell::builder()
+        .credential(
+            "https://api.example.com/v1/projects/alpha/",
+            strands_shell::CredKind::Bearer,
+            "alpha-token",
+        )
+        .build()
+        .unwrap();
+    let kernel = shell.kernel();
+    for url in [
+        "https://api.example.com/v1/projects/alpha/items",
+        "https://API.example.com/v1/projects/alpha/items",
+        "https://api.example.com:443/v1/projects/alpha/items",
+        "https://api.example.com/v1/projects/alpha/x/../items",
+        // An encoded slash with no `..` around it names a path inside the prefix.
+        "https://api.example.com/v1/projects/alpha/group%2Fname/items",
+    ] {
+        assert!(
+            !kernel.resolve_credential(url, "GET").is_empty(),
+            "credential expected for {url}"
+        );
+    }
+    for url in [
+        "https://api.example.com/v1/projects/beta/items",
+        "https://api.example.com/v1/projects/alphabet/items",
+        "https://api.example.com/v1/projects/alpha/../beta/items",
+        "https://api.example.com/v1/projects/alpha/%2e%2e/beta/items",
+        "https://api.example.com/v1/projects/alpha/%2E%2E/%2e%2e/admin/keys",
+        "https://api.example.com/v1/projects/alpha/..\\beta/items",
+        "https://api.example.com/v1/projects/alpha/..%2Fbeta/items",
+        "https://api.example.com/v1/projects/alpha/%2e%2e%5Cbeta/items",
+    ] {
+        assert!(
+            kernel.resolve_credential(url, "GET").is_empty(),
+            "no credential expected for {url}"
+        );
+    }
+}
+
+#[test]
+fn cred_for_a_whole_host_ignores_encoded_dot_segments() {
+    let shell = Shell::builder()
+        .credential(
+            "https://api.example.com/",
+            strands_shell::CredKind::Bearer,
+            "host-token",
+        )
+        .build()
+        .unwrap();
+    assert!(
+        !shell
+            .kernel()
+            .resolve_credential("https://api.example.com/a/..%2Fb", "GET")
+            .is_empty()
+    );
+}
+
 // ── config parsing (vfs_config.rs) ──────────────────────────────────
 
 shell_test!(
@@ -11991,6 +13333,9 @@ expect!(echo_esc_octal, "echo '\\0101'", "A");
 expect!(echo_esc_c_stops, "echo 'ab\\cde'", "ab");
 expect!(echo_trailing_bslash, "echo 'test\\'", "test\\");
 expect!(echo_esc_unknown, "echo '\\z'", "\\z");
+// bash in a UTF-8 locale; the differential cases run under LC_ALL=C, where
+// bash prints `\u` escapes past ASCII literally.
+expect!(echo_esc_unicode, r"echo -e 'A\u00e9B\U0001F600'", "AéB😀");
 
 // ── echo (builtin) options ──────────────────────────────────────────
 
@@ -13318,6 +14663,12 @@ expect_writers!(
     |stderr: &str| assert_eq!(stderr, "")
 );
 expect_writers!(
+    writer_receives_function_piped_from_group_in_order,
+    "g() { cat; }; { echo m1; { echo a; } | g; echo m2; } 2>/dev/null",
+    "m1\na\nm2\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
     unredirected_group_streams_to_writers,
     "{ echo out; ls /nope; }",
     "out\n",
@@ -13607,6 +14958,696 @@ expect!(
     errexit_ignores_a_negated_pipeline_into_a_compound,
     "set -e; ! true | { false; echo in; }; ! printf 'a\\n' | while read l; do [ \"$l\" = a ]; done; echo after",
     "in\nafter"
+);
+
+// ── seq ─────────────────────────────────────────────────────────────
+
+expect!(seq_last_only, "seq 3", "1\n2\n3");
+expect!(seq_first_increment_last, "seq 10 -3 1", "10\n7\n4\n1");
+expect!(seq_decimal_step, "seq 0 0.1 0.3", "0.0\n0.1\n0.2\n0.3");
+expect!(seq_precision_ignores_last, "seq 1 1 2.50", "1\n2");
+expect!(seq_equal_width, "seq -w 8 10", "08\n09\n10");
+expect!(seq_equal_width_negative, "seq -w -10 5 0", "-10\n-05\n000");
+expect!(seq_equal_width_decimal, "seq -w 0.5 2.5 6", "0.5\n3.0\n5.5");
+expect!(seq_negative_operands, "seq -3 -1", "-3\n-2\n-1");
+expect!(seq_format, "seq -f 'n%03g%%' 1 2", "n001%\nn002%");
+expect!(
+    seq_big_integers_stay_exact,
+    "seq 99999999999999999999 100000000000000000001",
+    "99999999999999999999\n100000000000000000000\n100000000000000000001"
+);
+shell_test!(
+    seq_separator_ends_with_newline,
+    "seq -s ', ' 3; seq 5 1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1, 2, 3\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    seq_rejects_zero_increment_and_bad_numbers,
+    "seq 1 0 5; echo $?; seq abc; echo $?; seq -f %d 3; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n1\n");
+        assert_eq!(out.stderr.lines().count(), 3, "stderr={:?}", out.stderr);
+    }
+);
+expect_output!(
+    seq_stops_quietly_when_the_reader_goes_away,
+    "seq 100000000000 | head -2",
+    "1\n2\n",
+    "",
+    0
+);
+
+#[test]
+fn seq_stops_at_the_deadline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let out = shell.run("seq 100000000000 > /tmp/seq").await;
+        assert_eq!(out.status, 1);
+        assert!(out.stderr.contains("timeout"), "stderr={:?}", out.stderr);
+    }));
+}
+expect!(seq_format_long_double_modifier, "seq -f %Lg 2", "1\n2");
+expect!(seq_plus_sign_is_not_printed, "seq -w +5 7", "5\n6\n7");
+expect_status!(seq_rejects_a_doubled_sign, "seq ++5", 1);
+expect_output!(
+    seq_rejects_a_flag_after_the_width,
+    "seq -f %1+f 1",
+    "",
+    "strands-shell: seq: format '%1+f' has unknown %+ directive\n",
+    1
+);
+expect_output!(
+    seq_rejects_a_second_precision_point,
+    "seq -f %1.2.3f 1",
+    "",
+    "strands-shell: seq: format '%1.2.3f' has unknown %. directive\n",
+    1
+);
+// ── nl ──────────────────────────────────────────────────────────────
+
+expect_output!(
+    nl_numbers_nonempty_lines_by_default,
+    "printf 'a\\n\\nb\\n' | nl",
+    "     1\ta\n       \n     2\tb\n",
+    "",
+    0
+);
+expect_output!(
+    nl_numbers_all_or_no_lines,
+    "printf 'a\\n\\n' | nl -b a; printf 'a\\n' | nl -b n",
+    "     1\ta\n     2\t\n       a\n",
+    "",
+    0
+);
+expect_output!(
+    nl_number_formats,
+    "printf 'a\\n' | nl -n ln; printf 'a\\n' | nl -n rz; printf 'a\\n' | nl -n rn",
+    "1     \ta\n000001\ta\n     1\ta\n",
+    "",
+    0
+);
+expect_output!(
+    nl_width_and_separator,
+    "printf 'a\\n\\nb\\n' | nl -w 3 -s ': '",
+    "  1: a\n     \n  2: b\n",
+    "",
+    0
+);
+expect_output!(
+    nl_ends_an_unterminated_line_and_numbers_across_files,
+    "printf 'x\\n' > /tmp/n1; printf 'a\\nb' | nl /tmp/n1 - /tmp/n1",
+    "     1\tx\n     2\ta\n     3\tb\n     4\tx\n",
+    "",
+    0
+);
+shell_test!(
+    nl_rejects_an_unknown_style,
+    "echo a | nl -b x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    nl_reports_each_missing_file_and_continues,
+    "printf 'x\\n' > /tmp/n1; nl /tmp/nope /tmp/nope2 /tmp/n1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "     1\tx\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    nl_second_dash_reads_nothing,
+    "printf 'x\\n' > /tmp/n1; printf 'a\\nb\\n' | nl - - /tmp/n1",
+    "     1\ta\n     2\tb\n     3\tx\n",
+    "",
+    0
+);
+shell_test!(
+    nl_rejects_a_width_too_large_to_format,
+    "echo a | nl -w 65536; echo $?; echo a | nl -w 100000000000; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n");
+        assert_eq!(out.stderr.lines().count(), 2, "stderr={:?}", out.stderr);
+    }
+);
+expect_status!(nl_short_h_is_not_help, "echo a | nl -h a", 1);
+
+// ── rev ─────────────────────────────────────────────────────────────
+
+expect_output!(
+    rev_reverses_each_line,
+    "printf 'abc\\nhello world\\n' | rev",
+    "cba\ndlrow olleh\n",
+    "",
+    0
+);
+expect_output!(
+    rev_keeps_an_unterminated_line_unterminated,
+    "printf 'abc' | rev",
+    "cba",
+    "",
+    0
+);
+expect_output!(
+    rev_reverses_by_character,
+    "printf 'h\\303\\251llo \\303\\261\\n' | rev",
+    "ñ olléh\n",
+    "",
+    0
+);
+#[test]
+fn rev_keeps_invalid_bytes() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run("printf 'a\\377b\\n' | rev > /tmp/rb").await;
+        assert_eq!(out.status, 0, "stderr={:?}", out.stderr);
+        assert_eq!(shell.read_file("/tmp/rb").await.unwrap(), b"b\xffa\n");
+    }));
+}
+shell_test!(
+    rev_reports_each_missing_file_and_continues,
+    "printf 'ab\\n' > /tmp/r1; rev /tmp/r1 /tmp/nope /tmp/nope2 /tmp/r1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "ba\nba\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+
+async fn run_with_stdin(cmd: &str, stdin: &'static [u8]) -> strands_shell::Output {
+    let mut shell = Shell::builder().build().unwrap();
+    let (tx, rx) = strands_shell::os::pipe(4);
+    shell.proc.set_channel_reader(0, rx);
+    tx.send(bytes::Bytes::from_static(stdin)).await.unwrap();
+    drop(tx);
+    shell.run(cmd).await
+}
+
+/// `head -c` must not drop the rest of stdin, including inside a substitution.
+#[test]
+fn head_bytes_in_a_substitution_leaves_the_rest_of_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(r#"x=$(head -c 1); printf "[%s]" "$x"; cat"#, b"abc\n").await;
+        assert_eq!(out.stdout, "[a]bc\n", "stderr={}", out.stderr);
+        assert_eq!(out.status, 0);
+    }));
+}
+
+/// `exec < file` with no command replaces the shell's stdin for later commands.
+#[test]
+fn exec_without_a_command_replaces_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(r#"exec < /dev/null; cat; echo end"#, b"abc\n").await;
+        assert_eq!(out.stdout, "end\n", "stderr={}", out.stderr);
+        assert_eq!(out.status, 0);
+    }));
+}
+
+/// `read -d ''` reads until EOF (NUL delimiter), keeps the data, and returns 1.
+#[test]
+fn read_empty_delimiter_takes_all_input_until_eof() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(r##"read -d '' x; printf "[%s] %s" "$x" "$?" "##, b"a\nb\n").await;
+        assert_eq!(out.stdout, "[a\nb] 1", "stderr={}", out.stderr);
+    }));
+}
+/// Output redirects on a no-command `exec` stay no-ops (`exec 2>&1` must not fail).
+#[test]
+fn exec_dup_without_a_command_is_a_noop() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run("exec 2>&1; echo $?").await;
+        assert_eq!(out.stdout, "0\n", "stderr={}", out.stderr);
+        assert_eq!(out.status, 0);
+    }));
+}
+
+/// `exec >file` with no command must not steal later output or create the file.
+#[test]
+fn exec_stdout_without_a_command_is_a_noop() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("exec > /tmp/exec_out; echo hi; test -f /tmp/exec_out && echo exists || echo missing")
+            .await;
+        assert_eq!(out.stdout, "hi\nmissing\n", "stderr={}", out.stderr);
+        assert_eq!(out.status, 0);
+    }));
+}
+
+/// `read -d` trims only IFS whitespace, not other IFS characters such as `:`.
+#[test]
+fn read_custom_delim_does_not_trim_non_whitespace_ifs() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(r##"IFS=:; read -d '' x; printf "[%s]" "$x" "##, b"a:b:").await;
+        assert_eq!(out.stdout, "[a:b:]", "stderr={}", out.stderr);
+    }));
+}
+
+/// With no variable names, bash leaves REPLY untrimmed.
+#[test]
+fn read_custom_delim_does_not_trim_reply() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(
+            r##"read -d ''; printf "[%s] %s" "$REPLY" "$?" "##,
+            b"a\nb\n",
+        )
+        .await;
+        assert_eq!(out.stdout, "[a\nb\n] 1", "stderr={}", out.stderr);
+    }));
+}
+
+/// A CR before a custom delimiter is kept.
+#[test]
+fn read_custom_delim_keeps_carriage_return() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(r##"read -r -d '' x; printf "[%s]" "$x" "##, b"a\r\0").await;
+        assert_eq!(out.stdout, "[a\r]", "stderr={}", out.stderr);
+    }));
+}
+
+/// `read -rd ''` is the usual spelling: combined short flags, empty NUL delimiter.
+#[test]
+fn read_combined_short_flags_empty_delimiter() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out =
+            run_with_stdin(r##"read -rd '' x; printf "[%s] %s" "$x" "$?" "##, b"a\nb\n").await;
+        assert_eq!(out.stdout, "[a\nb] 1", "stderr={}", out.stderr);
+    }));
+}
+
+/// `-d:` attaches the delimiter to the flag.
+#[test]
+fn read_attached_delimiter() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(r##"read -d: x; printf "[%s] %s" "$x" "$?" "##, b"a:b\n").await;
+        assert_eq!(out.stdout, "[a] 0", "stderr={}", out.stderr);
+    }));
+}
+
+/// An empty IFS does not trim a trailing newline from a custom-delimiter record.
+#[test]
+fn read_custom_delim_empty_ifs_keeps_trailing_newline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(
+            r##"IFS=; read -r -d '' x; printf "[%s] %s" "$x" "$?" "##,
+            b"one\ntwo\n",
+        )
+        .await;
+        assert_eq!(out.stdout, "[one\ntwo\n] 1", "stderr={}", out.stderr);
+    }));
+}
+
+// ── paste ───────────────────────────────────────────────────────────
+
+expect_output!(
+    paste_joins_files_side_by_side,
+    "printf '1\\n2\\n3\\n' > /tmp/p1; printf 'a\\nb\\n' > /tmp/p2; paste /tmp/p1 /tmp/p2",
+    "1\ta\n2\tb\n3\t\n",
+    "",
+    0
+);
+expect_output!(
+    paste_cycles_the_delimiter_list,
+    "printf '1\\n2\\n' > /tmp/p1; paste -d ',;' /tmp/p1 /tmp/p1 /tmp/p1 /tmp/p1",
+    "1,1;1,1\n2,2;2,2\n",
+    "",
+    0
+);
+expect_output!(
+    paste_serial,
+    "printf '1\\n2\\n3\\n' > /tmp/p1; paste -s /tmp/p1; paste -s -d ',;' /tmp/p1",
+    "1\t2\t3\n1,2;3\n",
+    "",
+    0
+);
+expect_output!(
+    paste_dashes_share_stdin,
+    "printf 'x\\ny\\nz\\n' | paste -d: - -",
+    "x:y\nz:\n",
+    "",
+    0
+);
+expect_output!(
+    paste_delimiter_escapes,
+    "printf '1\\n' > /tmp/p1; paste -d '\\n\\0\\\\' /tmp/p1 /tmp/p1 /tmp/p1 /tmp/p1",
+    "1\n11\\1\n",
+    "",
+    0
+);
+shell_test!(
+    paste_rejects_a_trailing_backslash,
+    "echo a | paste -d '\\' - -",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
+
+// ── id ──────────────────────────────────────────────────────────────
+
+expect!(
+    id_default,
+    "id",
+    "uid=1000(lash) gid=1000(lash) groups=1000(lash)"
+);
+expect!(id_u, "id -u", "1000");
+expect!(id_g, "id -g", "1000");
+expect!(
+    id_un,
+    "id -un; id -nu; id -u -n; id --user --name",
+    "lash\nlash\nlash\nlash"
+);
+expect!(id_gn, "id -gn", "lash");
+expect!(id_repeated_choice, "id -u -u", "1000");
+expect!(
+    id_follows_user,
+    "USER=agent id; USER=agent id -un",
+    "uid=1000(agent) gid=1000(agent) groups=1000(agent)\nagent"
+);
+expect!(id_unset_user, "unset USER; id -un", "lash");
+expect!(id_empty_user, "USER= id -un", "lash");
+expect!(id_help, "id --help | head -1", "Usage: id [OPTION]...");
+shell_test!(
+    id_n_alone,
+    "id -n",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.status, 1);
+        assert!(out.stderr.contains("default format"), "{}", out.stderr);
+    }
+);
+shell_test!(
+    id_user_and_group,
+    "id -u -g",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.status, 1);
+        assert!(
+            out.stderr.contains("more than one choice"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+shell_test!(
+    id_bad_option,
+    "id -z",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(out.stderr.contains("id: invalid option"), "{}", out.stderr);
+    }
+);
+shell_test!(
+    id_operand,
+    "id someone",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("id: unexpected argument \"someone\""),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
+// ── [[ ]] refusals ──────────────────────────────────────────────────
+
+shell_test!(
+    double_bracket_refuses_a_regex_even_when_short_circuited,
+    "[[ -z x && abc =~ b || -n y ]]; echo rc=$?; [[ -n x || ( x =~ ^a ) ]]; echo rc=$?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "rc=2\nrc=2\n");
+        assert_eq!(
+            out.stderr.matches("`=~` is not supported").count(),
+            2,
+            "stderr: {}",
+            out.stderr
+        );
+    }
+);
+
+shell_test!(
+    double_bracket_refuses_two_operands_without_an_operator,
+    "[[ a b ]]",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 2);
+        assert!(out.stderr.contains("[[:"), "stderr: {}", out.stderr);
+    }
+);
+
+shell_test!(
+    double_bracket_refuses_a_semicolon_inside,
+    "[[ a && ; b ]] && echo ok",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("unexpected ';'"),
+            "stderr: {}",
+            out.stderr
+        );
+    }
+);
+
+shell_test!(
+    double_bracket_refuses_an_unclosed_group,
+    "[[ ( -n a ]]; echo rc=$?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "rc=2\n");
+        assert!(
+            out.stderr.contains("expected `)`"),
+            "stderr: {}",
+            out.stderr
+        );
+    }
+);
+
+shell_test!(
+    double_bracket_without_its_close_is_an_error,
+    "[[ -n a && -n b",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(out.stderr.contains("`]]`"), "stderr: {}", out.stderr);
+    }
+);
+
+// #323: a single command that reaches `eval` or `.` through `command` or an expansion
+// either works or fails. It never reports success after discarding the effect.
+shell_test!(
+    command_eval_on_its_own_does_not_silently_discard_its_effect,
+    "command eval 'x=1'; echo \"rc=$? x=[$x]\"",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert!(
+            out.stdout == "rc=0 x=[1]\n" || !out.stdout.starts_with("rc=0"),
+            "stdout: {}",
+            out.stdout
+        );
+    }
+);
+
+shell_test!(
+    an_expanded_source_does_not_silently_discard_its_effect,
+    "echo 'VAR=loaded' > /tmp/env323.sh; run() { \"$@\"; }; run source /tmp/env323.sh; \
+     echo \"rc=$? VAR=[$VAR]\"",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert!(
+            out.stdout == "rc=0 VAR=[loaded]\n" || !out.stdout.starts_with("rc=0"),
+            "stdout: {}",
+            out.stdout
+        );
+    }
+);
+
+shell_test!(
+    a_file_test_on_an_empty_path_is_false,
+    "e=; for op in -a -b -c -d -e -f -g -h -k -L -p -r -s -S -u -w -x -O -G; do \
+     [ $op \"$e\" ] && echo \"[ $op\"; test $op \"$e\" && echo \"test $op\"; \
+     eval \"[[ $op \\\"\\$e\\\" ]]\" && echo \"[[ $op\"; done; echo done",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "done\n");
+        assert_eq!(out.stderr, "");
+    }
+);
+
+// ── comm ────────────────────────────────────────────────────────────
+
+const COMM_FILES: &str = "printf 'a\\nb\\nd\\n' > /tmp/c1; printf 'b\\nc\\nd\\ne\\n' > /tmp/c2; ";
+
+shell_test!(
+    comm_three_columns,
+    &format!("{COMM_FILES}comm /tmp/c1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n\t\tb\n\tc\n\t\td\n\te\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_suppresses_columns,
+    &format!(
+        "{COMM_FILES}comm -12 /tmp/c1 /tmp/c2; echo -; comm -3 /tmp/c1 /tmp/c2; echo -; comm -1 /tmp/c1 /tmp/c2"
+    ),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "b\nd\n-\na\n\tc\n\te\n-\n\tb\nc\n\td\ne\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_output_delimiter_and_stdin,
+    &format!("{COMM_FILES}comm --output-delimiter=, - /tmp/c2 < /tmp/c1"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n,,b\n,c\n,,d\n,e\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_warns_about_unsorted_input_and_fails,
+    &format!("{COMM_FILES}printf 'b\\na\\n' > /tmp/u1; comm /tmp/u1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tb\na\n\tc\n\td\n\te\n");
+        assert_eq!(
+            out.stderr,
+            "comm: file 1 is not in sorted order\ncomm: input is not in sorted order\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    comm_check_order_stops_at_the_first_unsorted_line,
+    &format!("{COMM_FILES}printf 'x\\nc\\n' > /tmp/u2; comm --check-order /tmp/c1 /tmp/u2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\nb\nd\n\tx\n");
+        assert_eq!(out.stderr, "comm: file 2 is not in sorted order\n");
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    comm_nocheck_order_ignores_unsorted_input,
+    &format!("{COMM_FILES}printf 'b\\na\\n' > /tmp/u1; comm --nocheck-order /tmp/u1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tb\na\n\tc\n\td\n\te\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }
+);
+expect_status!(comm_needs_two_files, "comm /tmp/c1", 1);
+shell_test!(
+    comm_unsorted_but_fully_paired_input_is_silent,
+    "printf 'c\\nb\\na\\n' > /tmp/u3; comm /tmp/u3 /tmp/u3",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tc\n\t\tb\n\t\ta\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_empty_output_delimiter_is_nul,
+    &format!("{COMM_FILES}comm --output-delimiter= /tmp/c1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n\0\0b\n\0c\n\0\0d\n\0e\n");
+    }
+);
+
+// ── tac ─────────────────────────────────────────────────────────────
+
+expect_output!(
+    tac_reverses_stdin,
+    "printf 'a\\nb\\nc\\n' | tac",
+    "c\nb\na\n",
+    "",
+    0
+);
+expect_output!(
+    tac_keeps_an_unterminated_last_line_unterminated,
+    "printf 'a\\nb' | tac",
+    "ba\n",
+    "",
+    0
+);
+expect_output!(
+    tac_reverses_each_file_and_dash_is_stdin,
+    "printf '1\\n2\\n' > /tmp/t1; printf 'x\\ny\\n' | tac /tmp/t1 - /tmp/t1",
+    "2\n1\ny\nx\n2\n1\n",
+    "",
+    0
+);
+expect_output!(
+    tac_string_separator,
+    "printf 'aXYbXYc' | tac -s XY",
+    "cbXYaXY",
+    "",
+    0
+);
+expect_output!(
+    tac_separator_before,
+    "printf ',a,b,c' | tac -b -s ,",
+    ",c,b,a",
+    "",
+    0
+);
+shell_test!(
+    tac_reports_each_missing_file_and_continues,
+    "printf '1\\n2\\n' > /tmp/t1; tac /tmp/nope /tmp/nope2 /tmp/t1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "2\n1\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    tac_finds_an_overlapping_separator_from_the_end,
+    "printf 'xaaay' | tac -s aa",
+    "yxaaa",
+    "",
+    0
+);
+expect_output!(
+    tac_second_dash_reads_nothing,
+    "printf 'a\\nb\\n' | tac - -",
+    "b\na\n",
+    "",
+    0
 );
 
 // ── fold ────────────────────────────────────────────────────────────
