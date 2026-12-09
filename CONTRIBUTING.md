@@ -218,7 +218,7 @@ Strandly explains the risk of a pull request in its review summary using the [re
 
 ### Human review queue
 
-The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved discussion explicitly marked as blocking. Ordinary review comments can remain open. The snapshot lists other open pull requests with a reason and omits pull requests that already have the required human approval. Shell also requires a passing `CI Gate` check.
+The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved discussion explicitly marked as blocking. Ordinary review comments can remain open. The ready and waiting lists omit pull requests that already have the required human approval. The snapshot also records who approved each pull request during the report day, which starts at 5 a.m. Pacific. The report can credit those reviewers if the pull request appeared before they approved it. Shell also requires a passing `CI Gate` check.
 
 Changes to the queue workflow run a read-only preview. To preview locally with an authenticated GitHub CLI, run `python3 scripts/collect_review_queue.py /tmp/shell-review-queue.json`. This prints the ready pull request numbers and writes the snapshot to the specified file.
 

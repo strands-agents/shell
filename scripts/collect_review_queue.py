@@ -1,15 +1,17 @@
 """Collect a read-only snapshot of open Shell pull requests for a review report."""
 
 import argparse
+from datetime import datetime, timedelta
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
 import time
+from zoneinfo import ZoneInfo
 
 from review_publication import gh, publication_evidence
-from review_readiness import automated, review_evidence
+from review_readiness import automated, human, review_evidence
 
 
 REPO = "strands-agents/shell"
@@ -139,6 +141,65 @@ def complete_connection(owner, field, node_type, selection, backwards=False):
         connection['pageInfo'] = page['pageInfo']
 
 
+# Include merges between snapshots. The most recently updated PRs come first,
+# so updates older than the report window end pagination without a search cap.
+APPROVAL_REVIEWS = 'latestOpinionatedReviews(first:100,writersOnly:true,after:$cursor) '
+APPROVAL_FIELDS = '{pageInfo{hasNextPage endCursor} nodes{state submittedAt author{login __typename}}}'
+RECENT = """query($name:String!, $after:String) { repository(owner:"strands-agents",name:$name) {
+  pullRequests(first:50,states:[OPEN,MERGED],orderBy:{field:UPDATED_AT,direction:DESC},after:$after) {
+    pageInfo{hasNextPage endCursor} nodes{id number state updatedAt mergedAt reviewDecision author{login}
+      reviews:latestOpinionatedReviews(first:100,writersOnly:true) """ + APPROVAL_FIELDS + '}}}}'
+
+
+class SnapshotChanged(RuntimeError):
+    """GitHub returned newer evidence than the snapshot can describe."""
+
+
+def epoch(iso_time):
+    return int(datetime.fromisoformat(iso_time.replace('Z', '+00:00')).timestamp())
+
+
+def report_approvals(observed):
+    now = datetime.fromtimestamp(observed, ZoneInfo('America/Los_Angeles'))
+    start = now.replace(hour=5, minute=0, second=0, microsecond=0)
+    if now < start:
+        start -= timedelta(days=1)
+    since = int(start.timestamp())
+    approvals = {}
+    cursor = []
+    while True:
+        response = gh('api', 'graphql', '-f', f'query={RECENT}', '-f', f'name={REPO.split("/")[1]}', *cursor)
+        page = json.loads(response.stdout)['data']['repository']['pullRequests']
+        for pr in page['nodes']:
+            updated = epoch(pr['updatedAt'])
+            merged = epoch(pr['mergedAt']) if pr['mergedAt'] else None
+            if updated > observed or (merged is not None and merged > observed):
+                raise SnapshotChanged('A pull request changed during approval collection')
+            if updated < since:
+                return approvals
+            if pr['state'] == 'OPEN' and pr['reviewDecision'] in ('REVIEW_REQUIRED', 'CHANGES_REQUESTED'):
+                continue
+            complete_connection(pr, 'reviews', 'PullRequest', APPROVAL_REVIEWS + APPROVAL_FIELDS)
+            opinions = [r for r in pr['reviews']['nodes'] if human(r['author']) and
+                        r['author']['login'] != 'strandly-box' and r['author']['login'] != (pr['author'] or {}).get('login')]
+            if any(r['submittedAt'] and epoch(r['submittedAt']) > observed for r in opinions):
+                raise SnapshotChanged('A reviewer submitted a new opinion during approval collection')
+            if pr['state'] == 'OPEN' and any(r['state'] == 'CHANGES_REQUESTED' for r in opinions):
+                continue
+            cutoff = merged if merged is not None else observed
+            reviewers = {}
+            for review in opinions:
+                if review['state'] == 'APPROVED' and review['submittedAt']:
+                    timestamp = epoch(review['submittedAt'])
+                    if since <= timestamp <= cutoff:
+                        reviewers[review['author']['login']] = timestamp
+            if reviewers:
+                approvals[str(pr['number'])] = {'merged': pr['state'] == 'MERGED', 'reviewers': reviewers}
+        if not page['pageInfo']['hasNextPage']:
+            return approvals
+        cursor = ['-f', f'after={page["pageInfo"]["endCursor"]}']
+
+
 def complete_reviews(history):
     complete_connection(history, 'assessments', 'PullRequest',
         'timelineItems(last:100,before:$cursor,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW]) '
@@ -247,6 +308,8 @@ def review_checks(snapshot):
 
 
 def verify_preview(snapshot, preview):
+    if snapshot.get("approvals") != preview.get("approvals"):
+        raise ValueError("The publisher returned different reviewer credit")
     if snapshot.get("repository") != REPO or preview.get("repository") != REPO:
         raise ValueError("The snapshot and preview must both identify the Shell repository")
     if (snapshot.get('waiting') != preview.get('waiting')
@@ -267,7 +330,14 @@ def main():
         snapshot = json.loads(args.output.read_text(encoding="utf-8"))
         verify_preview(snapshot, json.loads(args.verify_preview.read_text(encoding="utf-8")))
     else:
-        snapshot = collect()
+        for attempt in range(2):
+            snapshot = collect()
+            try:
+                snapshot["approvals"] = report_approvals(snapshot["observed"])
+                break
+            except SnapshotChanged:
+                if attempt:
+                    raise
         snapshot["preview"] = not args.publish
         args.output.write_text(json.dumps(snapshot, separators=(",", ":")), encoding="utf-8")
     checks = review_checks(snapshot)
