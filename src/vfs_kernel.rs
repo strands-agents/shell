@@ -894,7 +894,9 @@ impl Kernel for VfsKernel {
                     if let Some(ref param) = cred.param {
                         return vec![(
                             "__query_param__".into(),
-                            format!("{}={}", param, cred.api_key),
+                            url::form_urlencoded::Serializer::new(String::new())
+                                .append_pair(param, &cred.api_key)
+                                .finish(),
                         )];
                     }
                 }
@@ -917,6 +919,11 @@ impl Kernel for VfsKernel {
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .danger_accept_invalid_certs(req.insecure);
+            if crate::http_credentials::preserve_response_encoding() {
+                // Preserve the server's Content-Encoding for curl's check, even if an
+                // embedding application enables reqwest's optional decoders.
+                builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();
+            }
             if !url_explicitly_allowed {
                 builder = builder.dns_resolver(std::sync::Arc::new(SafeResolver));
             }

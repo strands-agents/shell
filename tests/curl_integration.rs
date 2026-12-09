@@ -639,7 +639,7 @@ fn curl_protocol_relative_redirect_preserves_target_and_strips_credentials() {
         assert!(
             initial
                 .stdout
-                .contains("authorization=Bearer redirect-test-token")
+                .contains("authorization=Bearer *")
         );
 
         for path in ["redirect", "chain"] {
@@ -1059,7 +1059,7 @@ fn curl_credential_injection() {
             .build()
             .unwrap();
         let out = shell.run(&format!("curl {base}/echo")).await;
-        assert!(out.stdout.contains("authorization=Bearer my-secret-token"));
+        assert!(out.stdout.contains("authorization=Bearer *"));
     }));
 }
 
@@ -1277,7 +1277,7 @@ param = "api_key"
             .unwrap();
         let out = shell.run(&format!("curl {base}/echo")).await;
         assert!(
-            out.stdout.contains("query_api_key=secret-token-123"),
+            out.stdout.contains("query_api_key=*"),
             "stdout: {}",
             out.stdout
         );
@@ -1317,7 +1317,7 @@ param = "token"
             out.stdout
         );
         assert!(
-            out.stdout.contains("query_token=my-key"),
+            out.stdout.contains("query_token=*"),
             "stdout: {}",
             out.stdout
         );
@@ -1461,7 +1461,7 @@ fn curl_path_credential_stays_inside_its_prefix() {
             .run(&format!("curl -s {base}/v1/projects/alpha/items"))
             .await;
         assert!(
-            inside.stdout.ends_with("authorization=Bearer alpha-token"),
+            inside.stdout.ends_with("authorization=Bearer *"),
             "{}",
             inside.stdout
         );
@@ -1546,7 +1546,7 @@ fn curl_refuses_a_host_header_that_names_another_host() {
             .await;
         assert_eq!(
             out.stdout,
-            format!("target=/items host={authority} authorization=Bearer host-token")
+            format!("target=/items host={authority} authorization=Bearer *")
         );
     }));
 }
@@ -1609,7 +1609,7 @@ fn curl_refuses_a_forwarded_host_that_names_another_host() {
                 .await;
             assert_eq!(out.status, 0, "{header}: {}", out.stderr);
             assert!(
-                out.stdout.ends_with("authorization=Bearer host-token"),
+                out.stdout.ends_with("authorization=Bearer *"),
                 "{header}: {}",
                 out.stdout
             );
@@ -1717,7 +1717,7 @@ param = "api_key"
             let out = shell.run(&format!("curl -s '{url}'")).await;
             assert_eq!(out.status, 0, "{url}: {}", out.stderr);
             assert!(
-                out.stdout.contains("query_api_key=fragment-key"),
+                out.stdout.contains("query_api_key=*"),
                 "{url}: {}",
                 out.stdout
             );
@@ -2153,5 +2153,323 @@ fn curl_last_proto_wins() {
             .await;
         assert_eq!(out.status, 0, "{}", out.stderr);
         assert_eq!(out.stdout, "Hello, World!");
+    }));
+}
+
+#[test]
+fn curl_preserves_an_authenticated_request_and_ordinary_redirect_output() {
+    const KEY: &str = "fixture+a &b";
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        // The first handler acknowledges the exact credential and an ordinary caller parameter.
+        // The second accepts only the intended, credential-free request target.
+        let app = Router::new()
+            .route(
+                "/start",
+                get(|Query(fields): Query<HashMap<String, String>>| async move {
+                    if fields.get("api_key").map(String::as_str) != Some(KEY)
+                        || fields.get("page").map(String::as_str) != Some("1")
+                    {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    (
+                        StatusCode::FOUND,
+                        [("location", "/done?page=2"), ("x-note", "accepted")],
+                        "accepted",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/done",
+                get(|uri: axum::http::Uri| async move {
+                    if uri.query() == Some("page=2") {
+                        "received page 2"
+                    } else {
+                        "unexpected request"
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let dir = TestDir::new("curl_redirect_credentials");
+        let config = dir.join("shell.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[[cred]]\nurl = '{base}/'\nkind = 'query'\nparam = 'api_key'\napi_key = '{KEY}'\n"
+            ),
+        )
+        .unwrap();
+        let mut shell = Shell::builder()
+            .allow_url(&base)
+            .config_file(&config)
+            .unwrap()
+            .build()
+            .unwrap();
+        for flags in ["-si", "-sI", "-sILv", "-sLv -w ' %{url_effective}'"] {
+            let out = shell
+                .run(&format!("curl {flags} '{base}/start?page=1'"))
+                .await;
+            assert_eq!(out.status, 0, "{flags}: {}", out.stderr);
+            assert!(!out.stderr.contains("response modified"));
+            for text in [&out.stdout, &out.stderr] {
+                assert!(!text.contains("fixture"), "{flags}: {text}");
+            }
+            if flags.contains('L') {
+                assert!(
+                    out.stderr
+                        .contains(&format!("Redirecting to {base}/done?page=2"))
+                );
+            }
+            if flags.contains("-w") {
+                assert_eq!(out.stdout, format!("received page 2 {base}/done?page=2"));
+            } else {
+                assert!(out.stdout.contains("location: /done?page=2"));
+                assert!(out.stdout.contains("x-note: accepted"));
+            }
+            if flags == "-si" {
+                assert!(out.stdout.ends_with("accepted"));
+            }
+        }
+        let saved = shell
+            .run(&format!(
+                "curl -s -o /tmp/body '{base}/start?page=1' && cat /tmp/body"
+            ))
+            .await;
+        assert_eq!(saved.status, 0, "{}", saved.stderr);
+        assert_eq!(saved.stdout, "accepted");
+        assert!(saved.stderr.is_empty());
+    }));
+}
+
+#[test]
+fn curl_preserves_public_downloads_with_an_unused_credential() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let catalog = start_target_echo_server().await;
+        let original = start_redirect_server(format!("{catalog}/catalogue/edition-2026")).await;
+        let mut shell = Shell::builder()
+            .allow_url(&original)
+            .allow_url(&catalog)
+            // Even a credential configured for the next hop was never sent.
+            .credential(&catalog, strands_shell::CredKind::Bearer, "edition-2026")
+            .build()
+            .unwrap();
+        let out = shell.run(&format!("curl -sSL {original}/redirect")).await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert!(
+            out.stdout.contains("target=/catalogue/edition-2026"),
+            "{}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("authorization=none"));
+    }));
+}
+
+#[test]
+fn curl_reports_when_the_requested_redirect_cannot_be_followed() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_redirect_server("/files/edition-2026".into()).await;
+        let mut shell = Shell::builder()
+            .allow_url(&base)
+            .credential(
+                format!("{base}/redirect"),
+                strands_shell::CredKind::Bearer,
+                "edition-2026",
+            )
+            .build()
+            .unwrap();
+        let inspect = shell.run(&format!("curl -si {base}/redirect")).await;
+        assert_eq!(inspect.status, 0, "{}", inspect.stderr);
+        assert!(inspect.stdout.contains("307"));
+        assert!(!inspect.stdout.to_ascii_lowercase().contains("location:"));
+        assert!(inspect.stderr.contains("response modified"));
+        let follow = shell.run(&format!("curl -sSL {base}/redirect")).await;
+        assert_ne!(follow.status, 0);
+        assert!(
+            follow.stderr.contains("redirect blocked"),
+            "{}",
+            follow.stderr
+        );
+        assert!(!follow.stderr.contains("edition-2026"));
+    }));
+}
+
+#[test]
+fn curl_preserves_json_and_updates_headers_after_filtering_a_redirect_chain() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let json = r#"{"edition":"catalog\/fixture","count":42}"#;
+        let safe = r#"{"edition":"*","count":42}"#;
+        let app = Router::new()
+            .route(
+                "/next-page",
+                get(|| async {
+                    (
+                        [("x-label", "catalog/fixture")],
+                        Redirect::temporary("/items"),
+                    )
+                }),
+            )
+            .route(
+                "/items",
+                get(move || async move {
+                    (
+                        [
+                            ("content-type", "application/json"),
+                            ("etag", "\"catalog-v1\""),
+                            ("x-label", "edition: catalog%2Ffixture"),
+                            ("x-page", "2"),
+                        ],
+                        json,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let catalog = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let original = start_redirect_server(format!("{catalog}/next-page")).await;
+        let mut shell = Shell::builder()
+            .allow_url(&original)
+            .allow_url(&catalog)
+            .credential(
+                &original,
+                strands_shell::CredKind::Bearer,
+                "catalog/fixture",
+            )
+            .build()
+            .unwrap();
+        let out = shell.run(&format!("curl -siL {original}/redirect")).await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert!(out.stdout.ends_with(safe), "{}", out.stdout);
+        assert!(
+            out.stdout
+                .lines()
+                .any(|line| line == format!("content-length: {}", safe.len()))
+        );
+        assert!(out.stdout.contains("x-label: edition: *"));
+        assert!(out.stdout.contains("x-page: 2"));
+        assert!(!out.stdout.contains("etag:"));
+        let download = shell
+            .run(&format!(
+                "curl -sL -o /tmp/catalog {original}/redirect && cat /tmp/catalog"
+            ))
+            .await;
+        assert_eq!(download.status, 0);
+        assert_eq!(download.stdout, safe);
+        assert_eq!(
+            download.stderr.trim(),
+            "curl: note: response modified to protect a request credential"
+        );
+        let original_body = shell.run(&format!("curl -si {catalog}/items")).await;
+        assert!(original_body.stdout.ends_with(json));
+        assert!(original_body.stdout.contains("etag: \"catalog-v1\""));
+        assert!(original_body.stderr.is_empty());
+    }));
+}
+
+#[test]
+fn curl_requests_complete_responses_and_withholds_unsupported_representations() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let app = Router::new()
+            .route(
+                "/negotiation",
+                get(|headers: HeaderMap| async move {
+                    ["accept-encoding", "te", "range", "if-range"]
+                        .map(|name| headers.get(name).map_or("absent", |v| v.to_str().unwrap()))
+                        .join("|")
+                }),
+            )
+            .route(
+                "/partial",
+                get(|| async { (StatusCode::PARTIAL_CONTENT, "page") }),
+            )
+            .route(
+                "/unchanged",
+                get(|| async {
+                    (StatusCode::NOT_MODIFIED, [("content-encoding", "gzip"), ("x-label", "catalog-fixture")])
+                }),
+            )
+            .route(
+                "/encoded",
+                get(|| async {
+                    // A complete gzip member containing the word "page".
+                    let page: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\x48\x4c\x4f\x05\x00\x20\xb6\x0a\x14\x04\x00\x00\x00";
+                    ([("content-encoding", "gzip")], page)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let redirect = start_redirect_server(format!("{base}/negotiation")).await;
+        let mut authenticated = Shell::builder()
+            .allow_url(&base)
+            .allow_url(&redirect)
+            .credential(&base, strands_shell::CredKind::Bearer, "catalog-fixture")
+            .credential(
+                &redirect,
+                strands_shell::CredKind::Bearer,
+                "catalog-fixture",
+            )
+            .build()
+            .unwrap();
+        let mut public = Shell::builder().allow_url(&base).build().unwrap();
+        let options =
+            "-sL -H 'Accept-Encoding: gzip' -H 'TE: gzip' -H 'Range: bytes=0-3' -H 'If-Range: v1'";
+        for url in [
+            format!("{base}/negotiation"),
+            format!("{redirect}/redirect"),
+        ] {
+            let out = authenticated.run(&format!("curl {options} {url}")).await;
+            assert_eq!(out.status, 0, "{}", out.stderr);
+            assert_eq!(out.stdout, "identity|absent|absent|absent");
+        }
+        let out = public
+            .run(&format!("curl {options} {base}/negotiation"))
+            .await;
+        assert_eq!(out.stdout, "gzip|gzip|bytes=0-3|v1");
+        let metadata = authenticated.run(&format!("curl -sI {base}/encoded")).await;
+        assert_eq!(metadata.status, 0, "{}", metadata.stderr);
+        assert!(metadata.stdout.contains("content-encoding: gzip"));
+        let unchanged = authenticated.run(&format!("curl -si {base}/unchanged")).await;
+        assert_eq!(unchanged.status, 0, "{}", unchanged.stderr);
+        assert!(unchanged.stdout.contains("304"));
+        assert!(unchanged.stdout.contains("content-encoding: gzip"));
+        assert!(unchanged.stdout.contains("x-label: *"));
+
+        // An embedding application can enable reqwest's optional decompression.
+        // Compare public responses with what the same native client normally returns.
+        let native = reqwest::Client::new().get(format!("{base}/encoded"))
+            .header("accept-encoding", "identity").send().await.unwrap();
+        let native_returns_gzip = native.headers().contains_key("content-encoding");
+        for path in ["partial", "encoded"] {
+            let cmd = format!("curl -si -H 'Accept-Encoding: identity' {base}/{path}");
+            let withheld = authenticated.run(&cmd).await;
+            assert_ne!(withheld.status, 0);
+            assert!(withheld.stdout.is_empty());
+            assert!(withheld.stderr.contains("response withheld"));
+            let allowed = public.run(&cmd).await;
+            assert_eq!(allowed.status, 0, "{}", allowed.stderr);
+            assert!(allowed.stderr.is_empty());
+            if path == "partial" {
+                assert!(allowed.stdout.contains("206"));
+                assert!(allowed.stdout.ends_with("page"));
+            } else {
+                assert_eq!(allowed.stdout.contains("content-encoding: gzip"), native_returns_gzip);
+                if !native_returns_gzip {
+                    assert!(allowed.stdout.ends_with("page"));
+                }
+            }
+        }
     }));
 }
