@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -46,6 +47,12 @@ class WriterTest(unittest.TestCase):
                     with self.assertRaises(PermissionError):
                         writer.publish(request)
                     api.assert_not_called()
+
+    def test_title_types_match_the_repository_title_check(self):
+        workflow = Path(__file__).resolve().parents[1] / '.github/workflows/pr-title.yml'
+        blocks = re.findall(r'^( +)types: \|\n((?:\1 +\S[^\n]*\n)+)', workflow.read_text(), re.MULTILINE)
+        self.assertEqual(len(blocks), 1)
+        self.assertCountEqual(blocks[0][1].split(), writer.PR_TITLE_TYPES)
 
     def test_wrong_repo_cannot_make_a_write(self):
         with patch.dict(os.environ, GITHUB_REPOSITORY='strands-agents/box'), patch.object(

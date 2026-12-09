@@ -7,6 +7,7 @@ on:
       - .github/workflows/strandly-*.yml
       - scripts/strandly_writer.py
       - scripts/test_strandly_writer.py
+      - .github/workflows/pr-title.yml
       - scripts/collect_review_queue.py
       - scripts/review_readiness.py
       - scripts/review_publication.py

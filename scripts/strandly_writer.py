@@ -17,8 +17,9 @@ PREFIX = {
 }
 
 # Same types and lowercase subject as .github/workflows/pr-title.yml.
+PR_TITLE_TYPES = ('feat', 'fix', 'docs', 'refactor', 'perf', 'test', 'build', 'ci', 'chore', 'revert')
 PR_TITLE = re.compile(
-    r'(?:feat|fix|docs|refactor|perf|test|build|ci|chore|revert)'
+    rf"(?:{'|'.join(PR_TITLE_TYPES)})"
     r'(?:\([^()\r\n]+\))?!?: [a-z].+'
 )
 

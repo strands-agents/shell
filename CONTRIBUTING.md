@@ -224,9 +224,11 @@ Changes to the queue workflow run a read-only preview. To preview locally with a
 
 ## Ask Strandly-Box to work on a pull request
 
-Members of the Box maintainers team can request changes in either Box or Shell. In Slack, use a linked maintainer account and select the **Strandly-Box** mention in the team's configured channel. For example, send `@Strandly-Box shell pr fix the broken link in the contributor guide`. The agent replies to that thread with the pull request link after the next scheduled review queue run.
+After an administrator enables Strandly-Box writes for a repository, members of the Box maintainers team can request changes there. The Factory service verifies team membership when the request arrives and again before GitHub Actions publishes the change.
 
-To ask Strandly-Box to answer a question on a pull request, use the full repository name in Slack. For example, `@Strandly-Box strands-agents/shell comment #123 which tests cover this change?` posts the agent’s answer on pull request #123. In Box, the existing `box comment #123 TEXT` command posts the maintainer’s own words.
+In Slack, use a linked maintainer account and select the **Strandly-Box** mention in the team's configured channel. For example, send `@Strandly-Box shell pr fix the broken link in the contributor guide`. The agent replies to that thread with the pull request link after the next scheduled review queue run.
+
+To publish an answer on a pull request, ask a question in Slack. For example, `@Strandly-Box shell ask #123 which tests cover this change?` posts Strandly-Box’s answer on pull request #123. To post your own words on a Box pull request, use `@Strandly-Box box comment #123 TEXT`.
 
 On GitHub, start the body of a new issue or a new conversation comment with `@Strandly-Box`. On an issue, describe the change to open a pull request. On a pull request, ask a question for a comment, use `edit` to revise the title or description, or use `update` to change code on an agent-created branch. For example, `@Strandly-Box edit explain which test covers the fix` requests an edit to the current pull request description. GitHub Actions publishes the result with the verified requester's login and credits Strandly-Box.
 
