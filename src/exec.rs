@@ -1765,6 +1765,17 @@ async fn apply_redirects(
                     .map_err(|e| format!("{target}: {e}"))?;
                 let _ = proc.dup2(opened, *fd);
             }
+            // `>&word` with a word that isn't an fd number or `-` is `>word 2>&1`.
+            Redirect::DupWrite(STDOUT, _) if names_file(target) => {
+                let opened = os
+                    .open(proc, target, OpenFlags::write())
+                    .await
+                    .map_err(|e| format!("{target}: {e}"))?;
+                let _ = proc.dup2(opened, STDOUT);
+                proc.dup_fd(STDOUT, STDERR)
+                    .await
+                    .map_err(|e| format!("{target}: {e}"))?;
+            }
             Redirect::DupWrite(fd, _) | Redirect::DupRead(fd, _) => {
                 if target == "-" {
                     proc.close(*fd);
@@ -2599,7 +2610,9 @@ async fn execute_item(
                         },
                         _ => continue,
                     };
-                    if let Redirect::DupWrite(..) = redir {
+                    let dup_to_file =
+                        matches!(redir, Redirect::DupWrite(STDOUT, _)) && names_file(target);
+                    if let (Redirect::DupWrite(..), false) = (redir, dup_to_file) {
                         sinks[index] = match target.as_str() {
                             "1" => sinks[0],
                             "2" => sinks[1],
@@ -2615,6 +2628,9 @@ async fn execute_item(
                         Ok(fd) => {
                             if let Ok(w) = proc.take_writer(fd) {
                                 sinks[index] = GroupSink::File(writers.len());
+                                if dup_to_file {
+                                    sinks[1] = sinks[0];
+                                }
                                 writers.push((target, w, String::new()));
                             }
                         }
@@ -3747,6 +3763,11 @@ async fn report_finished(
             RECORD_FAILURE_STATUS
         }
     }
+}
+
+/// Whether the target of `>&target` names a file rather than an fd number or `-`.
+fn names_file(target: &str) -> bool {
+    target != "-" && !target.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether `redirects` replace stdin, other than `0<&0`.
