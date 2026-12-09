@@ -48,6 +48,7 @@ jaq-core = "2"
 jaq-std = { version = "2", features = ["format", "log", "math", "regex", "time", "std"] }
 jaq-json = { version = "1", features = ["serde_json"] }
 md-5 = "0.11"
+sha2 = "0.11"
 digest = { version = "0.11", features = ["alloc"] }
 
 # ----- Native-only dependencies -----
