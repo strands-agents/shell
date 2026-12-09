@@ -1,4 +1,4 @@
-# known-difference: two fds on one file land in fd order (stdout, then stderr), not write order
+# known-difference: two fds on one file land in fd order (stdout, then stderr), not write order (#442)
 f() { echo o1; echo e >&2; echo o2; }
 f >> a 2>> a
 echo "append, stdout around stderr:" $(cat a)
