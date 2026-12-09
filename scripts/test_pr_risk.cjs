@@ -9,10 +9,11 @@ const next = 'b'.repeat(40);
 const repo = { owner: 'org', repo: 'project' };
 function assessment(level, head = sha) {
   return { author: { login: 'github-actions', __typename: 'Bot' },
+    url: `https://github.com/org/project/pull/42#issuecomment-${head}`, createdAt: '2026-12-09T01:00:00Z',
     body: `**Assessment**: Comment (reviewed head ${head})\n\n**Risk: ${level}.** Affects one command.` };
 }
 
-function fixture({ assigned = [], pages = [[]] } = {}) {
+function fixture({ assigned = [], pages = [[]], verifyHead = item => item.url.split('#issuecomment-')[1] } = {}) {
   const labels = new Set(assigned);
   const definitions = new Set(assigned);
   const writes = [];
@@ -39,7 +40,8 @@ function fixture({ assigned = [], pages = [[]] } = {}) {
       writes.push(['add', name]); labels.add(name);
     },
   };
-  async function graphql(_query, variables) {
+  async function graphql(query, variables) {
+    for (const field of ['url', 'lastEditedAt', 'createdAt', 'submittedAt', 'commit { oid }']) assert.ok(query.includes(field));
     const { number, before, ...destination } = variables;
     assert.deepEqual(destination, repo);
     assert.equal(number, 42);
@@ -48,7 +50,7 @@ function fixture({ assigned = [], pages = [[]] } = {}) {
       nodes: [...pages[i]], pageInfo: { hasPreviousPage: i + 1 < pages.length, startCursor: String(i + 1) },
     } } } };
   }
-  const apply = (number = '42') => syncRisk({ github: { rest: { pulls, issues }, graphql }, repo, number });
+  const apply = (number = '42') => syncRisk({ github: { rest: { pulls, issues }, graphql }, repo, number, ...(verifyHead && { verifyHead }) });
   return { apply, labels, definitions, writes, issues, pr, pages };
 }
 
@@ -82,14 +84,52 @@ test('uses the newest current assessment across timeline pages and accepts a for
 test('leaves a PR unrated without a trusted, explained, current rating', async () => {
   const valid = assessment('low');
   for (const item of [null, { ...valid, author: { login: 'github-actions', __typename: 'User' } },
-    { ...valid, author: { login: 'another', __typename: 'Bot' } }, { ...valid, editor: { login: 'someone-else' } },
+    { ...valid, author: { login: 'another', __typename: 'Bot' } }, { ...valid, lastEditedAt: '2026-12-09T02:00:00Z' },
     { ...valid, state: 'DISMISSED' }, { ...valid, commit: { oid: next } }, assessment('unrated'),
-    { ...valid, body: valid.body.replace(sha, sha.slice(0, 7)) }, { ...valid, body: valid.body.replace(' Affects one command.', '') },
+    { ...valid, body: valid.body.replace(sha, sha.slice(0, 6)) }, { ...valid, body: valid.body.replace(' Affects one command.', '') },
     { ...valid, body: `A comment quoting the review\n${valid.body}` }]) {
     const f = fixture({ assigned: ['bug', 'risk:high'], pages: [[item]] });
     await f.apply(); assert.deepEqual([...f.labels], ['bug']);
   }
   const f = fixture({ assigned: ['risk:low'], pages: [[valid, assessment('unrated')]] });
+  await f.apply(); assert.deepEqual([...f.labels], []);
+});
+
+test('requires the exact publication receipt and the commit recorded by its review run', async () => {
+  const current = assessment('low', next);
+  for (const url of [assessment('low', sha).url, assessment('low', next.slice(0, 7) + 'c'.repeat(33)).url,
+    'https://github.com/org/project/pull/42#issuecomment-other']) {
+    const f = fixture({ assigned: ['bug', 'risk:high'], pages: [[current, { ...current, url, body: current.body.replace(next, next.slice(0, 7)) }]] });
+    f.pr.head.sha = next;
+    await f.apply();
+    assert.deepEqual([...f.labels], ['bug']);
+  }
+});
+
+test('the production verifier rejects a publication outside this repository', async () => {
+  const item = { ...assessment('low'), url: 'https://github.com/other/project/pull/42#issuecomment-123' };
+  const f = fixture({ assigned: ['bug', 'risk:high'], pages: [[item]], verifyHead: null });
+  await f.apply();
+  assert.deepEqual([...f.labels], ['bug']);
+});
+
+test('a verification failure clears the previous label and reports the error', async () => {
+  const f = fixture({ assigned: ['bug', 'risk:low'], pages: [[assessment('high')]],
+    verifyHead: () => { throw new Error('Review evidence unavailable'); } });
+  await assert.rejects(f.apply(), /evidence unavailable/);
+  assert.deepEqual([...f.labels], ['bug']);
+});
+
+test('accepts common Markdown and capitalization only with an explained rating', async () => {
+  for (const line of ['**Risk: Medium.** One flag changes.', '**Risk:** medium. One flag changes.']) {
+    const event = assessment('medium');
+    event.body = `**Assessment:** Approve (reviewed at \`${sha.slice(0, 7)}\`)\n\n${line}`;
+    const f = fixture({ pages: [[event]] });
+    await f.apply(); assert.deepEqual([...f.labels], ['risk:medium']);
+  }
+  const event = assessment('low');
+  event.body = event.body.replace('low.', 'medium or high.');
+  const f = fixture({ assigned: ['risk:low'], pages: [[event]] });
   await f.apply(); assert.deepEqual([...f.labels], []);
 });
 
@@ -146,6 +186,10 @@ test('the review and push jobs reconcile the same PR with the trusted publisher'
     assert.ok(text.includes('PR_NUMBER: ${{ ' + pr + ' }}'));
     assert.ok(text.includes('group: pr-risk-${{ ' + pr + ' }}'));
     assert.ok(text.includes('ref: ${{ github.sha }}'));
+    assert.ok(text.includes('actions: read'));
+    assert.ok(text.includes('GH_TOKEN: ${{ github.token }}'));
+    assert.ok(text.includes('            scripts/review_publication.py'));
+    assert.ok(text.includes('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'));
     assert.ok(text.includes("require('./.github/strands/pr-risk.cjs')"));
     assert.ok(text.includes('await syncRisk({ github, repo: context.repo, number: process.env.PR_NUMBER })'));
   }

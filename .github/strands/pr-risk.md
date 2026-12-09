@@ -24,3 +24,5 @@ For mixed changes, follow the data through every affected layer. A new display f
 ## Publish the assessment
 
 Keep the assessment heading first and identify the reviewed commit by its full 40-character ID. On the next nonblank line, write `**Risk: high.**`, `**Risk: medium.**`, or `**Risk: low.**`, followed on the same line by one sentence explaining the consequence and likelihood. If the full diff is unavailable, write `**Risk: unrated.**` and explain what is missing. The workflow reads the rating from this published summary. The label is advisory and does not control approval, merging, or the Slack ready queue.
+
+On its own line at the end of the summary, include `<!-- strandly-review-run: ID -->` with the numeric value of `GITHUB_RUN_ID`. The publisher uses this hint to find the workflow log and verifies the posted summary and commit independently.

@@ -1,3 +1,6 @@
+const { execFileSync } = require('node:child_process');
+const path = require('node:path');
+
 const colors = new Map([
   ['risk:low', 'c2e0c6'],
   ['risk:medium', 'fbca04'],
@@ -11,15 +14,21 @@ const assessmentQuery = `query($owner: String!, $repo: String!, $number: Int!, $
       timelineItems(last: 50, before: $before, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW]) {
         pageInfo { hasPreviousPage startCursor }
         nodes {
-          ... on IssueComment { author { login __typename } editor { login } body }
-          ... on PullRequestReview { author { login __typename } editor { login } body state commit { oid } }
+          ... on IssueComment { author { login __typename } url lastEditedAt createdAt body }
+          ... on PullRequestReview { author { login __typename } url lastEditedAt submittedAt body state commit { oid } }
         }
       }
     }
   }
 }`;
 
-async function currentRating(github, repo, number, head) {
+function publishedHead(item) {
+  const script = path.join(__dirname, '../../scripts/review_publication.py');
+  const hint = /^<!-- strandly-review-run: ([1-9]\d{0,19}) -->$/m.exec(item.body)?.[1] || '';
+  return execFileSync('python3', [script, item.url, item.submittedAt || item.createdAt, hint], { encoding: 'utf8' }).trim();
+}
+
+async function currentRating(github, repo, number, head, verifyHead) {
   let before = null;
   do {
     const { repository } = await github.graphql(assessmentQuery, { ...repo, number, before });
@@ -27,15 +36,29 @@ async function currentRating(github, repo, number, head) {
     for (const item of nodes.reverse()) {
       if (item?.author?.__typename !== 'Bot' || item.author.login !== 'github-actions') continue;
       const [heading, ...lines] = item.body.trim().split(/\r?\n/);
-      const commit = /^\*\*Assessment\*\*: (?:Approve|Request Changes|Comment) \(reviewed (?:at|head) `?([a-f0-9]{40})`?\)\.?$/.exec(heading);
-      if (commit?.[1] !== head || (item.commit && item.commit.oid !== head)) continue;
-      if (item.state === 'DISMISSED' || (item.editor && item.editor.login !== item.author.login)) return null;
-      const line = lines.find(line => line.trim());
-      const level = /^\*\*Risk: (low|medium|high)\.\*\* [^\s].*/.exec(line || '');
-      return level ? `risk:${level[1]}` : null;
+      const title = heading.replaceAll('**', '').trim();
+      if (!/^assessment\s*:/i.test(title)) continue;
+      const citation = /^assessment\s*:\s*(?:approve|request changes|comment)\s*\(reviewed (?:at|head) `?([a-f0-9]{7,40})`?\)\.?$/i.exec(title);
+      if ((item.commit && item.commit.oid !== head) || (citation && !head.startsWith(citation[1].toLowerCase()))) continue;
+      if (!item.url || !(item.createdAt || item.submittedAt) || verifyHead(item) !== head) {
+        console.info(`No risk label for PR ${number}: the latest matching summary has no verified publication for this commit.`);
+        return null;
+      }
+      if (item.lastEditedAt || item.state === 'DISMISSED') {
+        console.info(`No risk label for PR ${number}: the verified assessment was edited, dismissed, or refers to another commit.`);
+        return null;
+      }
+      const line = (lines.find(line => line.trim()) || '').replaceAll('**', '').trim();
+      const level = /^risk\s*:\s*(low|medium|high)\.\s+\S/i.exec(line);
+      if (!citation || !level) {
+        console.info(`No risk label for PR ${number}: the verified assessment lacks a recognized heading or an explained risk level.`);
+        return null;
+      }
+      return `risk:${level[1].toLowerCase()}`;
     }
     before = pageInfo.hasPreviousPage ? pageInfo.startCursor : null;
   } while (before);
+  console.info(`No risk label for PR ${number}: no published assessment verifies commit ${head}.`);
   return null;
 }
 
@@ -70,7 +93,7 @@ async function updateLabels(issues, repo, number, assigned, wanted) {
 }
 
 // Every trigger reconciles the live head, including a late synchronize event or review rerun.
-module.exports = async function syncRisk({ github, repo, number }) {
+module.exports = async function syncRisk({ github, repo, number, verifyHead = publishedHead }) {
   if (!/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number))) {
     throw new Error('Expected a pull request number.');
   }
@@ -80,8 +103,15 @@ module.exports = async function syncRisk({ github, repo, number }) {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (pr.state !== 'open' || pr.base.ref !== 'main') return;
     const head = pr.head.sha;
-    const wanted = await currentRating(github, repo, number, head);
-    await updateLabels(github.rest.issues, repo, number, pr.labels.map(label => label.name), wanted);
+    const assigned = pr.labels.map(label => label.name);
+    let wanted;
+    try {
+      wanted = await currentRating(github, repo, number, head, verifyHead);
+    } catch (error) {
+      await updateLabels(github.rest.issues, repo, number, assigned, null);
+      throw error;
+    }
+    await updateLabels(github.rest.issues, repo, number, assigned, wanted);
     ({ data: pr } = await github.rest.pulls.get(target));
     if (pr.head.sha === head) return;
   }

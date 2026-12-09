@@ -109,7 +109,7 @@ jobs:
             core.setOutput('current', 'true');
       - name: Read the risk criteria from the workflow commit
         if: steps.target.outputs.current == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -212,18 +212,22 @@ jobs:
       group: pr-risk-${{ github.event.pull_request.number }}
       queue: max
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: .github/strands/pr-risk.cjs
+          sparse-checkout: |
+            .github/strands/pr-risk.cjs
+            scripts/review_publication.py
           sparse-checkout-cone-mode: false
       - uses: actions/github-script@v9
         env:
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         with:
           script: |
@@ -238,18 +242,22 @@ jobs:
       group: pr-risk-${{ inputs.pull_number }}
       queue: max
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: .github/strands/pr-risk.cjs
+          sparse-checkout: |
+            .github/strands/pr-risk.cjs
+            scripts/review_publication.py
           sparse-checkout-cone-mode: false
       - uses: actions/github-script@v9
         env:
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pull_number }}
         with:
           script: |

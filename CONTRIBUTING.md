@@ -214,7 +214,7 @@ When automatic reviews are configured, the Strands reviewer runs in GitHub Actio
 
 To opt out of automatic review for your pull requests, ask a maintainer to add your GitHub login to the repository’s `STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS` Actions variable. The variable takes a JSON array of logins, such as `["octocat"]`. Manual review requests still work for excluded authors.
 
-Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. A commit without a complete assessment has no risk label.
+Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. The publisher checks the review workflow’s log for the posted summary and the commit it reviewed. A missing or unverified rating leaves the commit unlabeled.
 
 ### Human review queue
 

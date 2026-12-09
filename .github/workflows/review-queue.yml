@@ -6,6 +6,7 @@ on:
       - .github/workflows/review-queue*.yml
       - scripts/collect_review_queue.py
       - scripts/review_readiness.py
+      - scripts/review_publication.py
       - scripts/test_collect_review_queue.py
       - .github/strands/pr-risk.*
       - .github/workflows/auto-strandly-review.yml

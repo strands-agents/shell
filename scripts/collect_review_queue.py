@@ -1,16 +1,14 @@
 """Collect a read-only snapshot of open Shell pull requests for a review report."""
 
 import argparse
-from datetime import datetime, timedelta
 from functools import lru_cache
-import re
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import time
 
+from review_publication import gh, publication_evidence
 from review_readiness import automated, review_evidence
 
 
@@ -48,10 +46,6 @@ HISTORY = """query($number: Int!) { repository(owner:"strands-agents", name:"she
     }
   }
 }}"""
-
-
-def gh(*args, check=True):
-    return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60, check=check)
 
 
 def open_requests():
@@ -165,27 +159,7 @@ def complete_reviews(history):
 
 @lru_cache(maxsize=256)
 def posted_by_strandly(url, timestamp):
-    # The GitHub Actions account is shared. Match the exact posted URL against
-    # the write executor's publication receipt in the trusted workflow on main.
-    when = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-    since = (when - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
-    runs = gh('api', f'repos/{REPO}/actions/workflows/auto-strandly-review.yml/runs', '--paginate', '--slurp',
-              '-X', 'GET', '-f', 'branch=main', '-f', f'created={since}..{timestamp}', '-F', 'per_page=100')
-    for page in json.loads(runs.stdout):
-        for run in page['workflow_runs']:
-            if run['updated_at'] < timestamp and run['status'] == 'completed':
-                continue
-            jobs = gh('api', f'repos/{REPO}/actions/runs/{run["id"]}/jobs', '--paginate', '--slurp')
-            for job in (j for batch in json.loads(jobs.stdout) for j in batch['jobs']):
-                if job['name'] != 'publish' or not job['started_at'] or not job['completed_at']:
-                    continue
-                if job['started_at'] <= timestamp <= job['completed_at']:
-                    logs = gh('api', '--allow-escape-sequences', f'repos/{REPO}/actions/jobs/{job["id"]}/logs', check=False)
-                    if logs.returncode == 0 and any(re.fullmatch(
-                        r'\S+ INFO \| write_executor \| Function output: [^\r\n]*: ' + re.escape(url), line)
-                        for line in logs.stdout.splitlines()):
-                        return True
-    return False
+    return bool(publication_evidence(url, timestamp, gh, receipt_only=True))
 
 
 def verified_action(event):
