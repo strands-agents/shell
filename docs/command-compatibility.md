@@ -72,6 +72,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `sleep` | Wait for a duration. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sleep.html) |  |
 | `sort` | Sort input lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sort.html) | **Deviations**<br>`-n` treats a field such as `10 x` as zero instead of using its numeric prefix. [Test](../tests/differential/cases/sort_numeric_prefix.sh) |
 | `source` | Run a file in the current shell. | [Bash 5.2.15](https://sources.debian.org/src/bash/5.2.15-2/builtins/source.def/) |  |
+| `tac` | Write files in reverse record order. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) for `-b`, `-s`. | **Deviations**<br>`-r` (regex separator) and `--version` are not supported, nor are long option abbreviations such as `--sep`. A `-s` value that is not valid UTF-8 reaches the command as U+FFFD. [Test](../tests/differential/cases/tac_files_and_separators.sh) |
 | `tail` | Print the end of input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tail.html) | **Deviations**<br>Rejects `-c`, which selects a byte count. [Test](../tests/differential/cases/head_tail_bytes.sh) |
 | `tee` | Copy input to standard output and files. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tee.html) |  |
 | `test` | Evaluate a conditional expression. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/test.html) |  |
