@@ -1,0 +1,433 @@
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import strandly_writer as writer
+
+
+class WriterTest(unittest.TestCase):
+    def request(self, repo, action='pr', source='slack'):
+        return dict(
+            repo=repo,
+            action=action,
+            source=source,
+            number=3,
+            request_id='a' * 64,
+            lease='1' * 32,
+            requester_login='actual-user',
+            origin_number=3 if source == 'github' else 0,
+            value='requested comment',
+        )
+
+    def test_unauthorized_before_github_call_and_before_publication(self):
+        for repo in writer.PREFIX:
+            request = self.request(repo)
+            for replies in [
+                [{'status': 'denied'}],
+                [{'status': 'authorized', 'request': request}, {'status': 'denied'}],
+            ]:
+                with self.subTest(repo=repo), patch.dict(
+                    os.environ, GITHUB_REPOSITORY=repo
+                ), patch.object(writer, 'broker', side_effect=replies), patch.object(
+                    writer, 'api'
+                ) as api, patch.object(
+                    writer,
+                    'prepare_record',
+                    return_value={
+                        'branch': writer.PREFIX[repo] + 'a' * 64,
+                        'commit': 'c' * 40,
+                        'title': 'A',
+                        'body': 'B',
+                    },
+                ):
+                    with self.assertRaises(PermissionError):
+                        writer.publish(request)
+                    api.assert_not_called()
+
+    def test_wrong_repo_cannot_make_a_write(self):
+        with patch.dict(os.environ, GITHUB_REPOSITORY='strands-agents/box'), patch.object(
+            writer, 'broker'
+        ) as broker, patch.object(writer, 'api') as api:
+            with self.assertRaises(ValueError):
+                writer.publish(self.request('strands-agents/shell'))
+            broker.assert_not_called()
+            api.assert_not_called()
+
+    def test_update_of_human_or_fork_branch_is_rejected(self):
+        for repo in writer.PREFIX:
+            for login, owner, branch, base in [
+                ('maintainer', repo, writer.PREFIX[repo] + 'a' * 64, 'main'),
+                ('github-actions[bot]', 'contributor/fork', writer.PREFIX[repo] + 'a' * 64, 'main'),
+                ('github-actions[bot]', repo, 'main', 'main'),
+                ('github-actions[bot]', repo, writer.PREFIX[repo] + 'a' * 64, 'other'),
+            ]:
+                pr = {
+                    'state': 'open',
+                    'base': {'ref': base},
+                    'head': {'repo': {'full_name': owner}, 'ref': branch},
+                    'user': {'login': login},
+                }
+                with self.subTest(repo=repo, login=login, branch=branch, owner=owner), patch.object(
+                    writer, 'api', return_value=pr
+                ) as api, self.assertRaisesRegex(ValueError, 'Strandly-Box branch'):
+                    writer.target_pr(repo, 3, True)
+                self.assertEqual(api.call_count, 1)
+
+    def test_plan_cannot_change_workflows_or_escape_repository(self):
+        for path in [
+            '.github/workflows/ci.yml',
+            '../private',
+            '/a',
+            'a/../b',
+            'a//b',
+            'CODEOWNERS',
+            '.git/config',
+            'a\\b',
+        ]:
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                writer.valid_plan(dict(title='Docs', body='A change', files={path: 'contents'}), 'pr')
+        writer.valid_plan(dict(title='Docs', body='A change', files={'docs/example.md': 'text'}), 'pr')
+
+    def test_create_and_retry_reply_to_origin(self):
+        for repo in writer.PREFIX:
+            for source in ['slack', 'github']:
+                with self.subTest(repo=repo, source=source):
+                    r = self.request(repo, source=source)
+                    url = f'https://github.com/{repo}/pull/8'
+                    branch = writer.PREFIX[repo] + r['request_id']
+                    state = {'head': None, 'prs': [], 'comments': [], 'results': []}
+
+                    def api(_, path, payload=None, method=None):
+                        if path.startswith('/git/ref/heads/'):
+                            if path.endswith('/main'):
+                                return {'object': {'sha': 'b' * 40}}
+                            if state['head']:
+                                return {'object': {'sha': state['head']}}
+                            raise writer.HTTPError('url', 404, 'no branch', {}, None)
+                        if path == '/git/refs':
+                            self.assertEqual(payload['ref'], 'refs/heads/' + branch)
+                            self.assertIsNone(state['head'])
+                            state['head'] = payload['sha']
+                            return {}
+                        if path.startswith('/pulls?'):
+                            return state['prs']
+                        if path == '/pulls':
+                            self.assertEqual(payload['base'], 'main')
+                            self.assertIs(payload['draft'], True)
+                            self.assertIn('Requested by @actual-user via', payload['body'])
+                            self.assertIn('Prepared by Strandly-Box', payload['body'])
+                            self.assertFalse(state['prs'])
+                            state['prs'].append(
+                                dict(
+                                    html_url=url,
+                                    user={'login': 'github-actions[bot]'},
+                                    head={'repo': {'full_name': repo}},
+                                )
+                            )
+                            return state['prs'][0]
+                        if path.startswith('/issues/3/comments?'):
+                            return state['comments']
+                        if path == '/issues/3/comments':
+                            self.assertFalse(state['comments'])
+                            self.assertIn(url, payload['body'])
+                            state['comments'].append(
+                                dict(
+                                    body=payload['body'],
+                                    user={'login': 'github-actions[bot]'},
+                                    html_url='reply',
+                                )
+                            )
+                            return state['comments'][0]
+                        self.fail(path)
+
+                    def broker(op, **fields):
+                        if op == 'authorize':
+                            return dict(status='authorized', request=r)
+                        if op == 'record':
+                            r['record'] = fields['record']
+                            return {'record': r['record']}
+                        if op == 'finish':
+                            state['results'].append(fields['url'])
+                            return {'status': 'pending'}
+                        if op == 'delivered':
+                            return {'status': 'done'}
+                        self.fail(op)
+
+                    with patch.dict(os.environ, GITHUB_REPOSITORY=repo), patch.object(
+                        writer, 'api', api
+                    ), patch.object(writer, 'broker', broker), patch.object(
+                        writer,
+                        'generate',
+                        return_value={'title': 'Change', 'body': 'Details', 'files': {'a': 'b'}},
+                    ) as prep, patch.object(
+                        writer, 'make_commit', return_value='c' * 40
+                    ):
+                        writer.publish(r)
+                        writer.publish(r)
+                    self.assertEqual(state['results'], [url, url])
+                    self.assertEqual(len(state['comments']), int(source == 'github'))
+                    prep.assert_called_once()
+
+    def test_runtime_reads_the_final_answer_after_tool_narration(self):
+        plan = {'body': 'Here is the answer.'}
+        result = {
+            'status': 'completed',
+            'result': 'Checking files ...\n' + json.dumps(plan),
+            'lastTurnResult': json.dumps(plan),
+        }
+        with patch.object(
+            writer, 'broker', side_effect=[{'status': 'accepted', 'taskId': 't'}, result]
+        ):
+            self.assertEqual(writer.generate({'action': 'comment'}, 'a' * 40, {}), plan)
+
+    def test_unauthorized_github_event_stops_before_any_claim_or_write(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'event'
+            path.write_text('{}')
+            for repo in writer.PREFIX:
+                for event_name in ('issues', 'issue_comment'):
+                    with patch.dict(
+                        os.environ,
+                        GITHUB_REPOSITORY=repo,
+                        GITHUB_REF='refs/heads/main',
+                        GITHUB_EVENT_NAME=event_name,
+                        GITHUB_EVENT_PATH=str(path),
+                    ), patch.object(
+                        writer, 'broker', return_value={'status': 'unauthorized'}
+                    ) as broker, patch.object(
+                        writer, 'api'
+                    ) as api:
+                        writer.main()
+                        broker.assert_called_once_with('github', event={})
+                        api.assert_not_called()
+
+    def test_edit_update_and_comment(self):
+        for repo in writer.PREFIX:
+            for action in ('edit', 'update', 'comment'):
+                r = self.request(repo, action, source='github')
+                branch = writer.PREFIX[repo] + 'a' * 64
+                url = f'https://github.com/{repo}/pull/3'
+                new = '2' * 40
+                old = '1' * 40
+                pr = {
+                    'title': 'Original title',
+                    'body': 'Requested by @original via Slack. Prepared by Strandly-Box.',
+                    'state': 'open',
+                    'base': {'ref': 'main'},
+                    'head': {'repo': {'full_name': repo}, 'ref': branch, 'sha': old},
+                    'user': {'login': 'github-actions[bot]'},
+                    'html_url': url,
+                }
+                pr.update(draft=False, node_id='pr-node')
+                writes = []
+
+                def api(_, path, payload=None, method=None):
+                    if payload is not None:
+                        writes.append((path, payload))
+                    if path == '/graphql':
+                        self.assertEqual(payload['variables'], {'id': 'pr-node'})
+                        self.assertIn('convertPullRequestToDraft', payload['query'])
+                        return {
+                            'data': {'convertPullRequestToDraft': {'pullRequest': {'isDraft': True}}}
+                        }
+                    if path == '/pulls/3':
+                        if payload is not None:
+                            self.assertEqual(method, 'PATCH')
+                        return pr
+                    if path.startswith('/git/ref/heads/'):
+                        return {'object': {'sha': old}}
+                    if path.startswith('/git/refs/heads/'):
+                        self.assertEqual(method, 'PATCH')
+                        return {}
+                    if path.startswith('/issues/3/comments?'):
+                        return []
+                    if path == '/issues/3/comments':
+                        return {'html_url': url + '#issuecomment-45'}
+                    self.fail(path)
+
+                def broker(op, **args):
+                    if op == 'authorize':
+                        return dict(status='authorized', request=r)
+                    if op == 'record':
+                        return {'record': args['record']}
+                    if op in ('finish', 'delivered'):
+                        return {'status': 'done'}
+                    self.fail(op)
+
+                plan = {
+                    'title': 'New title',
+                    'body': 'Verified answer',
+                    'files': {'a': 'b'} if action == 'update' else {},
+                }
+                with self.subTest(repo=repo, action=action), patch.dict(
+                    os.environ, GITHUB_REPOSITORY=repo
+                ), patch.object(writer, 'broker', broker), patch.object(
+                    writer, 'api', api
+                ), patch.object(
+                    writer, 'generate', return_value=plan
+                ) as generated, patch.object(
+                    writer, 'make_commit', return_value=new
+                ):
+                    writer.publish(r)
+                generated.assert_called_once()
+                if action == 'edit':
+                    self.assertEqual(writes[0][1]['title'], 'New title')
+                    self.assertIn('@original', writes[0][1]['body'])
+                    self.assertIn('@actual-user', writes[0][1]['body'])
+                if action == 'update':
+                    self.assertEqual(
+                        writes[1], ('/git/refs/heads/' + branch, {'sha': new, 'force': False})
+                    )
+                if action == 'comment':
+                    self.assertEqual(len(writes), 1)
+                    self.assertIn('Verified answer', writes[0][1]['body'])
+                    self.assertNotIn('requested comment', writes[0][1]['body'])
+
+    def test_commit_uses_checked_tree_modes_and_a_single_parent(self):
+        repo = 'strands-agents/box'
+        calls = []
+
+        def api(_, path, payload=None):
+            calls.append((path, payload))
+            return {
+                '/git/commits/base': {'tree': {'sha': 'tree'}},
+                '/git/trees/tree?recursive=1': {
+                    'truncated': False,
+                    'tree': [{'path': 'existing', 'type': 'blob', 'mode': '100755'}],
+                },
+                '/git/trees': {'sha': 'newtree'},
+                '/git/commits': {'sha': 'commit'},
+            }[path]
+
+        with patch.object(writer, 'api', api):
+            self.assertEqual(
+                writer.make_commit(repo, 'base', {'existing': 'new content'}, 'message'), 'commit'
+            )
+        self.assertEqual(
+            calls[2][1]['tree'][0],
+            {'path': 'existing', 'type': 'blob', 'mode': '100755', 'content': 'new content'},
+        )
+        self.assertEqual(calls[3][1], {'message': 'message', 'parents': ['base'], 'tree': 'newtree'})
+
+    def test_dispatch_forwards_originating_event_and_rejects_other_branches(self):
+        repo = 'strands-agents/shell'
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'event'
+            for name, action in [('issues', 'opened'), ('issue_comment', 'created')]:
+                event = {
+                    'sender': {'id': 28, 'type': 'User'},
+                    'action': action,
+                    'repository': {'full_name': repo},
+                    'issue': {
+                        'id': 7,
+                        'number': 2,
+                        'body': '@Strandly-Box update README',
+                        'user': {'id': 28},
+                    },
+                }
+                if name == 'issue_comment':
+                    event.update(
+                        comment={
+                            'id': 9,
+                            'user': {'id': 28},
+                            'body': '@Strandly-Box explain the change',
+                        }
+                    )
+                    event['issue']['pull_request'] = {}
+                path.write_text(json.dumps(event))
+                with patch.dict(
+                    os.environ,
+                    GITHUB_REPOSITORY=repo,
+                    GITHUB_EVENT_NAME=name,
+                    GITHUB_REF='refs/heads/main',
+                    GITHUB_EVENT_PATH=str(path),
+                ), patch.object(
+                    writer, 'broker', side_effect=[{'status': 'queued'}, {'status': 'empty'}]
+                ) as broker:
+                    writer.main()
+                    self.assertEqual(broker.call_args_list[0].args, ('github',))
+                    self.assertEqual(broker.call_args_list[0].kwargs['event'], event)
+                with patch.dict(
+                    os.environ, GITHUB_REPOSITORY=repo, GITHUB_REF='refs/heads/topic'
+                ), patch.object(writer, 'broker') as broker, self.assertRaisesRegex(
+                    ValueError, 'default branch'
+                ):
+                    writer.main()
+                broker.assert_not_called()
+
+    def test_receipt_recovery_and_failed_generation_through_main(self):
+        repo = 'strands-agents/box'
+        r = self.request(repo, action='comment', source='github')
+        msg = 'Strandly-Box could not finish the proposal. Send a new mention to retry.'
+        for recover in (False, True):
+            req = dict(r)
+            ops = []
+            if recover:
+                req['receipt'] = {'message': msg, 'error': True}
+
+            def broker(op, **arg):
+                ops.append(op)
+                if op == 'claim':
+                    return (
+                        {'status': 'authorized', 'request': req}
+                        if ops.count('claim') == 1
+                        else {'status': 'empty'}
+                    )
+                if op == 'authorize':
+                    return {'status': 'authorized', 'request': req}
+                if op == 'prepare':
+                    return {'status': 'accepted', 'taskId': 't'}
+                if op == 'poll':
+                    return {'status': 'failed'}
+                if op == 'failed':
+                    self.assertEqual(arg['reason'], msg)
+                    return {'status': 'pending', 'receipt': {'error': True, 'message': msg}}
+                if op == 'delivered':
+                    return {'status': 'done'}
+                self.fail(op)
+
+            with patch.dict(
+                os.environ,
+                GITHUB_REPOSITORY=repo,
+                GITHUB_REF='refs/heads/main',
+                GITHUB_EVENT_NAME='schedule',
+            ), patch.object(writer, 'broker', broker), patch.object(
+                writer, 'target_pr', return_value={'head': {'sha': 'b' * 40}}
+            ), patch.object(
+                writer, 'comment'
+            ) as comment:
+                writer.main()
+                self.assertEqual(comment.call_args.args[:3], (repo, 3, msg))
+            self.assertEqual(
+                ops,
+                (
+                    ['claim', 'delivered', 'claim']
+                    if recover
+                    else ['claim', 'authorize', 'prepare', 'poll', 'failed', 'delivered', 'claim']
+                ),
+            )
+
+    def test_invalid_runtime_plan_and_git_file_mode_cannot_publish(self):
+        repo = 'strands-agents/box'
+        plan = {'title': 'Change', 'body': 'Details', 'files': {'.github/workflows/ci.yml': 'test'}}
+        with patch.object(
+            writer,
+            'broker',
+            side_effect=[
+                {'status': 'accepted', 'taskId': 't'},
+                {'status': 'completed', 'lastTurnResult': json.dumps(plan)},
+            ],
+        ), self.assertRaisesRegex(ValueError, 'Unsupported file'):
+            writer.generate({'action': 'pr'}, 'a' * 40, {})
+        responses = [
+            {'tree': {'sha': 'old'}},
+            {'truncated': False, 'tree': [{'path': 'link', 'type': 'blob', 'mode': '120000'}]},
+        ]
+        with patch.object(writer, 'api', side_effect=responses) as api, self.assertRaisesRegex(
+            ValueError, 'Git tree entry'
+        ):
+            writer.make_commit(repo, 'a' * 40, {'link': 'text'}, 'message')
+        self.assertEqual(api.call_count, 2)

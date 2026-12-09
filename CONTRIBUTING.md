@@ -222,6 +222,14 @@ The `Review queue` workflow lists pull requests that need human review. A pull r
 
 Changes to the queue workflow run a read-only preview. To preview locally with an authenticated GitHub CLI, run `python3 scripts/collect_review_queue.py /tmp/shell-review-queue.json`. This prints the ready pull request numbers and writes the snapshot to the specified file.
 
+## Ask Strandly-Box to work on a pull request
+
+Members of the Box maintainers team can request changes in either Box or Shell. In Slack, use a linked maintainer account and select the **Strandly-Box** mention in the team's configured channel. For example, send `@Strandly-Box shell pr fix the broken link in the contributor guide`. The agent replies to that thread with the pull request link after the next scheduled review queue run.
+
+On GitHub, start the body of a new issue or a new conversation comment with `@Strandly-Box`. On an issue, describe the change to open a pull request. On a pull request, ask a question for a comment, use `edit` to revise the title or description, or use `update` to change code on an agent-created branch. For example, `@Strandly-Box edit explain which test covers the fix` requests an edit to the current pull request description. GitHub Actions publishes the result with the verified requester's login and credits Strandly-Box.
+
+Strandly-Box opens draft pull requests and returns its pull requests to draft when it pushes further changes. Inspect the changes, select **Approve workflows to run** when GitHub offers it, and mark the pull request ready for review. This starts the repository's usual review workflows. Maintainers review and merge through the normal process. See [how GitHub starts checks for Actions-created pull requests](https://docs.github.com/en/actions/concepts/security/github_token).
+
 ## Code of Conduct
 This project has adopted the [Amazon Open Source Code of Conduct](https://aws.github.io/code-of-conduct).
 For more information see the [Code of Conduct FAQ](https://aws.github.io/code-of-conduct-faq) or contact
