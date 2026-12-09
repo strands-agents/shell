@@ -481,9 +481,12 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
             max_response,
         };
 
-        let result = within(deadline, os.http_request(http_req))
-            .await
-            .and_then(|response| credentials.protect(response, redirects_left > 0));
+        let result = within(
+            deadline,
+            os.http_request_with_encoding_policy(http_req, credentials.is_active()),
+        )
+        .await
+        .and_then(|response| credentials.protect(response, redirects_left > 0, &method));
         let (r, modified) = match result {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {

@@ -906,6 +906,14 @@ impl Kernel for VfsKernel {
     }
 
     async fn http_request(&self, req: HttpRequest) -> io::Result<HttpResponse> {
+        self.http_request_with_encoding_policy(req, false).await
+    }
+
+    async fn http_request_with_encoding_policy(
+        &self,
+        req: HttpRequest,
+        _preserve_encoding: bool,
+    ) -> io::Result<HttpResponse> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // 1. Check URL via self.check_url
@@ -919,10 +927,7 @@ impl Kernel for VfsKernel {
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .danger_accept_invalid_certs(req.insecure);
-            if req.headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("accept-encoding")
-                    && value.trim().eq_ignore_ascii_case("identity")
-            }) {
+            if _preserve_encoding {
                 // Preserve the server's Content-Encoding for curl's check, even if an
                 // embedding application enables reqwest's optional decoders.
                 builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();

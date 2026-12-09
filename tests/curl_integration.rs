@@ -2393,6 +2393,12 @@ fn curl_requests_complete_responses_and_withholds_unsupported_representations() 
                 get(|| async { (StatusCode::PARTIAL_CONTENT, "page") }),
             )
             .route(
+                "/unchanged",
+                get(|| async {
+                    (StatusCode::NOT_MODIFIED, [("content-encoding", "gzip"), ("x-label", "catalog-fixture")])
+                }),
+            )
+            .route(
                 "/encoded",
                 get(|| async {
                     // A complete gzip member containing the word "page".
@@ -2432,6 +2438,20 @@ fn curl_requests_complete_responses_and_withholds_unsupported_representations() 
             .run(&format!("curl {options} {base}/negotiation"))
             .await;
         assert_eq!(out.stdout, "gzip|gzip|bytes=0-3|v1");
+        let metadata = authenticated.run(&format!("curl -sI {base}/encoded")).await;
+        assert_eq!(metadata.status, 0, "{}", metadata.stderr);
+        assert!(metadata.stdout.contains("content-encoding: gzip"));
+        let unchanged = authenticated.run(&format!("curl -si {base}/unchanged")).await;
+        assert_eq!(unchanged.status, 0, "{}", unchanged.stderr);
+        assert!(unchanged.stdout.contains("304"));
+        assert!(unchanged.stdout.contains("content-encoding: gzip"));
+        assert!(unchanged.stdout.contains("x-label: *"));
+
+        // An embedding application can enable reqwest's optional decompression.
+        // Compare public responses with what the same native client normally returns.
+        let native = reqwest::Client::new().get(format!("{base}/encoded"))
+            .header("accept-encoding", "identity").send().await.unwrap();
+        let native_returns_gzip = native.headers().contains_key("content-encoding");
         for path in ["partial", "encoded"] {
             let cmd = format!("curl -si -H 'Accept-Encoding: identity' {base}/{path}");
             let withheld = authenticated.run(&cmd).await;
@@ -2441,11 +2461,15 @@ fn curl_requests_complete_responses_and_withholds_unsupported_representations() 
             let allowed = public.run(&cmd).await;
             assert_eq!(allowed.status, 0, "{}", allowed.stderr);
             assert!(allowed.stderr.is_empty());
-            assert!(allowed.stdout.contains(if path == "partial" {
-                "206"
+            if path == "partial" {
+                assert!(allowed.stdout.contains("206"));
+                assert!(allowed.stdout.ends_with("page"));
             } else {
-                "content-encoding: gzip"
-            }));
+                assert_eq!(allowed.stdout.contains("content-encoding: gzip"), native_returns_gzip);
+                if !native_returns_gzip {
+                    assert!(allowed.stdout.ends_with("page"));
+                }
+            }
         }
     }));
 }

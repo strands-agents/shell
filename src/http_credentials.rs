@@ -11,6 +11,10 @@ use crate::os::HttpResponse;
 pub(crate) struct ResponseCredentials(Option<AhoCorasick>);
 
 impl ResponseCredentials {
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(crate) fn from_injected(fields: &[(String, String)]) -> io::Result<Self> {
         let mut patterns = Vec::new();
         for (name, value) in fields {
@@ -39,7 +43,7 @@ impl ResponseCredentials {
 
     /// Ask every hop of an authenticated transfer for one complete, inspectable body.
     pub(crate) fn prepare_request(&self, headers: &mut Vec<(String, String)>) {
-        if self.0.is_some() {
+        if self.is_active() {
             headers.retain(|(name, _)| {
                 !["accept-encoding", "te", "range", "if-range"]
                     .iter()
@@ -54,13 +58,20 @@ impl ResponseCredentials {
         &self,
         mut response: HttpResponse,
         follow: bool,
+        method: &str,
     ) -> io::Result<(HttpResponse, bool)> {
         let Some(secrets) = &self.0 else {
             return Ok((response, false));
         };
-        if response.status == 206
-            || response.headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("content-range")
+        // HEAD and bodyless status codes may describe an encoded representation.
+        // Their headers still need filtering even when there are no bytes to inspect.
+        let metadata_only = response.body.is_empty()
+            && (method.eq_ignore_ascii_case("HEAD")
+                || matches!(response.status, 100..=199 | 204 | 205 | 304));
+        if !metadata_only
+            && (response.status == 206
+                || response.headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("content-range")
                     // The transport removes chunk framing, but does not decode other transfer codings.
                     || (name.eq_ignore_ascii_case("transfer-encoding")
                         && !value.trim().eq_ignore_ascii_case("chunked"))
@@ -68,7 +79,7 @@ impl ResponseCredentials {
                         && !value
                             .split(',')
                             .all(|v| v.trim().eq_ignore_ascii_case("identity")))
-            })
+                }))
         {
             return Err(withheld());
         }
@@ -324,6 +335,7 @@ mod tests {
                     reason: "Found".into(),
                 },
                 false,
+                "GET",
             )
             .unwrap()
             .0
@@ -404,7 +416,7 @@ mod tests {
                 reason: "OK".into(),
             };
             assert_eq!(
-                filter.protect(response, false).is_ok(),
+                filter.protect(response, false, "GET").is_ok(),
                 expected_ok,
                 "{coding}"
             );
@@ -426,7 +438,7 @@ mod tests {
             reason: "Partial Content".into(),
         };
         let error = filter
-            .protect(response, false)
+            .protect(response, false, "GET")
             .err()
             .expect("must withhold the range");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);

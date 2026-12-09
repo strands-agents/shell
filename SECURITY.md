@@ -55,7 +55,9 @@ network, and credential operations flow through this interface. The default
 3. **Credential injection** — Shell matches the configured URL prefix at path
    boundaries and injects the credential only on the original request. On
    that request and its redirect chain, `curl` requests a complete, uncompressed
-   response. It withholds partial or content-encoded responses it cannot inspect.
+   response. It withholds partial or encoded bodies it cannot inspect. A `HEAD`
+   or `304 Not Modified` response can still return metadata about an encoded
+   representation when it has no body.
    Before following a redirect or returning headers or body bytes to the agent,
    `curl` filters the injected value in its literal, URL-encoded, form-encoded,
    and common JSON-escaped spellings, including Unicode escapes in JSON
