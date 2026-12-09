@@ -879,6 +879,7 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "rm",
             "rmdir",
             "sed",
+            "seq",
             "sha256sum",
             "sort",
             "tail",
