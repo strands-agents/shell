@@ -157,7 +157,7 @@ test('allowedUrls option is public plus the list', async () => {
 })
 
 test('network rejects unknown access', async () => {
-  await assert.rejects(Shell.create({ network: { access: 'open' } }), /network access must be/)
+  await assert.rejects(Shell.create({ network: { access: 'open' } }), /network.access must be/)
 })
 
 test("network access 'all' rejects allowedUrls", async () => {
@@ -215,7 +215,7 @@ test('network without access keeps the configFile level', async () => {
 })
 
 test('malformed network values are rejected', async () => {
-  for (const network of [false, null, 'deny', ['deny'], { acess: 'deny' }, { mode: 'deny' }, { allowedUrls: 'https://x/' }]) {
+  for (const network of [false, null, 'deny', ['deny'], { acess: 'deny' }, { mode: 'deny' }, { allowedUrls: 'https://x/' }, { access: null }, { access: 'open' }]) {
     await assert.rejects(Shell.create({ network }), TypeError, JSON.stringify(network))
   }
 })

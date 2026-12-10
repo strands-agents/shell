@@ -137,6 +137,9 @@ class Shell {
       if (unknownKeys.length > 0) {
         throw new TypeError(`unknown network option: ${unknownKeys[0]}`)
       }
+      if (access !== undefined && !['deny', 'public', 'all'].includes(access)) {
+        throw new TypeError('network.access must be "deny", "public" or "all"')
+      }
       if (!Array.isArray(networkUrls)) {
         throw new TypeError('network.allowedUrls must be an array of URL prefixes')
       }

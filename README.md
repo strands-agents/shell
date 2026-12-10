@@ -77,7 +77,7 @@ import strands_shell
 shell = strands_shell.Shell(
     binds=[strands_shell.Bind("/my/project", "/workspace", mode="copy")],
     credentials=[strands_shell.Cred("https://api.example.com/", env_var="API_TOKEN")],
-    allowed_urls=["https://api.example.com/"],
+    network=strands_shell.Network(access="deny", allowed_urls=["https://api.example.com/"]),
 )
 
 out = shell.run("grep -rn TODO /workspace")
@@ -132,7 +132,10 @@ shell = strands_shell.Shell(
     credentials=[
         strands_shell.Cred("https://api.example.com/", env_var="API_TOKEN"),
     ],
-    allowed_urls=["https://api.example.com/", "https://pypi.org/"],
+    network=strands_shell.Network(
+        access="deny",
+        allowed_urls=["https://api.example.com/", "https://pypi.org/"],
+    ),
     timeout=30.0,
     env={"PROJECT": "demo"},
     limits=strands_shell.Limits(
@@ -167,7 +170,7 @@ const shell = await Shell.create({
 })
 ```
 
-Leaving `access` out keeps the level a config file sets, or `"public"` without one, so adding URLs in code never widens access. The top-level `allowed_urls` / `allowedUrls` option is shorthand for a `network` with only that list, and can't be combined with `network`. Under `"deny"` and `"public"`, an `allowed_urls` entry whose host is a name (other than `localhost`) still has the addresses it resolves to checked, so a name that resolves to a private address is refused. Grant an internal endpoint by its IP address, for example `http://10.0.0.5:8080/`.
+Leaving `access` out keeps the level a [config file](#toml) sets, or `"public"` without one, so adding URLs in code never widens access. The top-level `allowed_urls` / `allowedUrls` option is shorthand for a `network` with only that list, and can't be combined with `network`. Under `"deny"` and `"public"`, an `allowed_urls` entry whose host is a name (other than `localhost`) still has the addresses it resolves to checked, so a name that resolves to a private address is refused. Grant an internal endpoint by its IP address, for example `http://10.0.0.5:8080/`.
 
 ### Inspecting configuration
 
@@ -178,14 +181,14 @@ active resource caps from a shell object you were handed.
 
 ```python
 shell = strands_shell.Shell(
-    allowed_urls=["https://api.example.com/"],
+    network=strands_shell.Network(access="deny", allowed_urls=["https://api.example.com/"]),
     credentials=[strands_shell.Cred("https://api.example.com/", env_var="API_TOKEN")],
     timeout=30.0,
 )
 
 cfg = shell.config           # a frozen ShellConfig snapshot
-cfg.allowed_urls             # ('https://api.example.com/',)
-cfg.network.access           # 'public'
+cfg.network                  # Network(access='deny', allowed_urls=('https://api.example.com/',))
+cfg.network.access           # 'deny'
 cfg.timeout                  # 30.0
 cfg.credentials[0].url       # 'https://api.example.com/'
 cfg.credentials[0].env_var   # 'API_TOKEN'  (the secret value is never exposed)
@@ -193,14 +196,14 @@ cfg.credentials[0].env_var   # 'API_TOKEN'  (the secret value is never exposed)
 
 ```javascript
 const shell = await Shell.create({
-  allowedUrls: ['https://api.example.com/'],
+  network: { access: 'deny', allowedUrls: ['https://api.example.com/'] },
   credentials: [{ url: 'https://api.example.com/', envVar: 'API_TOKEN' }],
   timeout: 30,
 })
 
 const cfg = await shell.config()   // a deep-frozen snapshot object
-cfg.allowedUrls                    // ['https://api.example.com/']
-cfg.network.access                 // 'public'
+cfg.network                        // { access: 'deny', allowedUrls: ['https://api.example.com/'] }
+cfg.network.access                 // 'deny'
 cfg.timeout                        // 30
 cfg.credentials[0].envVar          // 'API_TOKEN'  (the secret value is never exposed)
 ```
@@ -214,7 +217,7 @@ seeing the secret itself.
 
 ### TOML
 
-You can load all of this from a config file instead:
+You can load all of this from a config file instead, passed as `config_file=` in Python, `configFile` in Node, or `--config` on the CLI. Settings in code add to the file's rather than replacing them: binds, credentials, env and `allowed_urls` from both apply, and a value such as `[network] access` or `umask` is overridden only when code sets it. So a file's `allowed_urls` still apply under `access = "deny"` set in code.
 
 ```toml
 [network]
@@ -278,7 +281,7 @@ Grant only the access your agent needs.
 
 - **Prefer `mode: "copy"` over `mode: "direct"` for source code.** Copy-on-create isolates the agent from your live files. Use `direct` only for output directories where the agent needs to persist results.
 - **Scope binds narrowly.** Bind `/my/project/src` rather than `/my/project` or `/`. The agent doesn't need your `.git/`, `.env`, or `node_modules/`.
-- **Limit internal access.** Use the Shell configuration's `allowed_urls` list to grant access to specific internal endpoints, by IP address.
+- **Limit internal access.** Use `network`'s `allowed_urls` to grant access to specific internal endpoints, by IP address.
 - **Turn off what you don't need.** If the agent needs no network, or only a few APIs, set `network` to `access="deny"` and list those APIs in its `allowed_urls`. This also limits where the agent can send data.
 - **Rely on adjustable timeouts.** Commands run under an adjustable per-command timeout, defaulting to 30 seconds, which bounds runaway commands out of the box. Set `timeout` to raise or lower it for your agent loop.
 - **Use limits.** Set `max_output` to prevent agents from filling memory with unbounded command output (1MB is a good default).
