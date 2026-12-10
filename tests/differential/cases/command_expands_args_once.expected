@@ -1,0 +1,18 @@
+status: 0
+stderr: empty
+--- stdout
+x
+once
+1 1
+2 2
+got: l1
+l2
+a  b
+$HOME
+$n
+[]
+[]
+$(echo injected)
+*
+f1
+status=0
