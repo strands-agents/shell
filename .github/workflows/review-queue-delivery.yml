@@ -39,7 +39,7 @@ jobs:
           if [[ "$PUBLISH" == true ]]; then args+=(--publish); fi
           python3 scripts/collect_review_queue.py "$RUNNER_TEMP/review-queue.json" "${args[@]}"
       - name: Assume the report delivery role
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.role }}
           aws-region: us-west-2
