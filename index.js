@@ -129,7 +129,17 @@ class Shell {
       b.allowUrl(prefix)
     }
     if (network !== undefined) {
-      const { access = 'public', allowedUrls: networkUrls = [] } = network
+      if (network === null || typeof network !== 'object' || Array.isArray(network)) {
+        throw new TypeError("network must be an object like { access: 'deny', allowedUrls: [...] }")
+      }
+      const { access, allowedUrls: networkUrls = [], ...unknown } = network
+      const unknownKeys = Object.keys(unknown)
+      if (unknownKeys.length > 0) {
+        throw new TypeError(`unknown network option: ${unknownKeys[0]}`)
+      }
+      if (!Array.isArray(networkUrls)) {
+        throw new TypeError('network.allowedUrls must be an array of URL prefixes')
+      }
       if (access === 'all' && networkUrls.length > 0) {
         throw new Error(
           'network access "all" allows every URL; remove allowedUrls, or use "public" or "deny"',
@@ -138,7 +148,11 @@ class Shell {
       for (const prefix of networkUrls) {
         b.allowUrl(prefix)
       }
-      b.defaultUrlAccess(access)
+      // Leaving `access` out keeps the level configFile sets, so adding URLs
+      // in code never widens access.
+      if (access !== undefined) {
+        b.defaultUrlAccess(access)
+      }
     }
 
     for (const [key, value] of Object.entries(env)) {

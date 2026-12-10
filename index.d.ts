@@ -56,21 +56,24 @@ export type UrlAccess = 'deny' | 'public' | 'all'
  * `access` says; `access` decides every other URL.
  *
  * - `'deny'`: refuse it. With no `allowedUrls`, the shell has no network access.
- * - `'public'` (default): allow public addresses; refuse private, loopback,
+ * - `'public'` (the default): allow public addresses; refuse private, loopback,
  *   link-local and cloud metadata addresses.
  * - `'all'`: allow every `http://` and `https://` URL with no address checks.
  *   It takes no `allowedUrls`, which would have no effect.
+ *
+ * Leaving `access` out keeps the level `configFile` sets, or `'public'`
+ * without one, so adding URLs in code never widens access.
  */
 export type NetworkConfig =
   | { access: 'deny'; allowedUrls?: readonly string[] }
   | { access?: 'public'; allowedUrls?: readonly string[] }
-  | { access: 'all' }
+  | { access: 'all'; allowedUrls?: readonly [] }
 
 /** Options accepted by `Shell.create()`. All fields optional. */
 export interface ShellConfig {
   binds?: BindConfig[]
   credentials?: CredConfig[]
-  /** Shorthand for `network: { access: 'public', allowedUrls }`. Not with `network`. */
+  /** Shorthand for `network: { allowedUrls }`. Not with `network`. */
   allowedUrls?: string[]
   /** What `curl` may reach. Default `{ access: 'public' }`. */
   network?: NetworkConfig

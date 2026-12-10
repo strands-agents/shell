@@ -102,6 +102,9 @@ async function usage(): Promise<void> {
   const _badAccess: NetworkConfig = { access: 'open' }
   // @ts-expect-error 'all' takes no allowedUrls
   const _allWithList: NetworkConfig = { access: 'all', allowedUrls: ['https://x/'] }
+  const builtList = { access: 'all' as const, allowedUrls: ['https://x/'] }
+  // @ts-expect-error 'all' takes no allowedUrls, even from a variable
+  const _allFromVariable: NetworkConfig = builtList
   const _snapshotEnv: Readonly<Record<string, string>> = snapshot.env
   const _umask: number = snapshot.umask
   const _timeout: number | null = snapshot.timeout

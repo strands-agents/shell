@@ -193,3 +193,29 @@ test("network access 'deny' refuses curl", async () => {
   assert.equal(out.status, 1)
   assert.match(out.stderr, /network access is disabled/)
 })
+
+test('network without access keeps the configFile level', async () => {
+  const hostDir = await makeHostDir()
+  try {
+    const configPath = path.join(hostDir, 'shell.toml')
+    await fs.writeFile(configPath, '[network]\naccess = "deny"\nallowed_urls = ["https://a.example/"]\n')
+    const shell = await Shell.create({ configFile: configPath, network: { allowedUrls: ['https://b.example/'] } })
+    assert.deepEqual((await shell.config()).network, {
+      access: 'deny',
+      allowedUrls: ['https://a.example/', 'https://b.example/'],
+    })
+    const out = await shell.run('curl -sS https://example.com/')
+    assert.equal(out.status, 1)
+    assert.match(out.stderr, /is not in allowed_urls/)
+    const empty = await Shell.create({ configFile: configPath, network: {} })
+    assert.equal((await empty.config()).network.access, 'deny')
+  } finally {
+    await fs.rm(hostDir, { recursive: true, force: true })
+  }
+})
+
+test('malformed network values are rejected', async () => {
+  for (const network of [false, null, 'deny', ['deny'], { acess: 'deny' }, { mode: 'deny' }, { allowedUrls: 'https://x/' }]) {
+    await assert.rejects(Shell.create({ network }), TypeError, JSON.stringify(network))
+  }
+})

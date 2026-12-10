@@ -167,7 +167,7 @@ const shell = await Shell.create({
 })
 ```
 
-The top-level `allowed_urls` / `allowedUrls` option is shorthand for `"public"` plus that list, and can't be combined with `network`. Under `"deny"` and `"public"`, an `allowed_urls` entry whose host is a name (other than `localhost`) still has the addresses it resolves to checked, so a name that resolves to a private address is refused. Grant an internal endpoint by its IP address, for example `http://10.0.0.5:8080/`.
+Leaving `access` out keeps the level a config file sets, or `"public"` without one, so adding URLs in code never widens access. The top-level `allowed_urls` / `allowedUrls` option is shorthand for a `network` with only that list, and can't be combined with `network`. Under `"deny"` and `"public"`, an `allowed_urls` entry whose host is a name (other than `localhost`) still has the addresses it resolves to checked, so a name that resolves to a private address is refused. Grant an internal endpoint by its IP address, for example `http://10.0.0.5:8080/`.
 
 ### Inspecting configuration
 

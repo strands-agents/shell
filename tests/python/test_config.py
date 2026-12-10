@@ -31,7 +31,7 @@ def test_default_shell_reports_default_config():
     assert cfg.binds == ()
     assert cfg.credentials == ()
     assert cfg.allowed_urls == ()
-    assert cfg.network == Network()
+    assert cfg.network == Network(access="public")
     assert cfg.env == {}
     assert cfg.umask == 0o022
     # The builder defaults to a 30s per-command timeout, and the snapshot
@@ -127,6 +127,25 @@ def test_network_argument_wins_over_config_file(host_dir):
         f.write('[network]\naccess = "deny"\n')
     assert Shell(config_file=config_path).config.network.access == "deny"
     assert Shell(config_file=config_path, network=Network(access="all")).config.network.access == "all"
+
+
+def test_network_without_access_keeps_the_config_files_level(host_dir):
+    config_path = os.path.join(host_dir, "shell.toml")
+    with open(config_path, "w") as f:
+        f.write('[network]\naccess = "deny"\nallowed_urls = ["https://a.example/"]\n')
+    shell = Shell(config_file=config_path, network=Network(allowed_urls=["https://b.example/"]))
+    assert shell.config.network == Network(
+        access="deny", allowed_urls=("https://a.example/", "https://b.example/")
+    )
+    out = shell.run("curl -sS https://example.com/")
+    assert out.status == 1
+    assert "is not in allowed_urls" in out.stderr
+    assert Shell(config_file=config_path, network=Network()).config.network.access == "deny"
+
+
+def test_network_must_be_a_network_object():
+    with pytest.raises(TypeError, match="strands_shell.Network"):
+        Shell(network="deny")  # type: ignore[arg-type]
 
 
 def test_network_deny_refuses_curl():

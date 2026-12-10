@@ -79,7 +79,7 @@ CONSTRUCTOR_SIGNATURES = {
         "limits: 'ConfigLimits') -> None"
     ),
     "Network": (
-        "(access: \"Literal['deny', 'public', 'all']\" = 'public', "
+        "(access: \"Literal['deny', 'public', 'all'] | None\" = None, "
         "allowed_urls: 'Sequence[str]' = ()) -> None"
     ),
     "ConfigBind": (

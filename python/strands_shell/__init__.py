@@ -117,17 +117,20 @@ class Network:
 
     - ``"deny"``: refuse it. With no ``allowed_urls``, the shell has no
       network access.
-    - ``"public"`` (default): allow public addresses; refuse private,
+    - ``"public"`` (the default): allow public addresses; refuse private,
       loopback, link-local and cloud metadata addresses.
     - ``"all"``: allow every ``http://`` and ``https://`` URL with no address
       checks. It takes no ``allowed_urls``, which would have no effect.
+
+    Leaving ``access`` out keeps the level a ``config_file`` sets, or
+    ``"public"`` without one, so adding URLs in code never widens access.
     """
 
-    access: Literal["deny", "public", "all"] = "public"
+    access: Literal["deny", "public", "all"] | None = None
     allowed_urls: Sequence[str] = ()
 
     def __post_init__(self) -> None:
-        if self.access not in _URL_ACCESS:
+        if self.access is not None and self.access not in _URL_ACCESS:
             raise ValueError(
                 f'Network access must be "deny", "public" or "all", not {self.access!r}'
             )
@@ -377,9 +380,14 @@ class Shell:
         for prefix in allowed_urls or []:
             builder.allow_url(prefix)
         if network is not None:
+            if not isinstance(network, Network):
+                raise TypeError(
+                    f"network must be a strands_shell.Network, not {type(network).__name__}"
+                )
             for prefix in network.allowed_urls:
                 builder.allow_url(prefix)
-            builder.default_url_access(network.access)
+            if network.access is not None:
+                builder.default_url_access(network.access)
 
         for key, value in (env or {}).items():
             builder.env(key, value)
