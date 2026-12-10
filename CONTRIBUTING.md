@@ -53,9 +53,9 @@ When proposing solutions or reviewing code, we reference these principles to gui
 
 When a PR changes a public command, configuration key, or library call, show what a caller would write. Name the API design tenet below that explains why you chose that interface. When suggesting a different design, identify the tenet and explain what improves for the caller.
 
-- **Start with the caller's task.** Show the script, library call, or `shell.toml` configuration a caller would write. Before adding an option, explain what the caller cannot express today.
+- **Start with the caller's task.** Show the command, library call, or `shell.toml` setting in a typical workflow. What can the caller do with existing commands, and where does that approach fall short? If the proposal covers only part of the workflow, explain how the caller handles the rest.
 - **Reuse familiar concepts.** If two interfaces offer the same option, use the naming conventions of each interface and give the option the same meaning in both.
-- **Make defaults predictable.** When a constructor and `shell.toml` can set the same option, show what happens with no setting, a file-only value, and an explicit override. An omitted constructor argument should preserve the file's value.
+- **Make defaults predictable.** Explain why the default fits the caller's workflow and where they can override it. When both `shell.toml` and a constructor accept an option, show what the caller gets with neither set, with a file setting alone, and with an explicit override. Omitting the argument should preserve the file setting.
 - **Account for existing callers.** Show what an existing caller gets before and after the change. If the caller must update a command or configuration, explain why and show the replacement.
 - **Make failures actionable.** Tell the caller which argument failed and how to correct it. Verify when the caller receives the error, such as when creating a shell or running a command, and how each affected language reports it.
 
