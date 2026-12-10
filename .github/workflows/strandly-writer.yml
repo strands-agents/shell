@@ -1,0 +1,47 @@
+name: Publish Strandly-Box changes
+on:
+  workflow_call:
+    inputs:
+      mention_queued:
+        description: The admission workflow accepted a new maintainer request.
+        type: boolean
+        default: false
+    secrets:
+      role:
+        required: true
+      broker:
+        required: true
+permissions: {}
+jobs:
+  publish:
+    if: >-
+      github.repository == 'strands-agents/shell' && github.ref == 'refs/heads/main' &&
+      vars.STRANDLY_WRITE_ENABLED == 'true' &&
+      (contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) ||
+       (inputs.mention_queued && contains(fromJSON('["issues","issue_comment"]'), github.event_name)))
+    concurrency:
+      group: strandly-box-publisher
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/strandly_writer.py
+          sparse-checkout-cone-mode: false
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          role-to-assume: ${{ secrets.role }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+      - name: Publish verified maintainer requests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STRANDLY_WRITE_BROKER: ${{ secrets.broker }}
+        run: python3 -I scripts/strandly_writer.py
