@@ -128,6 +128,13 @@ async fn cmd_du(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut code = 0;
     let mut grand_total = 0;
     for path in &paths {
+        // Like GNU, repeated trailing slashes print as one: `du d//` shows `d/`.
+        let trimmed = path.trim_end_matches('/');
+        let path = &if trimmed.len() + 1 < path.len() {
+            format!("{trimmed}/")
+        } else {
+            path.clone()
+        };
         if !io::lstat(os, path).await.exists {
             wprintln!(e, "du: cannot access '{}': No such file or directory", path)?;
             code = 1;
@@ -158,9 +165,9 @@ fn walk<'a>(
     out: &'a mut Out<'_>,
 ) -> Pin<Box<dyn Future<Output = std::io::Result<u64>> + Send + 'a>> {
     Box::pin(async move {
-        // On a direct bind, lstat follows links (#254), so read_link is what
-        // tells a link apart. A link's size is the length of its target. An
-        // operand ending in "/" or "/." asks for the directory a link points to.
+        // read_link tells a link apart; its size is the length of its target.
+        // An operand ending in "/" or "/." asks for the directory a link
+        // points to.
         let follow = path.ends_with('/') || path.ends_with("/.");
         let link = if follow {
             None

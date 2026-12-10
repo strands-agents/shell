@@ -303,8 +303,8 @@ impl Vfs {
         let (parent_ino, name) = self.resolve_parent(path)?;
         let inode = Inode::new(InodeData::File(Vec::new()), effective_mode, uid, gid);
         let ino = inode.ino;
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         Ok(ino)
     }
 
@@ -327,8 +327,8 @@ impl Vfs {
             mtime: SystemTime::now(),
             atime: SystemTime::now(),
         };
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         // Increment parent nlink for the ".." entry
         if let Some(p) = self.inodes.get_mut(&parent_ino) {
             p.nlink += 1;
@@ -409,8 +409,8 @@ impl Vfs {
         let (parent_ino, name) = self.resolve_parent(path)?;
         let inode = Inode::new(data, mode, uid, gid);
         let ino = inode.ino;
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         Ok(ino)
     }
 
@@ -550,6 +550,30 @@ impl Vfs {
                     return Err(io::Error::other("file size limit exceeded"));
                 }
                 buf.extend_from_slice(data);
+                inode.mtime = SystemTime::now();
+                Ok(())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            )),
+        }
+    }
+
+    /// Write `data` at byte `offset`, zero-filling any gap past the end.
+    pub fn write_at(&mut self, ino: Ino, offset: usize, data: &[u8]) -> io::Result<()> {
+        let max = self.max_file_size;
+        let inode = self.get_mut(ino)?;
+        match &mut inode.data {
+            InodeData::File(buf) => {
+                let end = offset + data.len();
+                if max > 0 && end > max {
+                    return Err(io::Error::other("file size limit exceeded"));
+                }
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                buf[offset..end].copy_from_slice(data);
                 inode.mtime = SystemTime::now();
                 Ok(())
             }
@@ -743,12 +767,18 @@ pub fn normalize(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// Make a path absolute against `cwd`, then normalize it.
-pub fn absolute(cwd: &std::path::Path, path: &str) -> String {
-    if path.starts_with('/') {
-        normalize(path)
+/// Make a path absolute against `cwd`, then normalize it. An empty path names no file, as in
+/// POSIX.
+pub fn absolute(cwd: &std::path::Path, path: &str) -> io::Result<String> {
+    if path.is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such file or directory: ''",
+        ))
+    } else if path.starts_with('/') {
+        Ok(normalize(path))
     } else {
-        normalize(&format!("{}/{}", cwd.display(), path))
+        Ok(normalize(&format!("{}/{}", cwd.display(), path)))
     }
 }
 
@@ -842,10 +872,54 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
     {
         // Create /bin symlinks for all known commands on WASM
         let cmds = [
-            "base64", "basename", "cat", "chmod", "cp", "cut", "date", "dirname", "du", "echo",
-            "env", "false", "grep", "head", "id", "jq", "ln", "ls", "mkdir", "mktemp", "mv", "pwd",
-            "readlink", "rm", "rmdir", "sed", "sort", "tail", "tee", "touch", "tr", "true",
-            "uname", "uniq", "wc", "whoami",
+            "base64",
+            "basename",
+            "cat",
+            "chmod",
+            "comm",
+            "cp",
+            "cut",
+            "date",
+            "dirname",
+            "du",
+            "echo",
+            "env",
+            "false",
+            "fold",
+            "grep",
+            "head",
+            "hostname",
+            "id",
+            "jq",
+            "ln",
+            "ls",
+            "md5sum",
+            "mkdir",
+            "mktemp",
+            "mv",
+            "nl",
+            "paste",
+            "pwd",
+            "readlink",
+            "rev",
+            "rm",
+            "rmdir",
+            "sed",
+            "seq",
+            "sha256sum",
+            "sort",
+            "tac",
+            "tail",
+            "tee",
+            "touch",
+            "tr",
+            "tree",
+            "true",
+            "uname",
+            "uniq",
+            "wc",
+            "whoami",
+            "yes",
         ];
         for name in cmds {
             let path = format!("/bin/{name}");
