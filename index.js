@@ -120,7 +120,7 @@ class Shell {
       }
     }
 
-    // `allowedUrls` is shorthand for `network: { access: 'public', allowedUrls }`.
+    // `allowedUrls` is shorthand for `network: { allowedUrls }`.
     // Taking both would leave two lists and two ideas of the access level.
     if (network !== undefined && allowedUrls !== undefined) {
       throw new Error('pass allowedUrls inside network, not as a separate option')
