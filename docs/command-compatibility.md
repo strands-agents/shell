@@ -91,6 +91,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `wc` | Count lines, words, or bytes. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wc.html) | **Deviations**<br>Pads a single count from standard input to seven columns. [Test](../tests/differential/cases/wc_counts.sh) |
 | `which` | Locate commands using Shell’s lookup rules. | [Shell command lookup](../src/builtins/which.rs) |  |
 | `whoami` | Print the effective username. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
+| `yes` | Repeatedly print a line until the reader goes away. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | **Deviations**<br>`--version` and long option abbreviations such as `--he` are not supported, and `--help=x` prints the help instead of failing. When the reader closes the pipe, `yes` exits with status 1 instead of being killed by `SIGPIPE` (status 141). `yes` also stops at the shell's execution timeout. [Test](../tests/differential/cases/yes_into_head.sh) |
 | `xargs` | Build command invocations from input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/xargs.html) |  |
 
 ## Choosing and updating a reference
