@@ -51,13 +51,15 @@ When proposing solutions or reviewing code, we reference these principles to gui
 
 ### Review a public interface change
 
-Apply the [Shell development tenets](#development-tenets) to the proposed interface. For example, if a new option works in both Python and JavaScript, check that callers can recognize it and predict its behavior in either language.
+When a PR changes a public command, configuration key, or library call, show what a caller would write. Name the API design tenet below that explains why you chose that interface. When suggesting a different design, identify the tenet and explain what improves for the caller.
 
 - **Start with the caller's task.** Show the script, library call, or `shell.toml` configuration a caller would write. Before adding an option, explain what the caller cannot express today.
 - **Reuse familiar concepts.** Follow each language's naming conventions. Give an option the same meaning across Python and JavaScript, including the values it accepts and the result it produces.
 - **Make defaults predictable.** When a constructor and `shell.toml` can set the same option, show what happens with no setting, a file-only value, and an explicit override. An omitted constructor argument should preserve the file's value.
-- **Account for existing callers.** Run an existing call unchanged and compare its result. Use the [Python public API tests](tests/python/test_api.py) to check names and signatures and the [command reference](docs/command-compatibility.md) to check documented behavior.
+- **Account for existing callers.** Show what happens to an existing call. The [Python API tests](tests/python/test_api.py) and [TypeScript API tests](tests/ts/api.types.ts) record public names and signatures. The [command reference](docs/command-compatibility.md) records command behavior.
 - **Make failures actionable.** Tell the caller which argument failed and how to correct it. Verify when the caller receives the error, such as when creating a shell or running a command, and how each affected language reports it.
+
+How a script passes an option to a command is an interface choice. Whether Shell should add a built-in command for a task users can already perform with a pipeline is a product decision. When the proposed API depends on a product decision, explain the customer need and cite the relevant [Shell development tenet](#development-tenets). For example, use *Composability* to weigh adding a command against combining existing ones. A product idea that the API can ship without can go in a follow-up.
 
 ### Adding or changing a command
 

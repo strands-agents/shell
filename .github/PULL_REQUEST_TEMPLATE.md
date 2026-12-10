@@ -11,6 +11,9 @@ and what this change does for them. Use plain English. Keep this section text on
 On the Design line, name any primitive whose contract changes. On the System changes line,
 name any primitive whose implementation or runtime behavior changes. -->
 - **Design**: **Changed | Remains the same**. <!-- Explain why the design changes or stays the same. -->
+<!-- For a public API change, show a caller example and name the API design tenet that explains the interface choice.
+If the PR also changes what Shell offers or guarantees, explain the customer need and the product tenet behind that decision.
+See https://github.com/strands-agents/shell/blob/main/CONTRIBUTING.md#review-a-public-interface-change. -->
 - **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system. -->
 
 ## Detailed overview
