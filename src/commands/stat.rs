@@ -121,7 +121,9 @@ async fn cmd_stat(os: &dyn Kernel, args: &[String]) -> CommandResult {
         }
         let mut out = match expanded {
             Ok(out) => out,
-            Err(msg) => {
+            Err((partial, msg)) => {
+                // GNU has already written what came before the directive.
+                w.write_all(&partial).await?;
                 wprintln!(e, "stat: {}", msg)?;
                 return Ok(1);
             }
@@ -233,9 +235,9 @@ fn quote(s: &str) -> String {
 /// The text for one `%` conversion, and whether it is a number (which the
 /// `0` flag pads with zeros).
 ///
-/// Like GNU, a precision gives `%X`, `%Y` and `%Z` that many digits of
-/// fractional seconds (9 when it has no digits) and pads other numbers with
-/// leading zeros, and the `#` flag prefixes octal with `0` and hex with `0x`.
+/// Like GNU, a precision pads numbers with leading zeros and truncates text,
+/// and the `#` flag prefixes octal with `0` and hex with `0x`. A time in
+/// seconds with a precision is written by `fractional_time` instead.
 fn conversion(conv: char, f: &File, precision: Option<Option<usize>>, alt: bool) -> (String, bool) {
     let st = f.st;
     let (text, numeric) = match conv {
@@ -264,22 +266,16 @@ fn conversion(conv: char, f: &File, precision: Option<Option<usize>>, alt: bool)
         'w' => ("-".to_string(), false),
         'W' => ("0".to_string(), true),
         'x' | 'y' | 'z' => (mtime(st).0, false),
-        'X' | 'Y' | 'Z' => {
-            let (_, secs, nanos) = mtime(st);
-            let digits = match precision {
-                Some(p) => p.unwrap_or(9),
-                None => 0,
-            };
-            if digits == 0 {
-                return (secs.to_string(), true);
-            }
-            let mut frac = format!("{nanos:09}");
-            frac.truncate(digits);
-            return (format!("{secs}.{frac:0<digits$}"), true);
-        }
+        // Whole seconds; `expand` writes a fractional time itself.
+        'X' | 'Y' | 'Z' => return (mtime(st).1.to_string(), true),
         _ => return ("?".to_string(), false),
     };
     if !numeric {
+        // Like C `%.Ns`, a precision truncates text.
+        let text = match precision {
+            Some(p) => text.chars().take(p.unwrap_or(0)).collect(),
+            None => text,
+        };
         return (text, false);
     }
     let text = match precision {
@@ -311,13 +307,14 @@ fn sign(conv: char, flags: &str, text: String) -> String {
 /// Expand `fmt` for one file, in a single pass so expanded text is never
 /// re-scanned. With `escapes`, backslash sequences are interpreted too, and
 /// each one GNU would warn about adds to `warnings`. A directive cut short by
-/// the end of `fmt` is an error.
+/// the end of `fmt`, or a `%%` with flags, a width or a precision, is an
+/// error that comes with the output before it.
 fn expand(
     fmt: &str,
     f: &File,
     escapes: bool,
     warnings: &mut Vec<String>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, (Vec<u8>, String)> {
     let mut out = Vec::with_capacity(fmt.len());
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
@@ -346,13 +343,26 @@ fn expand(
         }
         let Some(conv) = chars.next() else {
             if directive.len() > 1 {
-                return Err(format!("'{directive}': invalid directive"));
+                return Err((out, format!("'{directive}': invalid directive")));
             }
             out.push(b'%');
             break;
         };
         if conv == '%' {
+            if directive.len() > 1 {
+                return Err((out, format!("'{directive}%': invalid directive")));
+            }
             out.push(b'%');
+            continue;
+        }
+        let digits = match precision {
+            Some(p) => p.unwrap_or(9),
+            None => 0,
+        };
+        if matches!(conv, 'X' | 'Y' | 'Z') && digits > 0 {
+            let (_, secs, nanos) = mtime(f.st);
+            let text = fractional_time(&flags, width, digits, secs, nanos);
+            out.extend_from_slice(text.as_bytes());
             continue;
         }
         let (text, numeric) = conversion(conv, f, precision, flags.contains('#'));
@@ -361,20 +371,57 @@ fn expand(
         } else {
             text
         };
-        let pad = width.saturating_sub(text.chars().count());
-        let padded = if flags.contains('-') {
-            format!("{}{}", text, " ".repeat(pad))
-        } else if flags.contains('0') && numeric {
-            // Zeros go after a sign, as in `+0005`.
-            let digits = text.trim_start_matches(['+', ' ']);
-            let sign = &text[..text.len() - digits.len()];
-            format!("{}{}{}", sign, "0".repeat(pad), digits)
-        } else {
-            format!("{}{}", " ".repeat(pad), text)
-        };
-        out.extend_from_slice(padded.as_bytes());
+        // As in C, a precision turns off the `0` flag.
+        let zero = numeric && (precision.is_none() || matches!(conv, 'X' | 'Y' | 'Z'));
+        out.extend_from_slice(pad(&text, &flags, width, zero).as_bytes());
     }
     Ok(out)
+}
+
+/// Pad `text` to `width`: on the right with `-`, else with zeros after any
+/// sign (`+0005`) when `zero` and the `0` flag allow it, else with spaces.
+fn pad(text: &str, flags: &str, width: usize, zero: bool) -> String {
+    let pad = width.saturating_sub(text.chars().count());
+    if flags.contains('-') {
+        format!("{}{}", text, " ".repeat(pad))
+    } else if zero && flags.contains('0') {
+        let digits = text.trim_start_matches(['+', ' ']);
+        let sign = &text[..text.len() - digits.len()];
+        format!("{}{}{}", sign, "0".repeat(pad), digits)
+    } else {
+        format!("{}{}", " ".repeat(pad), text)
+    }
+}
+
+/// A time in seconds with `digits` of fractional seconds, padded the way
+/// GNU's `out_epoch_sec` pads it: the width less the point and the digits
+/// goes to the whole seconds, unless `-` asks for left alignment, and what
+/// is still short of the width becomes trailing spaces. Past 9 digits the
+/// fraction is padded with zeros.
+fn fractional_time(flags: &str, width: usize, digits: usize, secs: i64, nanos: u32) -> String {
+    let sec_width = width.saturating_sub(1 + digits);
+    let whole = sign('s', flags, secs.to_string());
+    let whole = if width > 2 && sec_width > 1 {
+        if flags.contains('-') {
+            whole
+        } else {
+            pad(&whole, flags, sec_width, true)
+        }
+    } else {
+        // GNU keeps the flags but drops the width, so `-` pads nothing.
+        whole
+    };
+    let shown = digits.min(9);
+    let mut frac = format!("{nanos:09}");
+    frac.truncate(shown);
+    let len = whole.len();
+    let trailing = if len < width && width - len > 1 {
+        (width - len - 1).abs_diff(shown)
+    } else {
+        0
+    };
+    let zeros = "0".repeat(digits - shown);
+    format!("{whole}.{frac}{zeros:<trailing$}")
 }
 
 /// Read the digits at the front of `chars` onto `directive` and return
