@@ -917,6 +917,7 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "uniq",
             "wc",
             "whoami",
+            "yes",
         ];
         for name in cmds {
             let path = format!("/bin/{name}");
