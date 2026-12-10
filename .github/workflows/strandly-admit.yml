@@ -1,0 +1,42 @@
+name: Authorize a Strandly-Box mention
+on:
+  workflow_call:
+    outputs:
+      queued:
+        description: The Factory service accepted a new request from a Box maintainer.
+        value: ${{ jobs.admit.outputs.queued }}
+    secrets:
+      role:
+        required: true
+      broker:
+        required: true
+permissions: {}
+jobs:
+  admit:
+    if: >-
+      github.repository == 'strands-agents/shell' && github.ref == 'refs/heads/main' &&
+      vars.STRANDLY_WRITE_ENABLED == 'true' &&
+      contains(fromJSON('["issues","issue_comment"]'), github.event_name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      queued: ${{ steps.enqueue.outputs.queued }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/strandly_writer.py
+          sparse-checkout-cone-mode: false
+      - uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        with:
+          role-to-assume: ${{ secrets.role }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+      - name: Check Box team membership and enqueue the request
+        id: enqueue
+        env:
+          STRANDLY_WRITE_BROKER: ${{ secrets.broker }}
+        run: python3 -I scripts/strandly_writer.py --enqueue-only

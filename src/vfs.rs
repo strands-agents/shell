@@ -881,9 +881,11 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "cut",
             "date",
             "dirname",
+            "du",
             "echo",
             "env",
             "false",
+            "fold",
             "grep",
             "head",
             "hostname",
@@ -911,11 +913,13 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "tee",
             "touch",
             "tr",
+            "tree",
             "true",
             "uname",
             "uniq",
             "wc",
             "whoami",
+            "yes",
         ];
         for name in cmds {
             let path = format!("/bin/{name}");
