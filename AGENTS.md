@@ -109,6 +109,8 @@ All `use` statements go at the **top of the file** (Rust modules, Python wrapper
 
 ### Bindings stay in sync
 
+Use the [public interface review tenets](CONTRIBUTING.md#review-a-public-interface-change) when a change affects callers.
+
 `src/python.rs` and `src/js.rs` mirror each other. A change to one binding's surface (new method, renamed argument, error mapping) should be reflected in the other unless there's a language-specific reason not to. Node methods are camelCase and return Promises; bytes are `Uint8Array`. Python methods are snake_case; bytes are `bytes`.
 
 ### Match surrounding style

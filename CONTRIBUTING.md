@@ -49,6 +49,16 @@ Our team follows these core principles when designing and implementing features.
 
 When proposing solutions or reviewing code, we reference these principles to guide our decisions. If two approaches seem equally valid, we choose the one that best aligns with our tenets.
 
+### Review a public interface change
+
+Apply the [Shell development tenets](#development-tenets) to the proposed interface. For example, if a new option works in both Python and JavaScript, check that callers can recognize it and predict its behavior in either language.
+
+- **Start with the caller's task.** Show the script, library call, or `shell.toml` configuration a caller would write. Before adding an option, explain what the caller cannot express today.
+- **Reuse familiar concepts.** Follow each language's naming conventions. Give an option the same meaning across Python and JavaScript, including the values it accepts and the result it produces.
+- **Make defaults predictable.** When a constructor and `shell.toml` can set the same option, show what happens with no setting, a file-only value, and an explicit override. An omitted constructor argument should preserve the file's value.
+- **Account for existing callers.** Run an existing call unchanged and compare its result. Use the [Python public API tests](tests/python/test_api.py) to check names and signatures and the [command reference](docs/command-compatibility.md) to check documented behavior.
+- **Make failures actionable.** Tell the caller which argument failed and how to correct it. Verify when the caller receives the error, such as when creating a shell or running a command, and how each affected language reports it.
+
 ### Adding or changing a command
 
 When you change a command’s behavior, check the reference for the affected option or operation in the [command specifications table](docs/command-compatibility.md#command-specifications-and-compliance). For a new command, add a row with its reference. Test the changed behavior and update **Deviations** in the command’s Notes cell if the change introduces or resolves a difference.
