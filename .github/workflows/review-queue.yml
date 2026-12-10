@@ -4,6 +4,10 @@ on:
   pull_request:
     paths:
       - .github/workflows/review-queue*.yml
+      - .github/workflows/strandly-*.yml
+      - scripts/strandly_writer.py
+      - scripts/test_strandly_writer.py
+      - .github/workflows/pr-title.yml
       - scripts/collect_review_queue.py
       - scripts/review_readiness.py
       - scripts/review_publication.py
@@ -36,6 +40,8 @@ jobs:
         run: node --test scripts/test_pr_risk.cjs
       - name: Test review queue collection
         run: python3 -m unittest discover -s scripts -p test_collect_review_queue.py
+      - name: Test Strandly-Box writes
+        run: python3 -m unittest discover -s scripts -p test_strandly_writer.py
       - name: Preview ready pull requests
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,3 +63,18 @@ jobs:
     secrets:
       role: ${{ secrets.SHELL_REVIEW_ROLE_ARN }}
       publisher: ${{ secrets.SHELL_REVIEW_PUBLISHER_ARN }}
+
+  strandly-writes:
+    if: >-
+      github.repository == 'strands-agents/shell' && github.ref == 'refs/heads/main' &&
+      vars.STRANDLY_WRITE_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write
+    uses: ./.github/workflows/strandly-writer.yml
+    secrets:
+      role: ${{ secrets.STRANDLY_WRITE_ROLE }}
+      broker: ${{ secrets.STRANDLY_WRITE_BROKER }}
