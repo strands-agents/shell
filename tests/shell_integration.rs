@@ -1431,6 +1431,35 @@ fn redir_both_streams_to_file() {
                 "none\n",
                 "",
             ),
+            // A padded fd number or `-` from an unquoted variable still fails and creates no file.
+            (
+                "v=' 2'; { echo hi >&$v; } 2>/dev/null; echo rc=$?; [ -e ' 2' ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "",
+            ),
+            (
+                "v=' - '; { echo hi >&$v; } 2>/dev/null; echo rc=$?; [ -e ' - ' ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "",
+            ),
+            // An unquoted expansion that would split is ambiguous; a quoted one is a file name.
+            (
+                "v='a b'; f() { echo o; }; f >&$v; echo rc=$?; [ -e 'a b' ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "strands-shell: a b: ambiguous redirect\n",
+            ),
+            (
+                "v='a b'; { echo o; } >&$v; echo rc=$?; [ -e 'a b' ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "strands-shell: a b: ambiguous redirect\n",
+            ),
+            ("echo hi >&\"q z\"; cat 'q z'", 0, "hi\n", ""),
+            ("echo hi >&\" 2\"; cat ' 2'", 0, "hi\n", ""),
+            ("v='q z'; echo hi >&\"$v\"; cat 'q z'", 0, "hi\n", ""),
         ] {
             let mut shell = Shell::builder().build().unwrap();
             let out = shell.run(cmd).await;

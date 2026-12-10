@@ -1765,6 +1765,11 @@ async fn apply_redirects(
                     .map_err(|e| format!("{target}: {e}"))?;
                 let _ = proc.dup2(opened, *fd);
             }
+            Redirect::DupWrite(STDOUT, word)
+                if names_file(target) && splits(proc, word, target) =>
+            {
+                return Err(format!("{target}: ambiguous redirect"));
+            }
             // `>&word` with a word that isn't an fd number or `-` is `>word 2>&1`.
             Redirect::DupWrite(STDOUT, _) if names_file(target) => {
                 let opened = os
@@ -2612,6 +2617,17 @@ async fn execute_item(
                     };
                     let dup_to_file =
                         matches!(redir, Redirect::DupWrite(STDOUT, _)) && names_file(target);
+                    if let Redirect::DupWrite(_, word) = redir
+                        && dup_to_file
+                        && splits(proc, word, target)
+                    {
+                        if !stdin_expanded.is_empty() {
+                            proc.close(STDIN);
+                            saved_stdin.transfer_fd(STDIN, proc);
+                        }
+                        proc.err_msg(&format!("strands-shell: {target}: ambiguous redirect"));
+                        return Ok(1);
+                    }
                     if matches!(redir, Redirect::DupWrite(..)) && !dup_to_file {
                         sinks[index] = match target.as_str() {
                             "1" => sinks[0],
@@ -3769,6 +3785,21 @@ async fn report_finished(
 fn names_file(target: &str) -> bool {
     let fd = target.strip_suffix('-').unwrap_or(target);
     !target.starts_with('-') && !fd.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether an unquoted expansion in `word` leaves IFS characters in `target`, which bash would
+/// field-split. Refusing it keeps `v=" 2"; >&$v` and `v="a b"; >&$v` from creating files.
+fn splits(proc: &Process, word: &Word, target: &str) -> bool {
+    let ifs = proc.env.get("IFS").map_or(" \t\n", String::as_str);
+    word.iter().any(|part| {
+        matches!(
+            part,
+            WordPart::Var(_)
+                | WordPart::VarOp(..)
+                | WordPart::DollarParen(_)
+                | WordPart::Backtick(_)
+        )
+    }) && target.chars().any(|c| ifs.contains(c))
 }
 
 /// Whether `redirects` replace stdin, other than `0<&0`.
