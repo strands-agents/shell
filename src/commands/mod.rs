@@ -37,6 +37,7 @@ mod seq;
 mod sha256sum;
 mod sleep;
 mod sort;
+mod stat;
 mod tac;
 mod tail;
 mod tee;
@@ -128,6 +129,7 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "sha256sum" => |os, args| Box::pin(sha256sum::cmd_sha256sum(os, args)),
             "sleep" => |os, args| Box::pin(sleep::cmd_sleep(os, args)),
             "sort" => |os, args| Box::pin(sort::cmd_sort(os, args)),
+            "stat" => |os, args| Box::pin(stat::cmd_stat(os, args)),
             "tac" => |os, args| Box::pin(tac::cmd_tac(os, args)),
             "tail" => |os, args| Box::pin(tail::cmd_tail(os, args)),
             "tee" => |os, args| Box::pin(tee::cmd_tee(os, args)),
