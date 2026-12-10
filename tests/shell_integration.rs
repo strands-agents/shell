@@ -4979,7 +4979,8 @@ fn ls_fixture(name: &str, files: &[(&str, u64, u64)]) -> TestDir {
         let path = dir.join(file);
         let f = std::fs::File::create(&path).unwrap();
         f.set_len(len).unwrap();
-        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))
             .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }

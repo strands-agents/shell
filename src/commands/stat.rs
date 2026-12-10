@@ -32,8 +32,8 @@ FORMAT sequences:
   %y  time of last modification    %Y  time of last modification, seconds since Epoch
   %z  time of last change          %Z  time of last change, seconds since Epoch
 
-The kernel reports only the modification time, so the access and change times
-repeat it and the birth time is unknown. The owner is always the shell user
+The change time repeats the modification time and the birth time is unknown.
+The owner is always the shell user
 (1000/lash), blocks are the size rounded up to 512 bytes (none for a symlink),
 a directory has 2 links and anything else 1, and device numbers are 0. Files
 in a directory bound from the host have inode number 0.";
@@ -148,12 +148,13 @@ fn default_output(f: &File) -> String {
     } else {
         links(st).to_string()
     };
+    let (atime, _, _) = atime(st);
     let (mtime, _, _) = mtime(st);
     format!(
         "  File: {name}\n  Size: {:<10}\tBlocks: {:<10} IO Block: {:<6} {}\n\
          Device: {:x}h/{}d\tInode: {:<10}  Links: {links}\n\
          Access: ({:04o}/{:>10.10})  Uid: ({:5}/{:>8})   Gid: ({:5}/{:>8})\n\
-         Access: {mtime}\nModify: {mtime}\nChange: {mtime}\n Birth: -\n",
+         Access: {atime}\nModify: {mtime}\nChange: {mtime}\n Birth: -\n",
         st.len,
         blocks(st),
         IO_BLOCK,
@@ -204,11 +205,10 @@ fn file_type(st: &FileStat) -> &'static str {
     }
 }
 
-/// The modification time as GNU prints it (`2020-01-01 00:00:00.000000000
-/// +0000`), and as seconds and nanoseconds since the epoch.
-fn mtime(st: &FileStat) -> (String, i64, u32) {
-    let since = st
-        .modified
+/// A `SystemTime` as GNU prints it (`2020-01-01 00:00:00.000000000 +0000`),
+/// and as seconds and nanoseconds since the epoch.
+fn time_triple(t: Option<std::time::SystemTime>) -> (String, i64, u32) {
+    let since = t
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .unwrap_or_default();
     let secs = since.as_secs() as i64;
@@ -218,6 +218,17 @@ fn mtime(st: &FileStat) -> (String, i64, u32) {
         secs,
         nanos,
     )
+}
+
+/// The access time, falling back to the modification time when the kernel
+/// does not report one.
+fn atime(st: &FileStat) -> (String, i64, u32) {
+    time_triple(st.accessed.or(st.modified))
+}
+
+/// The modification time (also used for the change time).
+fn mtime(st: &FileStat) -> (String, i64, u32) {
+    time_triple(st.modified)
 }
 
 /// Quote a name like GNU `%N`: in single quotes, or double quotes when the
@@ -265,9 +276,11 @@ fn conversion(conv: char, f: &File, precision: Option<Option<usize>>, alt: bool)
         'U' => (USER.to_string(), false),
         'w' => ("-".to_string(), false),
         'W' => ("0".to_string(), true),
-        'x' | 'y' | 'z' => (mtime(st).0, false),
+        'x' => (atime(st).0, false),
+        'y' | 'z' => (mtime(st).0, false),
         // Whole seconds; `expand` writes a fractional time itself.
-        'X' | 'Y' | 'Z' => return (mtime(st).1.to_string(), true),
+        'X' => return (atime(st).1.to_string(), true),
+        'Y' | 'Z' => return (mtime(st).1.to_string(), true),
         _ => return ("?".to_string(), false),
     };
     if !numeric {
@@ -360,7 +373,11 @@ fn expand(
             None => 0,
         };
         if matches!(conv, 'X' | 'Y' | 'Z') && digits > 0 {
-            let (_, secs, nanos) = mtime(f.st);
+            let (_, secs, nanos) = if conv == 'X' {
+                atime(f.st)
+            } else {
+                mtime(f.st)
+            };
             let text = fractional_time(&flags, width, digits, secs, nanos);
             out.extend_from_slice(text.as_bytes());
             continue;
