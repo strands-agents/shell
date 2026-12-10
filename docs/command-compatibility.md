@@ -80,6 +80,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `touch` | Update file timestamps or create a file. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/touch.html) |  |
 | `tr` | Translate or delete characters. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tr.html) |  |
 | `trap` | Specify shell actions for signals or events. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_29) |  |
+| `tree` | List directory contents as an indented tree. | [tree 1.8.0](https://manpages.debian.org/bullseye/tree/tree.1.en.html) for `-a`, `-d`, `-f`, `-I`, `-L`, `--noreport`. | **Deviations**<br>Other tree options, such as `--dirsfirst`, `-F`, `-h`, `-P` and `-i`, are not supported and fail with `invalid option`. Entries are sorted by byte value, as tree does in the C locale, instead of by the locale collation order. `-I` may be repeated and every pattern applies, as in tree 2.x; tree 1.8.0 keeps only the last `-I`. Control characters in names, such as a newline, are printed as is instead of being escaped as `\012`. `--help` prints a shorter usage text. [Test](../tests/shell_integration.rs) |
 | `true` | Return success. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/true.html) |  |
 | `type` | Describe how the shell resolves a command name. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/type.html) |  |
 | `umask` | Inspect or set the file creation mask. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/umask.html) |  |
@@ -91,8 +92,8 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `wc` | Count lines, words, or bytes. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wc.html) | **Deviations**<br>Pads a single count from standard input to seven columns. [Test](../tests/differential/cases/wc_counts.sh) |
 | `which` | Locate commands using Shell’s lookup rules. | [Shell command lookup](../src/builtins/which.rs) |  |
 | `whoami` | Print the effective username. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
-| `yes` | Repeatedly print a line until the reader goes away. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | **Deviations**<br>`--version` and long option abbreviations such as `--he` are not supported, and `--help=x` prints the help instead of failing. When the reader closes the pipe, `yes` exits with status 1 instead of being killed by `SIGPIPE` (status 141). `yes` also stops at the shell's execution timeout. [Test](../tests/differential/cases/yes_into_head.sh) |
 | `xargs` | Build command invocations from input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/xargs.html) |  |
+| `yes` | Repeatedly print a line until the reader goes away. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) | **Deviations**<br>`--version` and long option abbreviations such as `--he` are not supported, and `--help=x` prints the help instead of failing. When the reader closes the pipe, `yes` exits with status 1 instead of being killed by `SIGPIPE` (status 141). `yes` also stops at the shell's execution timeout. [Test](../tests/differential/cases/yes_into_head.sh) |
 
 ## Choosing and updating a reference
 

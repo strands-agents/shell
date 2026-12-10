@@ -912,6 +912,7 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "tee",
             "touch",
             "tr",
+            "tree",
             "true",
             "uname",
             "uniq",
