@@ -33,10 +33,10 @@ FORMAT sequences:
   %z  time of last change          %Z  time of last change, seconds since Epoch
 
 The change time repeats the modification time and the birth time is unknown.
-The owner is always the shell user
-(1000/lash), blocks are the size rounded up to 512 bytes (none for a symlink),
-a directory has 2 links and anything else 1, and device numbers are 0. Files
-in a directory bound from the host have inode number 0.";
+The owner is always the shell user (1000/lash), blocks are the size rounded up
+to 512 bytes (none for a symlink), a directory has 2 links and anything else 1,
+and device numbers are 0. Files in a directory bound from the host have inode
+number 0.";
 
 const TERSE: &str = "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o";
 const USER: &str = "lash";
