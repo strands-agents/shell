@@ -54,9 +54,9 @@ When proposing solutions or reviewing code, we reference these principles to gui
 When a PR changes a public command, configuration key, or library call, show what a caller would write. Name the API design tenet below that explains why you chose that interface. When suggesting a different design, identify the tenet and explain what improves for the caller.
 
 - **Start with the caller's task.** Show the script, library call, or `shell.toml` configuration a caller would write. Before adding an option, explain what the caller cannot express today.
-- **Reuse familiar concepts.** Follow each language's naming conventions. Give an option the same meaning across Python and JavaScript, including the values it accepts and the result it produces.
+- **Reuse familiar concepts.** If two interfaces offer the same option, use the naming conventions of each interface and give the option the same meaning in both.
 - **Make defaults predictable.** When a constructor and `shell.toml` can set the same option, show what happens with no setting, a file-only value, and an explicit override. An omitted constructor argument should preserve the file's value.
-- **Account for existing callers.** Show what happens to an existing call. The [Python API tests](tests/python/test_api.py) and [TypeScript API tests](tests/ts/api.types.ts) record public names and signatures. The [command reference](docs/command-compatibility.md) records command behavior.
+- **Account for existing callers.** Show what an existing caller gets before and after the change. If the caller must update a command or configuration, explain why and show the replacement.
 - **Make failures actionable.** Tell the caller which argument failed and how to correct it. Verify when the caller receives the error, such as when creating a shell or running a command, and how each affected language reports it.
 
 How a script passes an option to a command is an interface choice. Whether Shell should add a built-in command for a task users can already perform with a pipeline is a product decision. When the proposed API depends on a product decision, explain the customer need and cite the relevant [Shell development tenet](#development-tenets). For example, use *Composability* to weigh adding a command against combining existing ones. A product idea that the API can ship without can go in a follow-up.

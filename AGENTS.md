@@ -109,8 +109,6 @@ All `use` statements go at the **top of the file** (Rust modules, Python wrapper
 
 ### Bindings stay in sync
 
-Use the [public interface review tenets](CONTRIBUTING.md#review-a-public-interface-change) when a change affects callers.
-
 `src/python.rs` and `src/js.rs` mirror each other. A change to one binding's surface (new method, renamed argument, error mapping) should be reflected in the other unless there's a language-specific reason not to. Node methods are camelCase and return Promises; bytes are `Uint8Array`. Python methods are snake_case; bytes are `bytes`.
 
 ### Match surrounding style
@@ -128,6 +126,8 @@ Strands Shell is an **in-process mediation layer**: the `Kernel` boundary is the
 A bypass of filesystem mediation, SSRF protection, or credential injection is a **security issue**, not a normal bug. If you find or risk one, follow [SECURITY.md](./SECURITY.md) — do not open a public issue, and never weaken these controls to make a test pass.
 
 ## Creating a High-Quality PR
+
+Use the [public interface review tenets](CONTRIBUTING.md#review-a-public-interface-change) when a change affects callers.
 
 If you are an agent opening a PR on behalf of a contributor, the human is the author and is accountable for everything you submit. A small, focused change that its author fully understands is the single biggest predictor of a fast review and an accepted PR. (See [CONTRIBUTING.md](./CONTRIBUTING.md#using-ai-tools) for the human-facing version.)
 
