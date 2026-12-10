@@ -1,7 +1,9 @@
 """Check that a snapshot only reports revisions that still need review."""
 
 import json
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +13,91 @@ from review_publication import WORKFLOW, candidate_runs, parser_review_head, pub
 
 
 class ReviewQueueTests(unittest.TestCase):
+    def approval_review(self, login, when='2026-12-09T13:00:00Z', state='APPROVED', kind='User'):
+        return {'state': state, 'submittedAt': when, 'author': {'login': login, '__typename': kind}}
+
+    def connection(self, nodes, next_cursor=None):
+        return {'nodes': nodes, 'pageInfo': {'hasNextPage': next_cursor is not None, 'endCursor': next_cursor}}
+
+    def approval_pr(self, number, reviews, **changes):
+        return dict({'id': 'PR_id', 'number': number, 'author': {'login': 'author'}, 'state': 'OPEN',
+                     'updatedAt': '2026-12-09T14:59:00Z', 'mergedAt': None, 'reviewDecision': 'APPROVED',
+                     'reviews': self.connection(reviews)}, **changes)
+
+    def github_page(self, data):
+        return subprocess.CompletedProcess('gh', 0, json.dumps({'data': data}), '')
+
+    def test_report_credits_use_latest_human_writer_opinions_across_pages(self):
+        review = self.approval_review
+        pr = self.approval_pr
+        start = queue.epoch('2026-12-09T13:00:00Z')
+        opinions = [review('ada'), review('author'), review('strandly-the-agent'), review('strandly-box'),
+                    review('old', '2026-12-09T12:59:59Z'), review('bot', kind='Bot'),
+                    review('comment', state='COMMENTED'), review('former', state='DISMISSED')]
+        first = pr(1, [])
+        first['reviews'] = self.connection(opinions, 'opinions-2')
+        blocked = [pr(2, [review('lee')], reviewDecision='REVIEW_REQUIRED'),
+                   pr(3, [review('lee')], reviewDecision='CHANGES_REQUESTED'),
+                   pr(4, [review('lee'), review('lin', state='CHANGES_REQUESTED')])]
+        merge_time = '2026-12-09T14:00:00Z'
+        merged = pr(5, [review('lin', merge_time), review('late', '2026-12-09T14:00:01Z')],
+                    state='MERGED', mergedAt=merge_time)
+        pages = [dict(repository={'pullRequests': self.connection([first], 'prs-2')}),
+                 dict(node={'page': self.connection([review('second')])}),
+                 dict(repository={'pullRequests': self.connection(blocked, 'prs-3')}),
+                 dict(repository={'pullRequests': self.connection([merged, pr(6, [], updatedAt='2026-12-09T12:59:59Z')], 'unused')})]
+        with patch.object(queue, 'gh', side_effect=[self.github_page(page) for page in pages]) as gh:
+            result = queue.report_approvals(start + 7200)
+        self.assertEqual(result, {'1': {'merged': False, 'reviewers': {'ada': start, 'second': start}},
+                                  '5': {'merged': True, 'reviewers': {'lin': start + 3600}}})
+        first_request, opinions_request, second_request, third_request = [call.args for call in gh.call_args_list]
+        query = next(arg for arg in first_request if arg.startswith('query='))
+        self.assertIn('states:[OPEN,MERGED]', query)
+        self.assertIn('field:UPDATED_AT,direction:DESC', query)
+        self.assertIn('latestOpinionatedReviews(first:100,writersOnly:true)', query)
+        self.assertIn('latestOpinionatedReviews(first:100,writersOnly:true,after:$cursor)', ' '.join(opinions_request))
+        self.assertIn('cursor=opinions-2', opinions_request)
+        self.assertIn('after=prs-2', second_request)
+        self.assertIn('after=prs-3', third_request)
+
+    def test_summer_report_starts_at_five_pacific_and_spans_midnight(self):
+        for observed in ('2026-07-02T12:00:00Z', '2026-07-03T11:59:59Z'):
+            first = '2026-07-02T12:00:00Z'
+            pr = self.approval_pr(8, [self.approval_review('ada', first),
+                                      self.approval_review('earlier', '2026-07-02T11:59:59Z')], updatedAt=first)
+            page = self.github_page(dict(repository={'pullRequests': self.connection([pr])}))
+            with self.subTest(observed=observed), patch.object(queue, 'gh', return_value=page):
+                self.assertEqual(queue.report_approvals(queue.epoch(observed)),
+                                 {'8': {'merged': False, 'reviewers': {'ada': queue.epoch(first)}}})
+
+    def test_changes_after_observation_require_a_new_snapshot(self):
+        after = '2026-12-09T15:00:01Z'
+        review = self.approval_review('ada')
+        for pr in (self.approval_pr(1, [review], state='MERGED', mergedAt=after),
+                   self.approval_pr(1, [self.approval_review('ada', after)]),
+                   self.approval_pr(1, [], updatedAt=after, reviewDecision='CHANGES_REQUESTED')):
+            page = self.github_page(dict(repository={'pullRequests': self.connection([pr])}))
+            with self.subTest(pr=pr), patch.object(queue, 'gh', return_value=page), self.assertRaises(queue.SnapshotChanged):
+                queue.report_approvals(queue.epoch('2026-12-09T15:00:00Z'))
+
+    def test_collector_writes_credit_after_retry_and_checks_preview(self):
+        evidence = {'8': {'merged': False, 'reviewers': {'ada': 11}}}
+        base = dict(repository=queue.REPO, rows=[], open_numbers=[8], blocked_numbers=[8], waiting=[])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'snapshot.json'
+            with patch('sys.argv', ['collector', str(output)]), patch('builtins.print'), \
+                    patch.object(queue, 'collect', side_effect=[dict(base, observed=10), dict(base, observed=11)]), \
+                    patch.object(queue, 'report_approvals', side_effect=[queue.SnapshotChanged(), evidence]) as fetch:
+                queue.main()
+            self.assertEqual([call.args for call in fetch.call_args_list], [(10,), (11,)])
+            snapshot = json.loads(output.read_text())
+            self.assertEqual(snapshot, dict(base, approvals=evidence, observed=11, preview=True))
+            queue.verify_preview(snapshot, dict(base, approvals=evidence))
+            for mismatch in (base, dict(base, approvals={}), dict(base, approvals={'8': dict(merged=True, reviewers={'ada': 11})})):
+                with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, 'reviewer credit'):
+                    queue.verify_preview(snapshot, mismatch)
+            queue.verify_preview(base, base)
+
     def test_only_the_trusted_review_workflow_can_supply_a_run_by_id(self):
         when = '2026-12-02T18:55:39Z'
         run = dict(id=9, path=f'.github/workflows/{WORKFLOW}', head_branch='main',

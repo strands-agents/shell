@@ -9,9 +9,11 @@ mod curl;
 mod cut;
 mod date;
 mod dirname;
+mod du;
 mod echo;
 mod env;
 mod r#false;
+mod fold;
 mod grep;
 mod head;
 mod hostname;
@@ -35,16 +37,19 @@ mod seq;
 mod sha256sum;
 mod sleep;
 mod sort;
+mod stat;
 mod tac;
 mod tail;
 mod tee;
 mod touch;
 mod tr;
+mod tree;
 mod r#true;
 mod uname;
 mod uniq;
 mod wc;
 mod whoami;
+mod yes;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -96,9 +101,11 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "cut" => |os, args| Box::pin(cut::cmd_cut(os, args)),
             "date" => |os, args| Box::pin(date::cmd_date(os, args)),
             "dirname" => |os, args| Box::pin(dirname::cmd_dirname(os, args)),
+            "du" => |os, args| Box::pin(du::cmd_du(os, args)),
             "echo" => |os, args| Box::pin(echo::cmd_echo(os, args)),
             "env" => |os, args| Box::pin(env::cmd_env(os, args)),
             "false" => |os, args| Box::pin(r#false::cmd_false(os, args)),
+            "fold" => |os, args| Box::pin(fold::cmd_fold(os, args)),
             "grep" => |os, args| Box::pin(grep::cmd_grep(os, args)),
             "head" => |os, args| Box::pin(head::cmd_head(os, args)),
             "hostname" => |os, args| Box::pin(hostname::cmd_hostname(os, args)),
@@ -122,16 +129,19 @@ pub fn lookup(name: &str) -> Option<CommandFn> {
             "sha256sum" => |os, args| Box::pin(sha256sum::cmd_sha256sum(os, args)),
             "sleep" => |os, args| Box::pin(sleep::cmd_sleep(os, args)),
             "sort" => |os, args| Box::pin(sort::cmd_sort(os, args)),
+            "stat" => |os, args| Box::pin(stat::cmd_stat(os, args)),
             "tac" => |os, args| Box::pin(tac::cmd_tac(os, args)),
             "tail" => |os, args| Box::pin(tail::cmd_tail(os, args)),
             "tee" => |os, args| Box::pin(tee::cmd_tee(os, args)),
             "touch" => |os, args| Box::pin(touch::cmd_touch(os, args)),
             "tr" => |os, args| Box::pin(tr::cmd_tr(os, args)),
+            "tree" => |os, args| Box::pin(tree::cmd_tree(os, args)),
             "true" => |os, args| Box::pin(r#true::cmd_true(os, args)),
             "uname" => |os, args| Box::pin(uname::cmd_uname(os, args)),
             "uniq" => |os, args| Box::pin(uniq::cmd_uniq(os, args)),
             "wc" => |os, args| Box::pin(wc::cmd_wc(os, args)),
             "whoami" => |os, args| Box::pin(whoami::cmd_whoami(os, args)),
+            "yes" => |os, args| Box::pin(yes::cmd_yes(os, args)),
             _ => return None,
         };
         Some(func)

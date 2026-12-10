@@ -115,7 +115,7 @@ flowchart TB
             creds["Credentials: injected per-URL"]
             limits["Limits: timeout, output, fds"]
         end
-        engine["Shell engine: parser, 25 builtins, 46 commands, Lua 5.4"]
+        engine["Shell engine: parser, 25 builtins, 51 commands, Lua 5.4"]
     end
 ```
 
@@ -206,6 +206,12 @@ name = "my-tools"
 command = "/path/to/mcp-server"
 args = ["--stdio"]
 ```
+
+For `[[cred]]` entries with `kind = "query"`, set `param` to the parameter name.
+Supply the original key in `api_key` or in the environment variable named by
+`api_key_env`. Shell URL-encodes the name and value when it builds the request.
+For example, supply `demo/key` for a key containing a slash. If you previously
+encoded that slash as `%2F` in your configuration, change it back to `/`.
 
 ## MCP Server
 

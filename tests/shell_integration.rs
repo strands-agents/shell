@@ -1345,6 +1345,36 @@ fn redir_dup_output_target_before_redirect() {
 }
 
 #[test]
+fn redir_two_fds_on_one_file_keep_both_writes() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (cmd, expected) in [
+            ("echo o >> out 2>> out; cat out", "o\n"),
+            ("echo o > out 2> out; cat out", "o\n"),
+            (
+                "f(){ echo o; echo e >&2; }; f >> out 2>> out; cat out",
+                "o\ne\n",
+            ),
+            (
+                "f(){ echo o; echo e >&2; }; f > out 2>> out; cat out",
+                "o\ne\n",
+            ),
+            ("f(){ echo o; echo e >&2; }; f > out 2> out; cat out", "e\n"),
+            (
+                "echo keep > out; echo o >> out 2>> out; cat out",
+                "keep\no\n",
+            ),
+        ] {
+            let mut shell = Shell::builder().build().unwrap();
+            let out = shell.run(cmd).await;
+            assert_eq!(out.status, 0, "{cmd}: status");
+            assert_eq!(out.stdout, expected, "{cmd}: stdout");
+            assert_eq!(out.stderr, "", "{cmd}: stderr");
+        }
+    }));
+}
+
+#[test]
 fn redir_dup_input_target_before_redirect() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
@@ -5063,7 +5093,8 @@ fn ls_fixture(name: &str, files: &[(&str, u64, u64)]) -> TestDir {
         let path = dir.join(file);
         let f = std::fs::File::create(&path).unwrap();
         f.set_len(len).unwrap();
-        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))
             .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
@@ -5222,6 +5253,442 @@ expect!(
      printf xx > /tmp/lsrecursive/a/big; ls -RS /tmp/lsrecursive",
     "/tmp/lsrecursive:\na\nb\n\n/tmp/lsrecursive/a:\nbig\nsmall\n\n/tmp/lsrecursive/b:"
 );
+
+// ── du ──────────────────────────────────────────────────────────────
+
+/// A tree of 2003 bytes: `a/big` (2000), `a/b/y` (1), `f` (1) and `l`, a
+/// symlink to `f` (1).
+const DU_TREE: &str = "mkdir -p /tmp/du/a/b; printf '%2000s' x > /tmp/du/a/big; \
+                       printf x > /tmp/du/a/b/y; printf x > /tmp/du/f; ln -s f /tmp/du/l; cd /tmp";
+
+shell_test!(
+    du_prints_directory_totals_in_kilobytes,
+    &format!("{DU_TREE}; du du; du --apparent-size -k du/a/b"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\tdu/a/b\n2\tdu/a\n2\tdu\n1\tdu/a/b\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    du_all_lists_files_in_name_order,
+    &format!("{DU_TREE}; du -a du"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stdout,
+            "1\tdu/a/b/y\n1\tdu/a/b\n2\tdu/a/big\n2\tdu/a\n1\tdu/f\n1\tdu/l\n2\tdu\n"
+        );
+    }
+);
+shell_test!(
+    du_summarize_bytes_and_human_sizes,
+    &format!("{DU_TREE}; du -s du du/f; du -sb du; du -sh du; du --bytes du/a/b; du -h du/a/b/y"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stdout,
+            "2\tdu\n1\tdu/f\n2003\tdu\n2.0K\tdu\n1\tdu/a/b\n1\tdu/a/b/y\n"
+        );
+    }
+);
+shell_test!(
+    du_last_unit_option_wins,
+    &format!("{DU_TREE}; du -s -b -k du; du -s -h -b du; du -s -b -h du"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "2\tdu\n2003\tdu\n2.0K\tdu\n");
+    }
+);
+shell_test!(
+    du_total_and_max_depth,
+    &format!("{DU_TREE}; du -c du/a du/f; du -d 1 du; du -a --max-depth=1 du; du -d0 du"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stdout,
+            "1\tdu/a/b\n2\tdu/a\n1\tdu/f\n2\ttotal\n\
+             2\tdu/a\n2\tdu\n\
+             2\tdu/a\n1\tdu/f\n1\tdu/l\n2\tdu\n\
+             2\tdu\n"
+        );
+    }
+);
+shell_test!(
+    du_defaults_to_the_current_directory,
+    &format!("{DU_TREE}/du/a; du; du b/"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\t./b\n2\t.\n1\tb/\n");
+    }
+);
+shell_test!(
+    du_missing_file_fails_but_reports_the_rest,
+    &format!("{DU_TREE}; du -c /nope du/f"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\tdu/f\n1\ttotal\n");
+        assert_eq!(
+            out.stderr,
+            "du: cannot access '/nope': No such file or directory\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    du_rejects_conflicting_options,
+    "du -sa /tmp; echo $?; du -s -d 1 /tmp; echo $?; du -d x /tmp; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n1\n");
+        assert_eq!(
+            out.stderr,
+            "du: cannot both summarize and show all entries\n\
+             Try 'du --help' for more information.\n\
+             du: warning: summarizing conflicts with --max-depth=1\n\
+             Try 'du --help' for more information.\n\
+             du: invalid maximum depth 'x'\n\
+             Try 'du --help' for more information.\n"
+        );
+    }
+);
+shell_test!(
+    du_reports_unknown_options,
+    "du --foo; echo $?; du -x /tmp; du -d",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n");
+        assert!(
+            out.stderr.contains("du: invalid option '--foo'"),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("du: invalid option '-x'"),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("du: missing argument for option '-d'"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+shell_test!(
+    du_joins_children_under_trailing_slashes,
+    &format!("{DU_TREE}; du du/a//"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\tdu/a/b\n2\tdu/a/\n");
+    }
+);
+shell_test!(
+    du_follows_a_link_operand_with_a_trailing_slash,
+    &format!("{DU_TREE}; ln -s du/a al; du -b al al/ al/."),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stdout,
+            "4\tal\n1\tal/b\n2001\tal/\n1\tal/./b\n2001\tal/.\n"
+        );
+    }
+);
+
+// On a direct bind du counts a link to a directory as the link, like GNU.
+#[cfg(unix)]
+#[test]
+fn du_does_not_follow_directory_symlinks_on_a_direct_bind() {
+    let dir = ls_fixture("du_symlink", &[]);
+    std::fs::create_dir(dir.join("d")).unwrap();
+    std::os::unix::fs::symlink("..", dir.join("d/up")).unwrap();
+    let out = run_ls_fixture(&dir, "du -ab /fx");
+    assert!(out.stdout.contains("2\t/fx/d/up\n"), "{}", out.stdout);
+    assert!(!out.stdout.contains("/fx/d/up/"), "{}", out.stdout);
+}
+
+// A dangling link operand on a direct bind is counted as a link (#254).
+// GNU prints `7\tdang`.
+#[cfg(unix)]
+#[test]
+fn du_counts_a_dangling_link_operand_on_a_direct_bind() {
+    let dir = ls_fixture("du_dangling", &[]);
+    std::os::unix::fs::symlink("nowhere", dir.join("dang")).unwrap();
+    let out = run_ls_fixture(&dir, "du -b /fx/dang");
+    assert_eq!(out.stdout, "7\t/fx/dang\n");
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn du_human_sizes_on_a_direct_bind() {
+    let dir = ls_fixture("du_human", &[("a", 1536, LS_T0), ("b", 5_000_000, LS_T0)]);
+    let out = run_ls_fixture(&dir, "du -ah /fx/a /fx/b; du -sk /fx/b");
+    assert_eq!(out.stdout, "1.5K\t/fx/a\n4.8M\t/fx/b\n4883\t/fx/b\n");
+    assert_eq!(out.status, 0);
+}
+
+// ── stat ────────────────────────────────────────────────────────────
+
+#[cfg(unix)]
+#[test]
+fn stat_default_output() {
+    let dir = ls_fixture("stat_default", &[("f", 1536, LS_T0)]);
+    let out = run_ls_fixture(&dir, "stat /fx/f");
+    assert_eq!(
+        out.stdout,
+        "  File: /fx/f\n  Size: 1536      \tBlocks: 3          IO Block: 4096   regular file\n\
+         Device: 0h/0d\tInode: 0           Links: 1\n\
+         Access: (0644/-rw-r--r--)  Uid: ( 1000/    lash)   Gid: ( 1000/    lash)\n\
+         Access: 2020-01-01 00:00:00.000000000 +0000\n\
+         Modify: 2020-01-01 00:00:00.000000000 +0000\n\
+         Change: 2020-01-01 00:00:00.000000000 +0000\n Birth: -\n"
+    );
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_format_specifiers() {
+    let dir = ls_fixture("stat_format", &[("f", 1536, LS_T0), ("e", 0, LS_T0)]);
+    let out = run_ls_fixture(
+        &dir,
+        "stat -c '%n|%s|%F|%a|%A|%U|%G|%u|%g|%Y|%y|%X|%Z|%b|%B|%h|%o|%f|%w|%W|%q' /fx/f; \
+         stat --format='%F %5s|%-5s|%05s' /fx/e /fx/f",
+    );
+    assert_eq!(
+        out.stdout,
+        "/fx/f|1536|regular file|644|-rw-r--r--|lash|lash|1000|1000|1577836800|\
+         2020-01-01 00:00:00.000000000 +0000|1577836800|1577836800|3|512|1|4096|81a4|-|0|?\n\
+         regular empty file     0|0    |00000\n\
+         regular file  1536|1536 |01536\n"
+    );
+    assert_eq!(out.status, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_precision_and_alternate_form() {
+    let dir = ls_fixture("stat_precision", &[("f", 5, LS_T0)]);
+    let out = run_ls_fixture(
+        &dir,
+        "stat -c '%.3Y|%.Y|%.0Y|%.12X|%#a|%#.3a|%.3a|%.3n|%#f|%#t|%.6s|%-#8a|' /fx/f",
+    );
+    // GNU prints these for a file whose mtime has no fractional seconds.
+    assert_eq!(
+        out.stdout,
+        "1577836800.000|1577836800.000000000|1577836800|1577836800.000000000000|\
+         0644|0644|644|/fx|0x81a4|0|000005|0644    |\n"
+    );
+    let out = run_ls_fixture(
+        &dir,
+        "stat -c '%+s|% s|%+a|%+06s|% 06s|%+-5s|%+f|%+h|%+u|% b|%+Y' /fx/f",
+    );
+    assert_eq!(
+        out.stdout,
+        "+5| 5|644|+00005| 00005|+5   |81a4|1|1000|1|+1577836800\n"
+    );
+}
+
+shell_test!(
+    stat_format_ending_in_percent_keeps_the_newline,
+    "printf x > /tmp/spc; stat -c '100%' /tmp/spc /tmp/spc; stat -c '%s%' /tmp/spc",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "100%\n100%\n1%\n");
+        assert_eq!(out.status, 0);
+    }
+);
+
+shell_test!(
+    stat_rejects_a_cut_short_directive,
+    "printf x > /tmp/scd; stat -c '%5' /tmp/scd; echo $?; stat --printf '%-' /tmp/scd",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n");
+        assert_eq!(
+            out.stderr,
+            "stat: '%5': invalid directive\nstat: '%-': invalid directive\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+
+expect!(
+    stat_caps_a_huge_field_width,
+    "printf x > /tmp/shw; stat -c '%99999999999s' /tmp/shw | wc -c | tr -d ' '; \
+     stat -c '%-99999999999999999999999s|' /tmp/shw | wc -c | tr -d ' '",
+    "65536\n65537"
+);
+
+#[cfg(unix)]
+#[test]
+fn stat_terse() {
+    let dir = ls_fixture("stat_terse", &[("f", 1536, LS_T0)]);
+    let out = run_ls_fixture(&dir, "stat -t /fx/f");
+    assert_eq!(
+        out.stdout,
+        "/fx/f 1536 3 81a4 1000 1000 0 0 1 0 0 1577836800 1577836800 1577836800 0 4096\n"
+    );
+}
+
+expect!(
+    stat_directory_and_symlink,
+    "mkdir /tmp/sd; printf hello > /tmp/sd/f; ln -s f /tmp/sd/l; \
+     stat -c '%n %F %h %b' /tmp/sd /tmp/sd/l; stat -c %N /tmp/sd/l; stat /tmp/sd/l | head -1",
+    "/tmp/sd directory 2 0\n/tmp/sd/l symbolic link 1 0\n'/tmp/sd/l' -> 'f'\n  File: /tmp/sd/l -> f"
+);
+expect!(
+    stat_dereference_follows_links,
+    "printf hello > /tmp/sdf; ln -s sdf /tmp/sdl; stat -L -c '%n %F %s' /tmp/sdl; \
+     stat --dereference /tmp/sdl | head -1",
+    "/tmp/sdl regular file 5\n  File: /tmp/sdl"
+);
+expect!(
+    stat_quotes_names_like_gnu,
+    "cd /tmp; touch 'a b' \"it's\"; stat -c %N 'a b' \"it's\"",
+    "'a b'\n\"it's\""
+);
+expect!(
+    stat_character_device,
+    "stat /dev/null | sed -n 2p; stat /dev/null | grep -c 'Links: 1     Device type: 0,0$'",
+    "Size: 0         \tBlocks: 0          IO Block: 4096   character special file\n1"
+);
+
+shell_test!(
+    stat_printf_interprets_escapes_without_newline,
+    "printf hello > /tmp/sp; stat --printf '%s\\t\\101\\x42\\q|' /tmp/sp /tmp/sp",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "5\tABq|5\tABq|");
+        assert_eq!(
+            out.stderr,
+            "stat: warning: unrecognized escape '\\q'\n\
+             stat: warning: unrecognized escape '\\q'\n"
+        );
+        assert_eq!(out.status, 0);
+    }
+);
+
+shell_test!(
+    stat_missing_file_fails_but_reports_the_rest,
+    "printf x > /tmp/sm; stat -c %n /nope /tmp/sm",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "/tmp/sm\n");
+        assert_eq!(
+            out.stderr,
+            "stat: cannot stat '/nope': No such file or directory\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+
+shell_test!(
+    stat_missing_operand,
+    "stat",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(out.stderr.starts_with("stat: missing operand\n"));
+        assert_eq!(out.status, 1);
+    }
+);
+
+// ── tree ────────────────────────────────────────────────────────────
+
+/// `/tmp/tr` holds `B/c`, `Z.md`, `a.txt`, `.dot`, `src/lib/mod.rs`,
+/// `src/main.rs`, a link to a file, a link to a directory and a dangling link.
+const TREE_FIXTURE: &str = "mkdir -p /tmp/tr/src/lib /tmp/tr/B; cd /tmp/tr; \
+                            touch B/c Z.md a.txt .dot src/lib/mod.rs src/main.rs; \
+                            ln -s a.txt link; ln -s src dirlink; ln -s missing broken";
+
+fn tree_test(args: &str) -> strands_shell::Output {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run(&format!("{TREE_FIXTURE}; tree {args}")).await
+    }))
+}
+
+// Expected output is from tree 1.8, which pads the vertical bar with no-break
+// spaces in a UTF-8 locale.
+#[test]
+fn tree_default_output() {
+    let out = tree_test("");
+    assert_eq!(
+        out.stdout,
+        ".\n\
+         ├── B\n\
+         │\u{a0}\u{a0} └── c\n\
+         ├── Z.md\n\
+         ├── a.txt\n\
+         ├── broken -> missing\n\
+         ├── dirlink -> src\n\
+         ├── link -> a.txt\n\
+         └── src\n    \
+             ├── lib\n    \
+             │\u{a0}\u{a0} └── mod.rs\n    \
+             └── main.rs\n\
+         \n\
+         4 directories, 7 files\n"
+    );
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 0);
+}
+
+#[test]
+fn tree_all_and_dirs_only() {
+    let out = tree_test("-a -L 1");
+    assert!(out.stdout.starts_with(".\n├── .dot\n├── B\n"));
+    assert!(out.stdout.ends_with("\n3 directories, 5 files\n"));
+    let out = tree_test("-d");
+    assert_eq!(
+        out.stdout,
+        ".\n├── B\n├── dirlink -> src\n└── src\n    └── lib\n\n4 directories\n"
+    );
+}
+
+#[test]
+fn tree_level_ignore_full_path_and_noreport() {
+    let out = tree_test("-L 1 -I 'B|*.txt' -I 'Z*' src .");
+    assert_eq!(
+        out.stdout,
+        "src\n├── lib\n└── main.rs\n\
+         .\n├── broken -> missing\n├── dirlink -> src\n├── link -> a.txt\n└── src\n\
+         \n3 directories, 3 files\n"
+    );
+    let out = tree_test("-f --noreport src/");
+    assert_eq!(
+        out.stdout,
+        "src\n├── src/lib\n│\u{a0}\u{a0} └── src/lib/mod.rs\n└── src/main.rs\n"
+    );
+    let out = tree_test("-f -L 1 ./ | head -2; tree -f -L 1 / | head -2");
+    assert_eq!(out.stdout, ".\n├── ./B\n/\n├── /bin\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn tree_does_not_follow_symlinks_on_a_direct_bind() {
+    let dir = ls_fixture("tree_symlink", &[("f", 1, LS_T0)]);
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/main.rs"), "").unwrap();
+    std::os::unix::fs::symlink("src", dir.join("linkdir")).unwrap();
+    std::os::unix::fs::symlink(".", dir.join("loop")).unwrap();
+    std::os::unix::fs::symlink("nope", dir.join("dangling")).unwrap();
+    let out = run_ls_fixture(&dir, "tree /fx");
+    assert_eq!(
+        out.stdout,
+        "/fx\n\
+         ├── dangling -> nope\n\
+         ├── f\n\
+         ├── linkdir -> src\n\
+         ├── loop -> .\n\
+         └── src\n    \
+             └── main.rs\n\
+         \n3 directories, 3 files\n"
+    );
+}
+
+#[test]
+fn tree_reports_a_non_directory_and_bad_level() {
+    let out = tree_test("a.txt nope");
+    assert_eq!(
+        out.stdout,
+        "a.txt [error opening dir]\nnope [error opening dir]\n\n0 directories, 0 files\n"
+    );
+    assert_eq!(out.status, 0);
+    let out = tree_test("-L 0");
+    assert_eq!(out.stdout, "");
+    assert_eq!(out.stderr, "tree: Invalid level, must be greater than 0.\n");
+    assert_eq!(out.status, 1);
+}
 
 // ── tail coverage ───────────────────────────────────────────────────
 
@@ -11845,6 +12312,17 @@ expect_status!(
     1
 );
 expect_status!(rmdir_file, "echo x > /tmp/notdir && rmdir /tmp/notdir", 1);
+expect_output!(
+    rmdir_reports_each_failing_operand_and_removes_the_rest,
+    "mkdir blocked first last && printf data > blocked/file || exit 2; \
+     rmdir missing first blocked last; result=$?; \
+     [ ! -d first ] && [ ! -d last ] && [ -f blocked/file ] && echo checked; \
+     exit \"$result\"",
+    "checked\n",
+    "strands-shell: rmdir: missing: no such file or directory\n\
+     strands-shell: rmdir: directory not empty\n",
+    1
+);
 
 // ── VFS rename edge cases ───────────────────────────────────────────
 
@@ -15289,6 +15767,21 @@ fn head_bytes_in_a_substitution_leaves_the_rest_of_stdin() {
     }));
 }
 
+/// `command NAME ARGS` expands its arguments once, so a substitution reads stdin once (#364).
+#[test]
+fn command_expands_its_arguments_once() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(
+            r#"n=0; command echo $((n += 1)) "got: $(cat)""#,
+            b"l1\nl2\n",
+        )
+        .await;
+        assert_eq!(out.stdout, "1 got: l1\nl2\n", "stderr={}", out.stderr);
+        assert_eq!(out.status, 0);
+    }));
+}
+
 /// `exec < file` with no command replaces the shell's stdin for later commands.
 #[test]
 fn exec_without_a_command_replaces_stdin() {
@@ -15763,3 +16256,148 @@ expect_output!(
     "",
     0
 );
+
+// ── fold ────────────────────────────────────────────────────────────
+
+expect_output!(
+    fold_wraps_at_the_width,
+    "printf 'abcdefghij\\n' | fold -w 4",
+    "abcd\nefgh\nij\n",
+    "",
+    0
+);
+expect_output!(
+    fold_breaks_at_spaces,
+    "printf 'the quick brown fox jumps\\n' | fold -s -w 10",
+    "the quick \nbrown fox \njumps\n",
+    "",
+    0
+);
+expect_output!(
+    fold_counts_tab_stops_unless_counting_bytes,
+    "printf 'a\\tbcdefghijkl\\n' | fold -w 10; printf 'a\\tbcdefghijkl\\n' | fold -b -w 5",
+    "a\tbc\ndefghijkl\na\tbcd\nefghi\njkl\n",
+    "",
+    0
+);
+expect_output!(
+    fold_accepts_the_obsolete_width_option,
+    "printf 'abcdef\\n' | fold -2; printf 'a b c d e\\n' | fold -s5",
+    "ab\ncd\nef\na b \nc d e\n",
+    "",
+    0
+);
+expect_output!(
+    fold_counts_characters_not_bytes,
+    "printf '\\303\\251\\303\\251\\303\\251\\303\\251\\303\\251\\n' | fold -w 3",
+    "ééé\néé\n",
+    "",
+    0
+);
+expect_output!(
+    fold_keeps_an_unterminated_line_unterminated,
+    "printf 'abcdefgh' | fold -w 3",
+    "abc\ndef\ngh",
+    "",
+    0
+);
+shell_test!(
+    fold_rejects_a_zero_width,
+    "echo abc | fold -w 0",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    fold_reports_each_missing_file_and_continues,
+    "printf 'abc\\n' > /tmp/f1; fold -w 2 /tmp/nope /tmp/nope2 /tmp/f1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "ab\nc\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    fold_counts_display_width,
+    "printf '日本語日本語\\n' | fold -w 4; printf 'e\\314\\201e\\314\\201e\\n' | fold -w 2",
+    "日本\n語日\n本語\ne\u{301}e\u{301}\ne\n",
+    "",
+    0
+);
+expect_output!(
+    fold_bytes_keeps_characters_whole,
+    "printf 'a\\303\\251\\n' | fold -b -w 2",
+    "a\né\n",
+    "",
+    0
+);
+expect_output!(
+    fold_second_dash_reads_nothing,
+    "printf 'abc\\n' | fold -w 2 - -",
+    "ab\nc\n",
+    "",
+    0
+);
+
+// ── yes ─────────────────────────────────────────────────────────────
+
+expect_output!(
+    yes_stops_quietly_when_head_closes_the_pipe,
+    "yes | head -3",
+    "y\ny\ny\n",
+    "",
+    0
+);
+expect_output!(
+    yes_joins_its_arguments,
+    "yes ab cd | head -2; yes -- -n | head -1",
+    "ab cd\nab cd\n-n\n",
+    "",
+    0
+);
+expect_output!(
+    yes_ends_a_while_read_loop_that_breaks,
+    "yes go | while read l; do echo $l; break; done; echo done",
+    "go\ndone\n",
+    "",
+    0
+);
+expect_status!(yes_rejects_an_option, "yes -n", 1);
+
+#[test]
+fn yes_stops_at_the_deadline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let out = shell.run("yes > /dev/null").await;
+        assert_eq!(out.status, 1);
+        assert!(out.stderr.contains("timeout"), "stderr={:?}", out.stderr);
+    }));
+}
+
+#[test]
+fn yes_stops_at_the_output_limit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_max_output(100, "yes").await;
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stdout.len() <= 100,
+            "stdout has {} bytes",
+            out.stdout.len()
+        );
+        // A capture over the limit also ends; what it keeps is up to the shell.
+        let out = run_with_max_output(100, "x=$(yes); echo done").await;
+        assert!(out.stdout.ends_with("done\n"), "stdout={:?}", out.stdout);
+    }));
+}

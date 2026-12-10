@@ -425,24 +425,23 @@ impl Kernel for VfsKernel {
                 error_flag: Some(size_error.clone()),
             })?;
             let append = flags.append;
-            // Spawn a task to collect writes and flush to VFS
+            // Write each chunk at this fd's own offset, or at the end for append, so that
+            // several fds open on one file (`>> f 2>> f`) don't overwrite each other.
             let drain = tokio::task::spawn_local(async move {
                 let mut rx = rx;
-                let mut buf = if append {
-                    let v = vfs_ref.lock().await;
-                    v.read_file(ino).unwrap_or(&[]).to_vec()
-                } else {
-                    Vec::new()
-                };
+                let mut offset = 0;
                 while let Some(chunk) = rx.recv().await {
-                    if max_file_size > 0 && buf.len() + chunk.len() > max_file_size {
+                    let mut v = vfs_ref.lock().await;
+                    if append {
+                        offset = v.read_file(ino).map_or(0, <[u8]>::len);
+                    }
+                    if max_file_size > 0 && offset + chunk.len() > max_file_size {
                         size_error.store(true, std::sync::atomic::Ordering::Relaxed);
                         break;
                     }
-                    buf.extend_from_slice(&chunk);
+                    let _ = v.write_at(ino, offset, &chunk);
+                    offset += chunk.len();
                 }
-                let mut v = vfs_ref.lock().await;
-                let _ = v.write_file(ino, buf);
                 Ok(())
             });
             // Tracked so that a command can wait for the content, as for a host write. The drain
@@ -894,7 +893,9 @@ impl Kernel for VfsKernel {
                     if let Some(ref param) = cred.param {
                         return vec![(
                             "__query_param__".into(),
-                            format!("{}={}", param, cred.api_key),
+                            url::form_urlencoded::Serializer::new(String::new())
+                                .append_pair(param, &cred.api_key)
+                                .finish(),
                         )];
                     }
                 }
@@ -917,6 +918,11 @@ impl Kernel for VfsKernel {
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .danger_accept_invalid_certs(req.insecure);
+            if crate::http_credentials::preserve_response_encoding() {
+                // Preserve the server's Content-Encoding for curl's check, even if an
+                // embedding application enables reqwest's optional decoders.
+                builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();
+            }
             if !url_explicitly_allowed {
                 builder = builder.dns_resolver(std::sync::Arc::new(SafeResolver));
             }

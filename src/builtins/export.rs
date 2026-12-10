@@ -58,6 +58,9 @@ fn do_export(proc: &mut Process, args: &[String], readonly: bool) -> CommandResu
         } else {
             proc.set_exported(key, export);
         }
+        if export {
+            proc.keep_prefix_value(key);
+        }
     }
     Ok(0)
 }
