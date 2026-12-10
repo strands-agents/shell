@@ -541,6 +541,23 @@ pub fn builtin_find<'a>(
             );
             return Ok(1);
         }
+        // Like `rm -r /`, refuse to delete the root before touching anything.
+        if depth_first {
+            for start_path in &paths {
+                let st = io::lstat(os, start_path).await;
+                if st.is_dir
+                    && !st.is_symlink
+                    && io::canonicalize(os, start_path)
+                        .await
+                        .is_ok_and(|p| p == std::path::Path::new("/"))
+                {
+                    proc.err_msg(&format!(
+                        "find: '{start_path}': refusing to delete the root directory"
+                    ));
+                    return Ok(1);
+                }
+            }
+        }
         let mut failed = false;
         let mut w = io::stdout()?;
         let mut ew = io::stderr().ok();

@@ -2509,6 +2509,60 @@ fn find_delete_refuses_other_paths_ending_in_dot() {
 }
 
 #[test]
+fn find_delete_refuses_the_root_directory() {
+    // GNU find would empty the whole tree here; like `rm -r /`, refuse up
+    // front and delete nothing, not even under the other start paths.
+    for (cd, start) in [
+        ("/", "/"),
+        ("/", "//"),
+        ("/", "/tmp/.."),
+        ("/", "."),
+        ("/tmp", ".."),
+    ] {
+        let out = find_run(
+            "mkdir -p /tmp/fdroot && touch /tmp/fdroot/a",
+            &format!(
+                "cd {cd} && find /tmp/fdroot {start} -delete; echo st=$?; test -e /tmp/fdroot/a && echo kept"
+            ),
+        );
+        assert_eq!(out.stdout, "st=1\nkept\n", "{start}");
+        assert_eq!(
+            out.stderr.trim(),
+            format!("find: '{start}': refusing to delete the root directory"),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn find_delete_removes_symlinks_not_their_targets_on_a_direct_bind() {
+    let dir = TestDir::new("lsh_find_delete_links");
+    std::fs::create_dir_all(dir.join("t/sub")).unwrap();
+    std::fs::create_dir_all(dir.join("d")).unwrap();
+    std::fs::write(dir.join("t/f"), "x").unwrap();
+    std::fs::write(dir.join("t/sub/g"), "x").unwrap();
+    std::os::unix::fs::symlink("../t", dir.join("d/ldir")).unwrap();
+    std::os::unix::fs::symlink("../t/f", dir.join("d/lfile")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.join("d/dangling")).unwrap();
+    let (rt, local) = rt();
+    let out = rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/b")
+            .build()
+            .unwrap();
+        let typed = shell.run("find /b/d -type l -name 'l*' -delete").await;
+        assert_eq!(typed.status, 0, "{}", typed.stderr);
+        assert!(dir.join("d/dangling").symlink_metadata().is_ok());
+        assert!(dir.join("d/ldir").symlink_metadata().is_err());
+        shell.run("find /b/d -delete").await
+    }));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!dir.join("d").exists());
+    assert!(dir.join("t/f").exists());
+    assert!(dir.join("t/sub/g").exists());
+}
+
+#[test]
 fn find_delete_refuses_exec_each() {
     let out = find_run(
         "mkdir -p /tmp/fdc && touch /tmp/fdc/a",
