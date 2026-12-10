@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import builtins
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,6 +26,7 @@ __all__ = [
     "Bind",
     "Cred",
     "Limits",
+    "Network",
     "Output",
     "FileInfo",
     "ShellConfig",
@@ -103,6 +105,42 @@ class Limits:
     max_depth: int = 64
 
 
+_URL_ACCESS = ("deny", "public", "all")
+
+
+@dataclass(frozen=True)
+class Network:
+    """What ``curl`` may reach.
+
+    ``allowed_urls`` are URL prefixes granted whatever ``access`` says. ``access``
+    decides every other URL:
+
+    - ``"deny"``: refuse it. With no ``allowed_urls``, the shell has no
+      network access.
+    - ``"public"`` (default): allow public addresses; refuse private,
+      loopback, link-local and cloud metadata addresses.
+    - ``"all"``: allow every ``http://`` and ``https://`` URL with no address
+      checks. It takes no ``allowed_urls``, which would have no effect.
+    """
+
+    access: Literal["deny", "public", "all"] = "public"
+    allowed_urls: Sequence[str] = ()
+
+    def __post_init__(self) -> None:
+        if self.access not in _URL_ACCESS:
+            raise ValueError(
+                f'Network access must be "deny", "public" or "all", not {self.access!r}'
+            )
+        if isinstance(self.allowed_urls, str):
+            raise ValueError("Network allowed_urls must be a list of URL prefixes, not a string")
+        object.__setattr__(self, "allowed_urls", tuple(self.allowed_urls))
+        if self.access == "all" and self.allowed_urls:
+            raise ValueError(
+                'Network access "all" allows every URL; remove allowed_urls, '
+                'or use "public" or "deny"'
+            )
+
+
 # --------------------------------------------------------------------------- #
 # Read-only config snapshot (returned by ``Shell.config``)
 # --------------------------------------------------------------------------- #
@@ -171,7 +209,7 @@ class ShellConfig:
     binds: tuple[ConfigBind, ...]
     credentials: tuple[ConfigCred, ...]
     allowed_urls: tuple[str, ...]
-    default_url_access: Literal["deny", "public", "all"]
+    network: Network
     env: dict[str, str]
     umask: int
     timeout: float | None
@@ -202,7 +240,10 @@ def _snapshot_from_native(native_config: object) -> ShellConfig:
             for c in native_config.credentials
         ),
         allowed_urls=tuple(native_config.allowed_urls),
-        default_url_access=native_config.default_url_access,  # type: ignore[arg-type]
+        network=Network(
+            access=native_config.default_url_access,  # type: ignore[arg-type]
+            allowed_urls=tuple(native_config.allowed_urls),
+        ),
         env=dict(native_config.env),
         umask=native_config.umask,
         timeout=native_config.timeout,
@@ -279,7 +320,8 @@ class Shell:
 
     Constructed directly with config — no builder, no factory. Mounts and
     credentials go in as lists of :class:`Bind` / :class:`Cred`; resource caps
-    go in a single :class:`Limits` bundle; behavioral settings (``env``,
+    go in a single :class:`Limits` bundle; network access goes in a
+    :class:`Network`; behavioral settings (``env``,
     ``umask``, ``timeout``) are top-level keyword args.
 
     State (cwd, env, functions, open fds) persists across :meth:`run` calls.
@@ -293,7 +335,7 @@ class Shell:
         binds: list[Bind] | None = None,
         credentials: list[Cred] | None = None,
         allowed_urls: list[str] | None = None,
-        default_url_access: Literal["deny", "public", "all"] | None = None,
+        network: Network | None = None,
         env: dict[str, str] | None = None,
         umask: int | None = None,
         timeout: float | None = None,
@@ -326,10 +368,18 @@ class Shell:
             else:
                 builder.credential_from_env(c.url, c.env_var)
 
+        # `allowed_urls` is shorthand for Network(allowed_urls=...). Taking
+        # both would leave two lists and two ideas of the access level.
+        if network is not None and allowed_urls is not None:
+            raise ValueError(
+                "pass allowed_urls inside network=Network(...), not as a separate argument"
+            )
         for prefix in allowed_urls or []:
             builder.allow_url(prefix)
-        if default_url_access is not None:
-            builder.default_url_access(default_url_access)
+        if network is not None:
+            for prefix in network.allowed_urls:
+                builder.allow_url(prefix)
+            builder.default_url_access(network.access)
 
         for key, value in (env or {}).items():
             builder.env(key, value)

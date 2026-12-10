@@ -20,6 +20,8 @@ import {
   type ShellErrorCode,
   type ShellConfigSnapshot,
   type UrlAccess,
+  type NetworkConfig,
+  type NetworkInfo,
   type BindInfo,
   type CredInfo,
   type LimitsInfo,
@@ -44,8 +46,7 @@ async function usage(): Promise<void> {
   const config: ShellConfig = {
     binds: [bind, directBind],
     credentials: [cred, literalCred],
-    allowedUrls: ['https://api.example.com/'],
-    defaultUrlAccess: 'deny',
+    network: { access: 'deny', allowedUrls: ['https://api.example.com/'] },
     env: { PROJECT: 'demo' },
     umask: 0o022,
     timeout: 30,
@@ -90,9 +91,17 @@ async function usage(): Promise<void> {
   const _envVar: string | null = snapshot.credentials[0].envVar
   const _fromLiteral: boolean = snapshot.credentials[0].fromLiteral
   const _allowed: readonly string[] = snapshot.allowedUrls
-  const _access: UrlAccess = snapshot.defaultUrlAccess
-  // @ts-expect-error defaultUrlAccess accepts only 'deny' | 'public' | 'all'
-  const _badAccess: ShellConfig = { defaultUrlAccess: 'open' }
+  const _network: NetworkInfo = snapshot.network
+  const _access: UrlAccess = snapshot.network.access
+  const _networkUrls: readonly string[] = snapshot.network.allowedUrls
+  const _shorthand: ShellConfig = { allowedUrls: ['https://api.example.com/'] }
+  const _public: NetworkConfig = { allowedUrls: ['http://10.0.0.5:8080/'] }
+  const _all: NetworkConfig = { access: 'all' }
+  await Shell.create({ network: snapshot.network })
+  // @ts-expect-error access accepts only 'deny' | 'public' | 'all'
+  const _badAccess: NetworkConfig = { access: 'open' }
+  // @ts-expect-error 'all' takes no allowedUrls
+  const _allWithList: NetworkConfig = { access: 'all', allowedUrls: ['https://x/'] }
   const _snapshotEnv: Readonly<Record<string, string>> = snapshot.env
   const _umask: number = snapshot.umask
   const _timeout: number | null = snapshot.timeout

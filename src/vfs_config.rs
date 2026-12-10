@@ -83,11 +83,9 @@ pub struct VfsConfig {
     /// `allow_url` / the bindings' `allowed_urls`.
     #[serde(default)]
     pub allowed_urls: Vec<String>,
-    /// What `curl` may reach beyond `allowed_urls`. Mirrors the builder's
-    /// `default_url_access`. `None` when the file leaves it out, so the
-    /// builder's value stands.
+    /// The `[network]` table: what `curl` may reach.
     #[serde(default)]
-    pub default_url_access: Option<UrlAccess>,
+    pub network: Option<NetworkConfig>,
     /// Environment variables seeded into the shell. A TOML `[env]` table.
     /// Ordered (BTreeMap) so config application is deterministic.
     #[serde(default)]
@@ -108,7 +106,7 @@ impl Default for VfsConfig {
             mcp: Vec::new(),
             limits: None,
             allowed_urls: Vec::new(),
-            default_url_access: None,
+            network: None,
             env: std::collections::BTreeMap::new(),
         }
     }
@@ -183,6 +181,28 @@ impl CredKind {
     }
 }
 
+/// The TOML `[network]` table.
+///
+/// ```toml
+/// [network]
+/// access = "deny"
+/// allowed_urls = ["https://api.example.com/"]
+/// ```
+///
+/// `allowed_urls` here and the top-level `allowed_urls` both add to the same
+/// list.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// Mirrors the builder's `default_url_access`. `None` when the table
+    /// leaves it out, so the builder's value stands.
+    #[serde(default)]
+    pub access: Option<UrlAccess>,
+    /// URL prefixes `curl` may reach whatever `access` says.
+    #[serde(default)]
+    pub allowed_urls: Vec<String>,
+}
+
 /// What `curl` may reach beyond the URLs listed in `allowed_urls`.
 ///
 /// A URL that matches an `allowed_urls` entry is not subject to this
@@ -225,9 +245,7 @@ impl std::str::FromStr for UrlAccess {
             "all" => Ok(UrlAccess::All),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "default_url_access must be \"deny\", \"public\" or \"all\", not {other:?}"
-                ),
+                format!("network access must be \"deny\", \"public\" or \"all\", not {other:?}"),
             )),
         }
     }

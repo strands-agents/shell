@@ -74,8 +74,8 @@ class Shell {
     const {
       binds = [],
       credentials = [],
-      allowedUrls = [],
-      defaultUrlAccess,
+      allowedUrls,
+      network,
       env = {},
       umask,
       timeout,
@@ -120,11 +120,25 @@ class Shell {
       }
     }
 
-    for (const prefix of allowedUrls) {
+    // `allowedUrls` is shorthand for `network: { access: 'public', allowedUrls }`.
+    // Taking both would leave two lists and two ideas of the access level.
+    if (network !== undefined && allowedUrls !== undefined) {
+      throw new Error('pass allowedUrls inside network, not as a separate option')
+    }
+    for (const prefix of allowedUrls ?? []) {
       b.allowUrl(prefix)
     }
-    if (defaultUrlAccess !== undefined) {
-      b.defaultUrlAccess(defaultUrlAccess)
+    if (network !== undefined) {
+      const { access = 'public', allowedUrls: networkUrls = [] } = network
+      if (access === 'all' && networkUrls.length > 0) {
+        throw new Error(
+          'network access "all" allows every URL; remove allowedUrls, or use "public" or "deny"',
+        )
+      }
+      for (const prefix of networkUrls) {
+        b.allowUrl(prefix)
+      }
+      b.defaultUrlAccess(access)
     }
 
     for (const [key, value] of Object.entries(env)) {
@@ -198,7 +212,7 @@ class Shell {
 
   /**
    * A read-only snapshot of how this shell was configured. Resolves to an
-   * object reporting binds, credentials, allowedUrls, defaultUrlAccess, env, umask, timeout,
+   * object reporting binds, credentials, allowedUrls, network, env, umask, timeout,
    * and limits.
    *
    * Secret values are never included: each credential reports its `url`
@@ -228,7 +242,10 @@ class Shell {
         }),
       ),
       allowedUrls: c.allowedUrls,
-      defaultUrlAccess: c.defaultUrlAccess,
+      network: Object.freeze({
+        access: c.defaultUrlAccess,
+        allowedUrls: Object.freeze([...c.allowedUrls]),
+      }),
       env: c.env,
       umask: c.umask,
       timeout: c.timeout ?? null,

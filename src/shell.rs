@@ -1073,8 +1073,9 @@ impl ShellBuilder {
     ///
     /// Bind mounts, credentials, and `allowed_urls` from the file are
     /// appended to whatever is already configured on the builder. The umask
-    /// is overwritten. `default_url_access` is overwritten when the file sets
-    /// it. Resource caps under `[limits]` overwrite the
+    /// is overwritten. `[network] access` overwrites `default_url_access`
+    /// when the file sets it, and `[network] allowed_urls` is appended like the
+    /// top-level `allowed_urls`. Resource caps under `[limits]` overwrite the
     /// corresponding builder values (an omitted key keeps the builder
     /// default). Environment variables follow a "code wins" rule: a key set
     /// explicitly via [`env`](Self::env) takes precedence over the same key
@@ -1097,8 +1098,11 @@ impl ShellBuilder {
         self.mcp.extend(config.mcp);
         self.config.umask = config.umask;
         self.allowed_url_prefixes.extend(config.allowed_urls);
-        if let Some(access) = config.default_url_access {
-            self.default_url_access = access;
+        if let Some(network) = config.network {
+            self.allowed_url_prefixes.extend(network.allowed_urls);
+            if let Some(access) = network.access {
+                self.default_url_access = access;
+            }
         }
         // Env: an explicitly-passed `.env()` value always wins over the file,
         // regardless of whether `.env()` or `.config_file()` was called first
@@ -1172,7 +1176,7 @@ impl ShellBuilder {
         if self.default_url_access == UrlAccess::All && !self.allowed_url_prefixes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "default_url_access = \"all\" allows every URL; remove allowed_urls, or use \"public\" or \"deny\"",
+                "network access \"all\" allows every URL; remove allowed_urls, or use \"public\" or \"deny\"",
             ));
         }
 

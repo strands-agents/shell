@@ -11,6 +11,10 @@ use crate::vfs::{self, InodeData, LASH_GID, LASH_UID, Vfs};
 use crate::vfs_config::{CredKind, ResolvedCred, UrlAccess};
 
 /// A Kernel backed entirely by the in-memory VFS.
+///
+/// Build it with [`VfsKernel::new`] and set the public fields; new fields may
+/// be added in a minor release.
+#[non_exhaustive]
 pub struct VfsKernel {
     pub vfs: Arc<Mutex<Vfs>>,
     pub creds: Vec<ResolvedCred>,

@@ -2624,13 +2624,13 @@ fn all_with_allowed_urls_fails_to_build() {
 }
 
 #[test]
-fn default_url_access_via_toml_config() {
+fn network_access_via_toml_config() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
         let base = start_server().await;
         let dir = TestDir::new("lsh_curl_toml_url_access_test");
         let config_path = dir.join("access.toml");
-        std::fs::write(&config_path, "default_url_access = \"all\"\n").unwrap();
+        std::fs::write(&config_path, "[network]\naccess = \"all\"\n").unwrap();
 
         let mut shell = Shell::builder()
             .config_file(&config_path)
@@ -2644,7 +2644,7 @@ fn default_url_access_via_toml_config() {
 }
 
 #[test]
-fn toml_without_default_url_access_keeps_the_builder_value() {
+fn toml_without_network_access_keeps_the_builder_value() {
     let dir = TestDir::new("lsh_curl_toml_url_access_keep_test");
     let config_path = dir.join("keep.toml");
     std::fs::write(
@@ -2663,14 +2663,63 @@ fn toml_without_default_url_access_keeps_the_builder_value() {
 }
 
 #[test]
-fn toml_rejects_an_unknown_default_url_access() {
+fn toml_rejects_an_unknown_network_access() {
     let dir = TestDir::new("lsh_curl_toml_url_access_bad_test");
     let config_path = dir.join("bad.toml");
-    std::fs::write(&config_path, "default_url_access = \"open\"\n").unwrap();
+    std::fs::write(&config_path, "[network]\naccess = \"open\"\n").unwrap();
 
     let err = Shell::builder()
         .config_file(&config_path)
         .err()
         .expect("config_file should fail");
     assert!(err.to_string().contains("unknown variant"), "error: {err}");
+}
+
+#[test]
+fn toml_network_allowed_urls_add_to_the_top_level_list() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let old_style = start_server().await;
+        let table = start_server().await;
+        let unlisted = start_server().await;
+        let dir = TestDir::new("lsh_curl_toml_network_table_test");
+        let config_path = dir.join("network.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "allowed_urls = [\"{old_style}/\"]\n\n[network]\naccess = \"deny\"\nallowed_urls = [\"{table}/\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let mut shell = Shell::builder()
+            .config_file(&config_path)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(shell.config().default_url_access, UrlAccess::Deny);
+        assert_eq!(
+            shell.config().allowed_urls,
+            vec![format!("{old_style}/"), format!("{table}/")]
+        );
+        for base in [&old_style, &table] {
+            let out = shell.run(&format!("curl -sS {base}/hello")).await;
+            assert_eq!(out.stdout, "Hello, World!", "{base}: {}", out.stderr);
+        }
+        let out = shell.run(&format!("curl -sS {unlisted}/hello")).await;
+        assert!(out.stderr.contains("is not in allowed_urls"), "{}", out.stderr);
+    }));
+}
+
+#[test]
+fn toml_network_table_rejects_unknown_keys() {
+    let dir = TestDir::new("lsh_curl_toml_network_unknown_test");
+    let config_path = dir.join("bad.toml");
+    std::fs::write(&config_path, "[network]\nmode = \"deny\"\n").unwrap();
+
+    let err = Shell::builder()
+        .config_file(&config_path)
+        .err()
+        .expect("config_file should fail");
+    assert!(err.to_string().contains("unknown field"), "error: {err}");
 }
