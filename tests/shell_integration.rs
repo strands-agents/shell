@@ -2528,7 +2528,9 @@ fn find_delete_refuses_the_root_directory() {
         assert_eq!(out.stdout, "st=1\nkept\n", "{start}");
         assert_eq!(
             out.stderr.trim(),
-            format!("find: '{start}': refusing to delete the root directory"),
+            format!(
+                "find: '{start}': -delete from the root directory not supported; start from a subdirectory"
+            ),
         );
     }
 }

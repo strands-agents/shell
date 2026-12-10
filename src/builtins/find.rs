@@ -552,7 +552,7 @@ pub fn builtin_find<'a>(
                         .is_ok_and(|p| p == std::path::Path::new("/"))
                 {
                     proc.err_msg(&format!(
-                        "find: '{start_path}': refusing to delete the root directory"
+                        "find: '{start_path}': -delete from the root directory not supported; start from a subdirectory"
                     ));
                     return Ok(1);
                 }
