@@ -33,10 +33,23 @@ impl VfsKernel {
     /// filter the addresses its hostnames resolve to (`SafeResolver`).
     /// `all` never filters. Otherwise the filter is skipped only when the
     /// URL's literal host is blocked, which means an `allowed_urls` entry
-    /// granted it.
+    /// granted it. The host comes from the parsed URL, the one the client
+    /// connects to, so spellings such as `HTTP://` or `http:\\host` decide
+    /// the same way as `http://`.
     #[cfg(not(target_arch = "wasm32"))]
     fn filters_resolved_addresses(&self, url: &str) -> bool {
-        self.default_url_access != UrlAccess::All && check_url_safe(url).is_ok()
+        if self.default_url_access == UrlAccess::All {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return true;
+        };
+        match parsed.host() {
+            Some(url::Host::Ipv4(v4)) => !is_ip_blocked(std::net::IpAddr::V4(v4)),
+            Some(url::Host::Ipv6(v6)) => !is_ip_blocked(std::net::IpAddr::V6(v6)),
+            Some(url::Host::Domain(d)) => !is_blocked_name(d),
+            None => true,
+        }
     }
 
     /// Check that the user has write permission on the parent directory of `abs_path`.
@@ -877,6 +890,10 @@ impl Kernel for VfsKernel {
             }
         }
         match self.default_url_access {
+            UrlAccess::Deny if self.allowed_url_prefixes.is_empty() => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "access denied: network access is disabled",
+            )),
             UrlAccess::Deny => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -1622,6 +1639,13 @@ fn is_ip_blocked(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether a host name is refused by name alone (`localhost` and its
+/// subdomains), before any resolution.
+fn is_blocked_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name == "localhost" || name.ends_with(".localhost")
+}
+
 /// Check that a URL is `http://` or `https://` and has a host. This is the
 /// only check `UrlAccess::All` applies.
 fn check_url_scheme(url: &str) -> io::Result<()> {
@@ -1692,8 +1716,7 @@ pub fn check_url_safe(url: &str) -> io::Result<()> {
             }
         }
         Some(url::Host::Domain(d)) => {
-            let name = d.strip_suffix('.').unwrap_or(d);
-            if name == "localhost" || name.ends_with(".localhost") {
+            if is_blocked_name(d) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("access denied: {d}"),
@@ -2399,6 +2422,20 @@ mod url_access_tests {
         assert!(kernel(UrlAccess::Deny, &[url]).filters_resolved_addresses(url));
         assert!(kernel(UrlAccess::Public, &[]).filters_resolved_addresses(url));
         assert!(!kernel(UrlAccess::All, &[]).filters_resolved_addresses(url));
+        // The scheme's spelling doesn't change the decision.
+        let named = "http://api.example.com/";
+        for spelling in [
+            "HTTP://api.example.com/",
+            "Http://api.example.com/",
+            "http:\\\\api.example.com/",
+            "http:api.example.com/",
+            "http:/api.example.com/",
+        ] {
+            assert!(
+                kernel(UrlAccess::Deny, &[named]).filters_resolved_addresses(spelling),
+                "{spelling}"
+            );
+        }
         // An allowlisted IP literal that the guard would block skips it in
         // every mode, as before.
         let private = "http://10.0.0.5/";
@@ -2407,8 +2444,16 @@ mod url_access_tests {
     }
 
     #[test]
-    fn deny_names_the_url_without_its_query() {
+    fn deny_with_no_allowed_urls_says_the_network_is_off() {
         let err = kernel(UrlAccess::Deny, &[])
+            .check_url("https://example.com/x?api_key=secret")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "access denied: network access is disabled");
+    }
+
+    #[test]
+    fn deny_names_the_url_without_its_query() {
+        let err = kernel(UrlAccess::Deny, &["https://api.example.com/"])
             .check_url("https://example.com/x?api_key=secret")
             .unwrap_err();
         assert_eq!(

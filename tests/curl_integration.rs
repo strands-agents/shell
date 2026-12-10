@@ -2493,7 +2493,7 @@ fn curl_deny_refuses_unlisted_urls_before_resolving_them() {
             let out = shell.run(&format!("curl -sS '{url}'")).await;
             assert_eq!(out.status, 1, "{url}: {}", out.stderr);
             assert!(
-                out.stderr.contains("is not in allowed_urls"),
+                out.stderr.contains("network access is disabled"),
                 "{url}: {}",
                 out.stderr
             );
@@ -2566,7 +2566,7 @@ fn curl_deny_applies_to_curl_run_from_lua() {
             .await;
         assert!(!out.stdout.contains("Hello, World!"), "{}", out.stdout);
         assert!(
-            out.stdout.contains("is not in allowed_urls"),
+            out.stdout.contains("network access is disabled"),
             "{}",
             out.stdout
         );

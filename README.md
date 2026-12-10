@@ -162,7 +162,7 @@ shell = strands_shell.Shell(
 )
 ```
 
-`"all"` together with `allowed_urls` is an error, because the list would have no effect. Under `"deny"` and `"public"`, an `allowed_urls` entry whose host is a name still has the addresses it resolves to checked, so a name that resolves to a private address is refused. Grant an internal endpoint by its IP address, for example `http://10.0.0.5:8080/`.
+`"all"` together with `allowed_urls` is an error, because the list would have no effect. Under `"deny"` and `"public"`, an `allowed_urls` entry whose host is a name (other than `localhost`) still has the addresses it resolves to checked, so a name that resolves to a private address is refused. Grant an internal endpoint by its IP address, for example `http://10.0.0.5:8080/`.
 
 ### Inspecting configuration
 
@@ -209,7 +209,7 @@ seeing the secret itself.
 
 ### TOML
 
-You can load all of this from a config file instead:
+You can load all of this from a config file instead. Put top-level keys such as `default_url_access` above the first `[table]`, or TOML reads them as part of that table:
 
 ```toml
 default_url_access = "deny"

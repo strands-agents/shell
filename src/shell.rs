@@ -1172,7 +1172,7 @@ impl ShellBuilder {
         if self.default_url_access == UrlAccess::All && !self.allowed_url_prefixes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "default_url_access = \"all\" allows every URL; remove allowed_urls or use \"public\"",
+                "default_url_access = \"all\" allows every URL; remove allowed_urls, or use \"public\" or \"deny\"",
             ));
         }
 

@@ -105,7 +105,7 @@ def test_default_url_access_argument_wins_over_config_file(host_dir):
 def test_default_url_access_deny_refuses_curl():
     out = Shell(default_url_access="deny").run("curl -sS https://example.com/")
     assert out.status == 1
-    assert "is not in allowed_urls" in out.stderr
+    assert "network access is disabled" in out.stderr
 
 
 def test_config_reports_overridden_limits():

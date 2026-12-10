@@ -173,5 +173,5 @@ test("defaultUrlAccess 'deny' refuses curl", async () => {
   const shell = await Shell.create({ defaultUrlAccess: 'deny' })
   const out = await shell.run('curl -sS https://example.com/')
   assert.equal(out.status, 1)
-  assert.match(out.stderr, /is not in allowed_urls/)
+  assert.match(out.stderr, /network access is disabled/)
 })
