@@ -991,7 +991,12 @@ impl<'a> ArithParser<'a> {
     /// Resolve a variable name to its integer value.
     fn var_val(&self, name: &str) -> i64 {
         resolve_var(self.proc, name)
-            .and_then(|v| v.parse().ok())
+            // Like bash, accept blanks and newlines around the number.
+            .and_then(|v| {
+                v.trim_matches(|c| matches!(c, ' ' | '\t' | '\n'))
+                    .parse()
+                    .ok()
+            })
             .unwrap_or(0)
     }
 
