@@ -88,10 +88,10 @@ async fn cmd_date(os: &dyn Kernel, args: &[String]) -> CommandResult {
         Some(s) => {
             let (secs, nanos) =
                 parse_date(&s, now).ok_or_else(|| format!("invalid date '{}'", s))?;
-            // Only `@SECONDS` gets this far out of range; GNU names the number.
+            // Only `@SECONDS` gets this far out of range. Like GNU, the
+            // message names the floored whole seconds.
             if !in_range(secs) {
-                let n = s.trim().trim_start_matches('@').trim_start();
-                return Err(format!("time '{}' is out of range", n).into());
+                return Err(format!("time '{secs}' is out of range").into());
             }
             (secs, nanos)
         }
@@ -170,7 +170,7 @@ pub(super) fn format_date(fmt: &str, ts: i64, nanos: u32) -> String {
             'b' => out.push_str(month_name),
             'B' => out.push_str(month_full_names[(month - 1) as usize]),
             'c' => out.push_str(&format!(
-                "{} {} {:2} {:02}:{:02}:{:02} UTC {}",
+                "{} {} {:2} {:02}:{:02}:{:02} UTC {:04}",
                 wday_name, month_name, day, hour, min, sec, year
             )),
             'd' => out.push_str(&format!("{:02}", day)),
