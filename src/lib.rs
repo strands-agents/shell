@@ -170,4 +170,4 @@ pub use shell::{
     BindInfo, CredInfo, FileInfo, FileOpErrorKind, LimitsInfo, Output, Shell, ShellBuilder,
     ShellConfig,
 };
-pub use vfs_config::CredKind;
+pub use vfs_config::{CredKind, UrlAccess};

@@ -83,6 +83,9 @@ pub struct VfsConfig {
     /// `allow_url` / the bindings' `allowed_urls`.
     #[serde(default)]
     pub allowed_urls: Vec<String>,
+    /// The `[network]` table: what `curl` may reach.
+    #[serde(default)]
+    pub network: Option<NetworkConfig>,
     /// Environment variables seeded into the shell. A TOML `[env]` table.
     /// Ordered (BTreeMap) so config application is deterministic.
     #[serde(default)]
@@ -103,6 +106,7 @@ impl Default for VfsConfig {
             mcp: Vec::new(),
             limits: None,
             allowed_urls: Vec::new(),
+            network: None,
             env: std::collections::BTreeMap::new(),
         }
     }
@@ -173,6 +177,76 @@ impl CredKind {
         match self {
             CredKind::Bearer => "bearer",
             CredKind::Query => "query",
+        }
+    }
+}
+
+/// The TOML `[network]` table.
+///
+/// ```toml
+/// [network]
+/// access = "deny"
+/// allowed_urls = ["https://api.example.com/"]
+/// ```
+///
+/// `allowed_urls` here and the top-level `allowed_urls` both add to the same
+/// list.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// Mirrors the builder's `default_url_access`. `None` when the table
+    /// leaves it out, so the builder's value stands.
+    #[serde(default)]
+    pub access: Option<UrlAccess>,
+    /// URL prefixes `curl` may reach whatever `access` says.
+    #[serde(default)]
+    pub allowed_urls: Vec<String>,
+}
+
+/// What `curl` may reach beyond the URLs listed in `allowed_urls`.
+///
+/// A URL that matches an `allowed_urls` entry is not subject to this
+/// setting; it decides every other URL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum UrlAccess {
+    /// Refuse every URL not in `allowed_urls`. With an empty list, the shell
+    /// has no network access.
+    Deny,
+    /// Allow public addresses and refuse private, loopback, link-local and
+    /// cloud metadata addresses (the SSRF guard).
+    #[default]
+    Public,
+    /// Allow every `http://` and `https://` URL with no address checks. The
+    /// embedder is responsible for network isolation.
+    All,
+}
+
+impl UrlAccess {
+    /// The lowercase string the TOML / bindings use for this setting
+    /// (`"deny"`, `"public"` or `"all"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UrlAccess::Deny => "deny",
+            UrlAccess::Public => "public",
+            UrlAccess::All => "all",
+        }
+    }
+}
+
+impl std::str::FromStr for UrlAccess {
+    type Err = io::Error;
+
+    fn from_str(s: &str) -> io::Result<Self> {
+        match s {
+            "deny" => Ok(UrlAccess::Deny),
+            "public" => Ok(UrlAccess::Public),
+            "all" => Ok(UrlAccess::All),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("network access must be \"deny\", \"public\" or \"all\", not {other:?}"),
+            )),
         }
     }
 }

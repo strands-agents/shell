@@ -8,13 +8,19 @@ use tokio::sync::Mutex;
 
 use crate::os::*;
 use crate::vfs::{self, InodeData, LASH_GID, LASH_UID, Vfs};
-use crate::vfs_config::{CredKind, ResolvedCred};
+use crate::vfs_config::{CredKind, ResolvedCred, UrlAccess};
 
 /// A Kernel backed entirely by the in-memory VFS.
+///
+/// Build it with [`VfsKernel::new`] and set the public fields; new fields may
+/// be added in a minor release.
+#[non_exhaustive]
 pub struct VfsKernel {
     pub vfs: Arc<Mutex<Vfs>>,
     pub creds: Vec<ResolvedCred>,
     pub allowed_url_prefixes: Vec<String>,
+    /// What `curl` may reach beyond `allowed_url_prefixes`.
+    pub default_url_access: UrlAccess,
 }
 
 impl VfsKernel {
@@ -23,6 +29,30 @@ impl VfsKernel {
             vfs: Arc::new(Mutex::new(vfs)),
             creds,
             allowed_url_prefixes: Vec::new(),
+            default_url_access: UrlAccess::default(),
+        }
+    }
+
+    /// Whether a request to `url`, which already passed `check_url`, should
+    /// filter the addresses its hostnames resolve to (`SafeResolver`).
+    /// `all` never filters. Otherwise the filter is skipped only when the
+    /// URL's literal host is blocked, which means an `allowed_urls` entry
+    /// granted it. The host comes from the parsed URL, the one the client
+    /// connects to, so spellings such as `HTTP://` or `http:\\host` decide
+    /// the same way as `http://`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn filters_resolved_addresses(&self, url: &str) -> bool {
+        if self.default_url_access == UrlAccess::All {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return true;
+        };
+        match parsed.host() {
+            Some(url::Host::Ipv4(v4)) => !is_ip_blocked(std::net::IpAddr::V4(v4)),
+            Some(url::Host::Ipv6(v6)) => !is_ip_blocked(std::net::IpAddr::V6(v6)),
+            Some(url::Host::Domain(d)) => !is_blocked_name(d),
+            None => true,
         }
     }
 
@@ -863,7 +893,21 @@ impl Kernel for VfsKernel {
                 }
             }
         }
-        check_url_safe(url)
+        match self.default_url_access {
+            UrlAccess::Deny if self.allowed_url_prefixes.is_empty() => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "access denied: network access is disabled",
+            )),
+            UrlAccess::Deny => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "access denied: {} is not in allowed_urls",
+                    without_query(url)
+                ),
+            )),
+            UrlAccess::Public => check_url_safe(url),
+            UrlAccess::All => check_url_scheme(url),
+        }
     }
 
     fn resolve_credential(&self, url: &str, method: &str) -> Vec<(String, String)> {
@@ -911,10 +955,7 @@ impl Kernel for VfsKernel {
             self.check_url(&req.url)?;
             check_host_header(&req)?;
 
-            // 2. Determine if URL is explicitly allowed (for SafeResolver decision)
-            let url_explicitly_allowed = check_url_safe(&req.url).is_err();
-
-            // 3. Build reqwest client
+            // 2. Build reqwest client
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .danger_accept_invalid_certs(req.insecure);
@@ -923,7 +964,7 @@ impl Kernel for VfsKernel {
                 // embedding application enables reqwest's optional decoders.
                 builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();
             }
-            if !url_explicitly_allowed {
+            if self.filters_resolved_addresses(&req.url) {
                 builder = builder.dns_resolver(std::sync::Arc::new(SafeResolver));
             }
             let client = builder
@@ -1602,6 +1643,37 @@ fn is_ip_blocked(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether a host name is refused by name alone (`localhost` and its
+/// subdomains), before any resolution.
+fn is_blocked_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// Check that a URL is `http://` or `https://` and has a host. This is the
+/// only check `UrlAccess::All` applies.
+fn check_url_scheme(url: &str) -> io::Result<()> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "access denied: unsupported scheme in {}",
+                without_query(url)
+            ),
+        ));
+    }
+    match url::Url::parse(url) {
+        Ok(parsed) if parsed.host().is_some() => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "access denied: cannot parse host from {}",
+                without_query(url)
+            ),
+        )),
+    }
+}
+
 /// Check a URL for blocked schemes, hostnames, and IP literals.
 /// Does NOT resolve DNS — use `SafeResolver` on the reqwest client for
 /// connect-time DNS filtering.
@@ -1648,8 +1720,7 @@ pub fn check_url_safe(url: &str) -> io::Result<()> {
             }
         }
         Some(url::Host::Domain(d)) => {
-            let name = d.strip_suffix('.').unwrap_or(d);
-            if name == "localhost" || name.ends_with(".localhost") {
+            if is_blocked_name(d) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("access denied: {d}"),
@@ -2301,5 +2372,107 @@ mod resolve_host_tests {
         assert_eq!(host(&f, "/mnt/deep"), None);
         assert_eq!(host(&f, "/mnt/deep/x/y"), None);
         assert_eq!(host(&f, "/absent/ws/real.txt"), None);
+    }
+}
+
+#[cfg(test)]
+mod url_access_tests {
+    use super::{Vfs, VfsKernel};
+    use crate::os::Kernel;
+    use crate::vfs_config::UrlAccess;
+
+    fn kernel(access: UrlAccess, allowed: &[&str]) -> VfsKernel {
+        let mut kernel = VfsKernel::new(Vfs::new(), Vec::new());
+        kernel.default_url_access = access;
+        kernel.allowed_url_prefixes = allowed.iter().map(|s| s.to_string()).collect();
+        kernel
+    }
+
+    #[test]
+    fn each_mode_decides_unlisted_urls() {
+        // `deny` and `public` get one allowlisted prefix; `all` must have none.
+        let listed = ["http://10.0.0.5:8080/"];
+        // (url, deny, public, all)
+        let cases = [
+            ("http://10.0.0.5:8080/api", true, true, true),
+            ("http://10.0.0.6/", false, false, true),
+            (
+                "http://169.254.169.254/latest/meta-data/",
+                false,
+                false,
+                true,
+            ),
+            ("http://[::1]/", false, false, true),
+            ("http://localhost/", false, false, true),
+            ("https://example.com/", false, true, true),
+            ("ftp://example.com/", false, false, false),
+            ("file:///etc/passwd", false, false, false),
+        ];
+        for (url, deny, public, all) in cases {
+            for (access, allowed, expected) in [
+                (UrlAccess::Deny, &listed[..], deny),
+                (UrlAccess::Public, &listed[..], public),
+                (UrlAccess::All, &[][..], all),
+            ] {
+                let got = kernel(access, allowed).check_url(url).is_ok();
+                assert_eq!(got, expected, "{url} under {access:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_all_skips_the_resolver_for_a_public_hostname() {
+        let url = "https://example.com/";
+        assert!(kernel(UrlAccess::Deny, &[url]).filters_resolved_addresses(url));
+        assert!(kernel(UrlAccess::Public, &[]).filters_resolved_addresses(url));
+        assert!(!kernel(UrlAccess::All, &[]).filters_resolved_addresses(url));
+        // The scheme's spelling doesn't change the decision.
+        let named = "http://api.example.com/";
+        for spelling in [
+            "HTTP://api.example.com/",
+            "Http://api.example.com/",
+            "http:\\\\api.example.com/",
+            "http:api.example.com/",
+            "http:/api.example.com/",
+        ] {
+            assert!(
+                kernel(UrlAccess::Deny, &[named]).filters_resolved_addresses(spelling),
+                "{spelling}"
+            );
+        }
+        // An allowlisted IP literal that the guard would block skips it in
+        // every mode, as before.
+        let private = "http://10.0.0.5/";
+        assert!(!kernel(UrlAccess::Deny, &[private]).filters_resolved_addresses(private));
+        assert!(!kernel(UrlAccess::Public, &[private]).filters_resolved_addresses(private));
+    }
+
+    #[test]
+    fn deny_with_no_allowed_urls_says_the_network_is_off() {
+        let err = kernel(UrlAccess::Deny, &[])
+            .check_url("https://example.com/x?api_key=secret")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "access denied: network access is disabled");
+    }
+
+    #[test]
+    fn deny_names_the_url_without_its_query() {
+        let err = kernel(UrlAccess::Deny, &["https://api.example.com/"])
+            .check_url("https://example.com/x?api_key=secret")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "access denied: https://example.com/x is not in allowed_urls"
+        );
+    }
+
+    #[test]
+    fn parses_only_the_three_names() {
+        for access in [UrlAccess::Deny, UrlAccess::Public, UrlAccess::All] {
+            assert_eq!(access.as_str().parse::<UrlAccess>().unwrap(), access);
+        }
+        for bad in ["off", "open", "guarded", "Deny", ""] {
+            assert!(bad.parse::<UrlAccess>().is_err(), "{bad}");
+        }
     }
 }

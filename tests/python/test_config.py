@@ -14,7 +14,7 @@ import tempfile
 import pytest
 
 import strands_shell
-from strands_shell import Bind, Cred, Limits, Shell
+from strands_shell import Bind, Cred, Limits, Network, Shell
 
 
 @pytest.fixture
@@ -31,6 +31,7 @@ def test_default_shell_reports_default_config():
     assert cfg.binds == ()
     assert cfg.credentials == ()
     assert cfg.allowed_urls == ()
+    assert cfg.network == Network(access="public")
     assert cfg.env == {}
     assert cfg.umask == 0o022
     # The builder defaults to a 30s per-command timeout, and the snapshot
@@ -74,6 +75,83 @@ def test_config_reports_allowed_urls_env_umask_timeout():
     assert cfg.env == {"PROJECT": "demo", "STAGE": "prod"}
     assert cfg.umask == 0o027
     assert cfg.timeout == 12.5
+
+
+def test_config_reports_network():
+    cfg = Shell(network=Network(access="deny", allowed_urls=["https://api.example.com/"])).config
+    assert cfg.network == Network(access="deny", allowed_urls=("https://api.example.com/",))
+    assert cfg.allowed_urls == ("https://api.example.com/",)
+
+
+def test_config_network_can_build_another_shell():
+    first = Shell(network=Network(access="deny", allowed_urls=["https://api.example.com/"]))
+    assert Shell(network=first.config.network).config.network == first.config.network
+
+
+def test_allowed_urls_argument_is_public_plus_the_list():
+    cfg = Shell(allowed_urls=["https://api.example.com/"]).config
+    assert cfg.network == Network(access="public", allowed_urls=("https://api.example.com/",))
+
+
+def test_network_rejects_unknown_access():
+    with pytest.raises(ValueError, match="Network access"):
+        Network(access="open")  # type: ignore[arg-type]
+
+
+def test_network_all_rejects_allowed_urls():
+    with pytest.raises(ValueError, match="remove allowed_urls"):
+        Network(access="all", allowed_urls=["https://api.example.com/"])
+
+
+def test_network_rejects_a_bare_string_list():
+    with pytest.raises(ValueError, match="not a string"):
+        Network(access="deny", allowed_urls="https://api.example.com/")
+
+
+def test_network_and_allowed_urls_together_are_rejected():
+    with pytest.raises(ValueError, match="not as a separate argument"):
+        Shell(network=Network(access="deny"), allowed_urls=["https://api.example.com/"])
+
+
+def test_all_with_allowed_urls_from_a_config_file_is_rejected(host_dir):
+    config_path = os.path.join(host_dir, "shell.toml")
+    with open(config_path, "w") as f:
+        f.write('allowed_urls = ["https://api.example.com/"]\n')
+    with pytest.raises(RuntimeError, match="remove allowed_urls"):
+        Shell(config_file=config_path, network=Network(access="all"))
+
+
+def test_network_argument_wins_over_config_file(host_dir):
+    config_path = os.path.join(host_dir, "shell.toml")
+    with open(config_path, "w") as f:
+        f.write('[network]\naccess = "deny"\n')
+    assert Shell(config_file=config_path).config.network.access == "deny"
+    assert Shell(config_file=config_path, network=Network(access="all")).config.network.access == "all"
+
+
+def test_network_without_access_keeps_the_config_files_level(host_dir):
+    config_path = os.path.join(host_dir, "shell.toml")
+    with open(config_path, "w") as f:
+        f.write('[network]\naccess = "deny"\nallowed_urls = ["https://a.example/"]\n')
+    shell = Shell(config_file=config_path, network=Network(allowed_urls=["https://b.example/"]))
+    assert shell.config.network == Network(
+        access="deny", allowed_urls=("https://a.example/", "https://b.example/")
+    )
+    out = shell.run("curl -sS https://example.com/")
+    assert out.status == 1
+    assert "is not in allowed_urls" in out.stderr
+    assert Shell(config_file=config_path, network=Network()).config.network.access == "deny"
+
+
+def test_network_must_be_a_network_object():
+    with pytest.raises(TypeError, match="strands_shell.Network"):
+        Shell(network="deny")  # type: ignore[arg-type]
+
+
+def test_network_deny_refuses_curl():
+    out = Shell(network=Network(access="deny")).run("curl -sS https://example.com/")
+    assert out.status == 1
+    assert "network access is disabled" in out.stderr
 
 
 def test_config_reports_overridden_limits():

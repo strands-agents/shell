@@ -19,7 +19,7 @@ use crate::exec;
 use crate::mcp_client::{McpConfigEntry, NamedMcpClient};
 use crate::os::{Kernel, OpenFlags, Process, Tasks};
 use crate::vfs_config::{
-    BindEntry, BindMode, CredEntry, CredKind, VfsConfig, build_vfs, resolve_creds,
+    BindEntry, BindMode, CredEntry, CredKind, UrlAccess, VfsConfig, build_vfs, resolve_creds,
 };
 use crate::vfs_kernel::VfsKernel;
 
@@ -94,8 +94,11 @@ pub struct ShellConfig {
     /// Credential injection rules, in declaration order. Secret values are
     /// never included — see [`CredInfo`].
     pub credentials: Vec<CredInfo>,
-    /// SSRF allowlist: URL prefixes `curl` may reach, in declaration order.
+    /// URL prefixes `curl` may reach whatever `default_url_access` says, in
+    /// declaration order.
     pub allowed_urls: Vec<String>,
+    /// What `curl` may reach beyond `allowed_urls`.
+    pub default_url_access: UrlAccess,
     /// Environment variables seeded into the shell, in declaration order.
     pub env: Vec<(String, String)>,
     /// File-creation umask.
@@ -200,6 +203,7 @@ impl Default for ShellConfig {
             binds: Vec::new(),
             credentials: Vec::new(),
             allowed_urls: Vec::new(),
+            default_url_access: UrlAccess::default(),
             env: Vec::new(),
             umask: 0o022,
             timeout_secs: None,
@@ -778,6 +782,7 @@ pub struct ShellBuilder {
     max_inodes: usize,
     timeout: Option<Duration>,
     allowed_url_prefixes: Vec<String>,
+    default_url_access: UrlAccess,
 }
 
 impl Default for ShellBuilder {
@@ -798,6 +803,7 @@ impl Default for ShellBuilder {
             max_inodes: 10_000,
             timeout: Some(std::time::Duration::from_secs(30)),
             allowed_url_prefixes: Vec::new(),
+            default_url_access: UrlAccess::default(),
         }
     }
 }
@@ -1034,10 +1040,32 @@ impl ShellBuilder {
         self
     }
 
-    /// Allow curl requests to URLs matching the given prefix, bypassing
-    /// the default SSRF protections. Useful for testing with local servers.
+    /// Allow curl requests to URLs matching the given prefix, whatever
+    /// [`default_url_access`](Self::default_url_access) says. Under the
+    /// default [`UrlAccess::Public`] this bypasses the SSRF protections for
+    /// the prefix, which is how an internal endpoint is granted.
+    ///
+    /// Under `Public` and `Deny`, a prefix whose host is a name rather than an
+    /// IP address still has its resolved addresses filtered, so a name that
+    /// resolves to a private address is refused. Grant an internal endpoint
+    /// by IP address.
     pub fn allow_url(mut self, prefix: impl Into<String>) -> Self {
         self.allowed_url_prefixes.push(prefix.into());
+        self
+    }
+
+    /// Set what curl may reach beyond the URLs passed to
+    /// [`allow_url`](Self::allow_url). The default is [`UrlAccess::Public`].
+    ///
+    /// - [`UrlAccess::Deny`] refuses everything else. With no `allow_url`
+    ///   entries the shell has no network access.
+    /// - [`UrlAccess::Public`] allows public addresses and refuses private,
+    ///   loopback, link-local and cloud metadata addresses.
+    /// - [`UrlAccess::All`] allows every `http://` and `https://` URL with no
+    ///   address checks. [`build`](Self::build) rejects it together with
+    ///   `allow_url` entries, which would have no effect.
+    pub fn default_url_access(mut self, access: UrlAccess) -> Self {
+        self.default_url_access = access;
         self
     }
 
@@ -1045,7 +1073,9 @@ impl ShellBuilder {
     ///
     /// Bind mounts, credentials, and `allowed_urls` from the file are
     /// appended to whatever is already configured on the builder. The umask
-    /// is overwritten. Resource caps under `[limits]` overwrite the
+    /// is overwritten. `[network] access` overwrites `default_url_access`
+    /// when the file sets it, and `[network] allowed_urls` is appended like the
+    /// top-level `allowed_urls`. Resource caps under `[limits]` overwrite the
     /// corresponding builder values (an omitted key keeps the builder
     /// default). Environment variables follow a "code wins" rule: a key set
     /// explicitly via [`env`](Self::env) takes precedence over the same key
@@ -1068,6 +1098,12 @@ impl ShellBuilder {
         self.mcp.extend(config.mcp);
         self.config.umask = config.umask;
         self.allowed_url_prefixes.extend(config.allowed_urls);
+        if let Some(network) = config.network {
+            self.allowed_url_prefixes.extend(network.allowed_urls);
+            if let Some(access) = network.access {
+                self.default_url_access = access;
+            }
+        }
         // Env: an explicitly-passed `.env()` value always wins over the file,
         // regardless of whether `.env()` or `.config_file()` was called first
         // (matches the "code wins" rule for umask/timeout). Only take a TOML
@@ -1128,11 +1164,19 @@ impl ShellBuilder {
     /// - The configured timeout is zero (a zero timeout would expire every
     ///   command immediately; there is no "unlimited" sentinel — simply omit
     ///   the timeout for no limit)
+    /// - `default_url_access` is [`UrlAccess::All`] and `allowed_urls` is not
+    ///   empty (the list would have no effect)
     pub fn build(self) -> io::Result<Shell> {
         if self.timeout == Some(Duration::ZERO) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "timeout must be greater than zero (omit it for no timeout)",
+            ));
+        }
+        if self.default_url_access == UrlAccess::All && !self.allowed_url_prefixes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "network access \"all\" allows every URL; remove allowed_urls, or use \"public\" or \"deny\"",
             ));
         }
 
@@ -1165,6 +1209,7 @@ impl ShellBuilder {
                 })
                 .collect(),
             allowed_urls: self.allowed_url_prefixes.clone(),
+            default_url_access: self.default_url_access,
             env: self.env.clone(),
             umask: self.config.umask,
             timeout_secs: self.timeout.map(|d| d.as_secs_f64()),
@@ -1188,6 +1233,7 @@ impl ShellBuilder {
             vfs: std::sync::Arc::new(tokio::sync::Mutex::new(vfs)),
             creds: resolved_creds,
             allowed_url_prefixes: self.allowed_url_prefixes,
+            default_url_access: self.default_url_access,
         });
         let mut proc = kernel.new_process();
         let background_jobs = proc.own_background_jobs();
