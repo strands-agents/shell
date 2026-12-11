@@ -3352,7 +3352,10 @@ expect!(
 /// The quoted names in each `"name" | "name" =>` arm of `fn_name`'s match in `path`.
 fn match_arm_names(path: &str, fn_name: &str) -> Vec<String> {
     let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
-    let text = std::fs::read_to_string(&full).unwrap();
+    // A Windows checkout may have CRLF line endings.
+    let text = std::fs::read_to_string(&full)
+        .unwrap()
+        .replace("\r\n", "\n");
     let body = &text[text.find(&format!("fn {fn_name}(")).unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
     body.split('"')
