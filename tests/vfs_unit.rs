@@ -475,6 +475,52 @@ fn max_file_size_append() {
     vfs.append_file(ino, &[0u8; 2]).unwrap(); // exactly at limit
 }
 
+#[test]
+fn write_at_overwrites_middle() {
+    let mut vfs = Vfs::new();
+    vfs.mkdir("/tmp", 0o755, ROOT_UID, ROOT_GID).unwrap();
+    let ino = vfs
+        .create_file("/tmp/f", 0o644, LASH_UID, LASH_GID)
+        .unwrap();
+    vfs.write_file(ino, b"hello world".to_vec()).unwrap();
+    vfs.write_at(ino, 2, b"XY").unwrap();
+    assert_eq!(vfs.read_file(ino).unwrap(), b"heXYo world");
+}
+
+#[test]
+fn write_at_zero_fills_gap() {
+    let mut vfs = Vfs::new();
+    vfs.mkdir("/tmp", 0o755, ROOT_UID, ROOT_GID).unwrap();
+    let ino = vfs
+        .create_file("/tmp/f", 0o644, LASH_UID, LASH_GID)
+        .unwrap();
+    vfs.write_file(ino, b"ab".to_vec()).unwrap();
+    vfs.write_at(ino, 5, b"cd").unwrap();
+    assert_eq!(vfs.read_file(ino).unwrap(), b"ab\0\0\0cd");
+}
+
+#[test]
+fn write_at_on_dir_fails() {
+    let mut vfs = Vfs::new();
+    vfs.mkdir("/tmp", 0o755, ROOT_UID, ROOT_GID).unwrap();
+    let ino = vfs.resolve("/tmp", true).unwrap();
+    assert!(vfs.write_at(ino, 0, b"x").is_err());
+}
+
+#[test]
+fn max_file_size_write_at() {
+    let mut vfs = Vfs::new();
+    vfs.max_file_size = 10;
+    vfs.mkdir("/tmp", 0o755, ROOT_UID, ROOT_GID).unwrap();
+    let ino = vfs
+        .create_file("/tmp/f", 0o644, LASH_UID, LASH_GID)
+        .unwrap();
+    assert!(vfs.write_at(ino, 8, &[1u8; 3]).is_err());
+    assert_eq!(vfs.read_file(ino).unwrap(), b"");
+    vfs.write_at(ino, 8, &[1u8; 2]).unwrap(); // exactly at limit
+    assert_eq!(vfs.read_file(ino).unwrap(), b"\0\0\0\0\0\0\0\0\x01\x01");
+}
+
 // ── max_inodes ──────────────────────────────────────────────────────
 
 #[test]
@@ -526,6 +572,33 @@ fn failed_symlinks_preserve_inode_budget() {
         vfs.create_file("/over_limit", 0o644, LASH_UID, LASH_GID)
             .is_err()
     );
+}
+
+#[test]
+fn rejected_creates_leave_no_inode() {
+    let mut vfs = Vfs::new();
+    vfs.create_file("/f", 0o644, LASH_UID, LASH_GID).unwrap();
+    let before = vfs.inodes.len();
+    let kind = |r: std::io::Result<Ino>| r.unwrap_err().kind();
+    assert_eq!(
+        kind(vfs.mkdir("/f", 0o755, LASH_UID, LASH_GID)),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        kind(vfs.create_file("/f", 0o644, LASH_UID, LASH_GID)),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        kind(vfs.mknod(
+            "/f",
+            InodeData::CharDevice(1, 1),
+            0o020666,
+            LASH_UID,
+            LASH_GID
+        )),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(vfs.inodes.len(), before);
 }
 
 #[test]
@@ -875,6 +948,19 @@ fn normalize_trailing_slash() {
 #[test]
 fn normalize_dotdot_past_root() {
     assert_eq!(normalize("/../../a"), "/a");
+}
+
+// ── absolute ────────────────────────────────────────────────────────
+
+#[test]
+fn absolute_against_cwd() {
+    let cwd = std::path::Path::new("/home/lash");
+    assert_eq!(absolute(cwd, "a/../b").unwrap(), "/home/lash/b");
+    assert_eq!(absolute(cwd, "/tmp/./x").unwrap(), "/tmp/x");
+    assert_eq!(
+        absolute(cwd, "").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
 }
 
 // ── create_dev_nodes ────────────────────────────────────────────────
