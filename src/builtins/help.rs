@@ -57,7 +57,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         names: &["echo"],
         synopsis: "echo [-neE] [ARG...]",
-        description: "Write the ARGs separated by spaces, then a newline.\n  -n  omit the trailing newline\n  -e  interpret backslash escapes (the default)\n  -E  do not interpret backslash escapes",
+        description: "Write the ARGs separated by spaces, then a newline.\n  -n  omit the trailing newline\n  -e  also interpret \\x, \\u, \\U, \\e, and \\E; the other escapes are on by default\n  -E  do not interpret backslash escapes",
     },
     Topic {
         names: &["eval"],
@@ -76,8 +76,8 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         names: &["export"],
-        synopsis: "export NAME[=VALUE]...",
-        description: "Mark each NAME for export to commands, optionally assigning VALUE.",
+        synopsis: "export [-n] NAME[=VALUE]...",
+        description: "Mark each NAME for export to commands, optionally assigning VALUE.\n  -n  remove the export mark from each NAME instead",
     },
     Topic {
         names: &["false"],
@@ -87,7 +87,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         names: &["find"],
         synopsis: "find [PATH...] [EXPRESSION]",
-        description: "Search the directory trees under each PATH (default .) for files matching EXPRESSION.\nTests: -name, -iname, -path, -type, -size, -empty, -mtime, -mmin, -newer,\n-maxdepth, -mindepth. Operators: -not, -a, -o. Actions: -print, -print0, -exec.",
+        description: "Search the directory trees under each PATH (default .) for files matching EXPRESSION.\nTests: -name, -iname, -path, -type, -size, -empty, -mtime, -mmin, -newer,\n-wholename, -maxdepth, -mindepth. Operators: -not, -a, -o. Actions: -print, -print0, -delete, -exec.",
     },
     Topic {
         names: &["getopts"],
@@ -126,8 +126,8 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         names: &["read"],
-        synopsis: "read [-r] [-p PROMPT] [NAME...]",
-        description: "Read a line from stdin and split it into the NAMEs (default REPLY).\n  -r         accepted for compatibility; backslashes are always kept\n  -p PROMPT  write PROMPT to stderr first",
+        synopsis: "read [-r] [-p PROMPT] [-d DELIM] [NAME...]",
+        description: "Read a line from stdin and split it into the NAMEs (default REPLY).\n  -r         accepted for compatibility; backslashes are always kept\n  -p PROMPT  write PROMPT to stderr first\n  -d DELIM   read up to the first character of DELIM instead of a newline",
     },
     Topic {
         names: &["readonly"],
@@ -198,6 +198,11 @@ const TOPICS: &[Topic] = &[
         names: &["wait"],
         synopsis: "wait",
         description: "Wait for every background job to finish and exit with the last one's status.",
+    },
+    Topic {
+        names: &["which"],
+        synopsis: "which [-a] NAME...",
+        description: "Print where each command NAME is found, as `command -v` does, ignoring functions.\nA builtin or registered command prints its bare name.\n  -a  also print every further match in PATH",
     },
     Topic {
         names: &["xargs"],
