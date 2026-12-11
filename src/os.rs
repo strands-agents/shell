@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -206,6 +208,18 @@ impl FdKind {
 
 const OUTPUT_LIMIT_MESSAGE: &str = "strands-shell: output size limit exceeded\n";
 
+/// The variables one command's prefix assignments replaced, as in `local_scopes`.
+#[derive(Default)]
+struct PrefixScope {
+    saved: HashMap<String, (Option<String>, bool)>,
+    /// Whether the command is a function call rather than a builtin.
+    function: bool,
+    /// For a function call, the names `export` kept, which its callers keep too.
+    kept: Vec<String>,
+    /// How many local scopes existed when the prefix assignment started.
+    locals: usize,
+}
+
 /// Per-process state. Each shell/subshell gets its own.
 pub struct Process {
     /// Virtual PID (not the real OS PID).
@@ -245,6 +259,8 @@ pub struct Process {
     /// Each entry maps variable names to their previous value (None = was unset)
     /// and whether they were exported.
     local_scopes: Vec<HashMap<String, (Option<String>, bool)>>,
+    /// The prefix assignments of each running command, innermost last.
+    prefix_scopes: Vec<PrefixScope>,
     fds: HashMap<Fd, FdKind>,
     /// Fds that read input fed from outside the shell, which can stay open.
     outside_fds: std::collections::HashSet<Fd>,
@@ -299,6 +315,60 @@ pub struct Process {
     pub(crate) background_owner: std::sync::Weak<TaskList>,
     /// Set in a background job, whose pipeline stages abort with it.
     pub(crate) in_background_job: bool,
+    /// The generator behind `$RANDOM`, packed by [`RandomGen::pack`] so `$RANDOM` can expand
+    /// through a shared reference.
+    random: AtomicU64,
+}
+
+/// The generator behind `$RANDOM`, which gives bash's sequence for a given seed.
+#[derive(Clone, Copy)]
+struct RandomGen {
+    seed: u32,
+    /// The value last returned, which the next one never repeats.
+    last: u32,
+}
+
+impl RandomGen {
+    fn seeded(seed: u32) -> Self {
+        Self { seed, last: 0 }
+    }
+
+    fn pack(self) -> u64 {
+        u64::from(self.last) << 32 | u64::from(self.seed)
+    }
+
+    fn unpack(packed: u64) -> Self {
+        Self {
+            seed: packed as u32,
+            last: (packed >> 32) as u32,
+        }
+    }
+
+    /// A generator seeded from the clock and the host's hash keys, so unrelated shells differ.
+    fn fresh() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self::seeded(RandomState::new().hash_one(nanos) as u32)
+    }
+
+    /// The next value, from 0 to 32767: bash's Park-Miller step, folded to 15 bits.
+    fn next(&mut self) -> u32 {
+        loop {
+            let last = if self.seed == 0 { 123459876 } else { self.seed };
+            let (h, l) = (i64::from(last / 127773), i64::from(last % 127773));
+            let mut t = 16807 * l - 2836 * h;
+            if t < 0 {
+                t += 0x7fff_ffff;
+            }
+            self.seed = t as u32;
+            let value = ((self.seed >> 16) ^ (self.seed & 0xffff)) & 0x7fff;
+            if value != self.last {
+                self.last = value;
+                return value;
+            }
+        }
+    }
 }
 
 /// A task that writes a host file after the last writer of its channel closes.
@@ -438,6 +508,7 @@ impl Process {
             last_bg_pid: None,
             bg_jobs: Vec::new(),
             local_scopes: Vec::new(),
+            prefix_scopes: Vec::new(),
             fds: HashMap::new(),
             outside_fds: std::collections::HashSet::new(),
             next_fd: 3,
@@ -465,6 +536,7 @@ impl Process {
             host_writes: Default::default(),
             background_owner: std::sync::Weak::new(),
             in_background_job: false,
+            random: AtomicU64::new(RandomGen::fresh().pack()),
         }
     }
 
@@ -492,6 +564,7 @@ impl Process {
             last_bg_pid: None,
             bg_jobs: Vec::new(),
             local_scopes: Vec::new(),
+            prefix_scopes: Vec::new(),
             fds: HashMap::new(),
             outside_fds: std::collections::HashSet::new(),
             next_fd: 3,
@@ -519,6 +592,7 @@ impl Process {
             host_writes: Default::default(),
             background_owner: std::sync::Weak::new(),
             in_background_job: false,
+            random: AtomicU64::new(RandomGen::fresh().pack()),
         }
     }
 
@@ -606,6 +680,7 @@ impl Process {
             last_bg_pid: None,
             bg_jobs: Vec::new(),
             local_scopes: Vec::new(),
+            prefix_scopes: Vec::new(),
             fds: HashMap::new(),
             outside_fds: std::collections::HashSet::new(),
             next_fd: 3,
@@ -633,6 +708,8 @@ impl Process {
             host_writes: self.host_writes.clone(),
             background_owner: self.background_owner.clone(),
             in_background_job: self.in_background_job,
+            // A subshell draws its own values, as in bash, rather than repeating its parent's.
+            random: AtomicU64::new(RandomGen::fresh().pack()),
         }
     }
 
@@ -907,8 +984,37 @@ impl Process {
             self.err_msg(&format!("strands-shell: {key}: readonly variable"));
             return false;
         }
+        if key == "RANDOM" {
+            self.seed_random(&value.into());
+            return true;
+        }
         Arc::make_mut(&mut self.env).insert(key, value.into());
         true
+    }
+
+    /// Like [`Self::set_env`], but `RANDOM` is stored as a plain value instead of
+    /// seeding the generator, as for a builtin's prefix assignment.
+    pub(crate) fn set_plain_env(&mut self, key: &str, value: &str) -> bool {
+        if self.readonly_vars.contains(key) {
+            self.err_msg(&format!("strands-shell: {key}: readonly variable"));
+            return false;
+        }
+        Arc::make_mut(&mut self.env).insert(key.to_string(), value.to_string());
+        true
+    }
+
+    /// The next value of `$RANDOM`, from 0 to 32767.
+    pub(crate) fn next_random(&self) -> u32 {
+        let mut random = RandomGen::unpack(self.random.load(Ordering::Relaxed));
+        let value = random.next();
+        self.random.store(random.pack(), Ordering::Relaxed);
+        value
+    }
+
+    /// Seed `$RANDOM` from an assigned value, where anything but an integer seeds 0.
+    fn seed_random(&mut self, value: &str) {
+        let seed = value.trim().parse::<i64>().unwrap_or(0);
+        *self.random.get_mut() = RandomGen::seeded(seed as u32).pack();
     }
 
     /// Remove an environment variable and its export. Returns false if readonly.
@@ -995,6 +1101,61 @@ impl Process {
     /// Look up an environment variable.
     pub fn get_env(&self, key: &str) -> Option<&str> {
         self.env.get(key).map(|s| s.as_str())
+    }
+
+    /// Apply a command's prefix assignments, exported, until [`Self::pop_prefix_scope`].
+    pub(crate) fn push_prefix_scope(&mut self, env: &[(String, String)], function: bool) {
+        let mut saved = HashMap::new();
+        for (key, value) in env {
+            let prev = (self.get_env(key).map(str::to_string), self.is_exported(key));
+            // A plain set, so `RANDOM=` passes through instead of reseeding the shell.
+            if self.set_plain_env(key, value) {
+                self.set_exported(key, true);
+                saved.entry(key.clone()).or_insert(prev);
+            }
+        }
+        let locals = self.local_scopes.len();
+        self.prefix_scopes.push(PrefixScope {
+            saved,
+            function,
+            kept: Vec::new(),
+            locals,
+        });
+    }
+
+    /// Put back the variables the innermost prefix assignments replaced, except readonly ones.
+    pub(crate) fn pop_prefix_scope(&mut self) {
+        let scope = self.prefix_scopes.pop().unwrap_or_default();
+        for (key, (value, exported)) in scope.saved {
+            if self.readonly_vars.contains(&key) {
+                continue;
+            }
+            match value {
+                Some(value) => self.set_plain_env(&key, &value),
+                None => self.unset_env(&key),
+            };
+            self.set_exported(&key, exported);
+        }
+        for key in scope.kept {
+            self.keep_prefix_value(&key);
+        }
+    }
+
+    /// Keep `key`'s current value when the innermost prefix assignment to it ends, as bash
+    /// does once `export` names it. `readonly` names are skipped in `pop_prefix_scope` instead.
+    pub(crate) fn keep_prefix_value(&mut self, key: &str) {
+        let mut scopes = self.prefix_scopes.iter_mut().rev();
+        if let Some(scope) = scopes.find(|s| s.saved.contains_key(key)) {
+            // A local declared during the call shadows its prefix value.
+            let inner = &self.local_scopes[scope.locals.min(self.local_scopes.len())..];
+            if scope.function && inner.iter().any(|s| s.contains_key(key)) {
+                return;
+            }
+            scope.saved.remove(key);
+            if scope.function {
+                scope.kept.push(key.to_string());
+            }
+        }
     }
 
     /// Push a new local variable scope (called when entering a function).

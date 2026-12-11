@@ -10,7 +10,7 @@ mod hash;
 mod local;
 pub mod lua;
 mod lua_pattern;
-mod printf;
+pub(crate) mod printf;
 mod pwd;
 mod read;
 mod set;
@@ -27,6 +27,8 @@ mod xargs;
 
 use crate::commands::CommandResult;
 use crate::os::{Kernel, Process};
+
+pub(crate) use find::glob_match;
 
 /// Builtin function signature: operates directly on the shell process.
 pub type BuiltinFn =

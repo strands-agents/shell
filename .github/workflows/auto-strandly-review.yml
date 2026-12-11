@@ -89,7 +89,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write
     outputs:
       current: ${{ steps.target.outputs.current }}
     steps:
@@ -107,6 +107,32 @@ jobs:
             core.setOutput('head-repo', pr.head.repo.full_name);
             core.setOutput('head-ref', pr.head.ref);
             core.setOutput('current', 'true');
+      - name: Read the risk criteria from the workflow commit
+        if: steps.target.outputs.current == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/strands/pr-risk.md
+          sparse-checkout-cone-mode: false
+      - name: Prepare the review instructions
+        if: steps.target.outputs.current == 'true'
+        id: prompt
+        uses: actions/github-script@v9
+        env:
+          REVIEW_INSTRUCTIONS: >-
+            Read CONTRIBUTING.md from the trusted target branch. Follow the reviewer’s
+            evidence-based guidance: inspect the diff as source, cite affected lines,
+            explain the impact, and distinguish observed behavior from assumptions.
+            Submit findings for the requested commit only while the PR is open and current.
+            Start the summary comment with the line **Assessment**: VERDICT (reviewed at `SHA`),
+            where VERDICT is Approve, Request Changes or Comment and SHA is the full
+            commit ID you reviewed. The review queue reads that line.
+        with:
+          script: |
+            const fs = require('node:fs');
+            const rubric = fs.readFileSync('.github/strands/pr-risk.md', 'utf8');
+            core.setOutput('suffix', `${process.env.REVIEW_INSTRUCTIONS}\n\n${rubric}`);
       - name: Prepare the review
         if: steps.target.outputs.current == 'true'
         uses: strands-agents/devtools/strands-command/actions/strands-input-parser@49a05764a8d3e55c4bb29694b454e8b0091f35aa
@@ -116,11 +142,7 @@ jobs:
           head_sha: ${{ inputs.head_sha }}
           head_repo: ${{ steps.target.outputs.head-repo }}
           head_ref: ${{ steps.target.outputs.head-ref }}
-          system_prompt_suffix: >-
-            Read CONTRIBUTING.md from the trusted target branch. Follow the reviewer’s
-            evidence-based guidance: inspect the diff as source, cite affected lines,
-            explain the impact, and distinguish observed behavior from assumptions.
-            Submit findings for the requested commit only while the PR is open and current.
+          system_prompt_suffix: ${{ steps.prompt.outputs.suffix }}
 
   review:
     needs: prepare-review
@@ -182,3 +204,62 @@ jobs:
             } catch (error) {
               if (error.status !== 404) throw error;
             }
+
+  clear-old-risk:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pr-risk-${{ github.event.pull_request.number }}
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/strands/pr-risk.cjs
+            scripts/review_publication.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/github-script@v9
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        with:
+          script: |
+            const syncRisk = require('./.github/strands/pr-risk.cjs');
+            await syncRisk({ github, repo: context.repo, number: process.env.PR_NUMBER });
+
+  publish-risk:
+    needs: [prepare-review, review, publish]
+    if: needs.prepare-review.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pr-risk-${{ inputs.pull_number }}
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/strands/pr-risk.cjs
+            scripts/review_publication.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/github-script@v9
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pull_number }}
+        with:
+          script: |
+            const syncRisk = require('./.github/strands/pr-risk.cjs');
+            await syncRisk({ github, repo: context.repo, number: process.env.PR_NUMBER });

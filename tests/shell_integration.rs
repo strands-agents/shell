@@ -724,6 +724,44 @@ fn state_persists_across_runs() {
 }
 
 #[test]
+fn random_seed_persists_across_runs() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("RANDOM=42").await;
+        let out = shell.run("echo $RANDOM $RANDOM").await;
+        assert_eq!(out.stdout.trim(), "17772 26794");
+    }));
+}
+
+#[test]
+fn random_changes_between_expansions() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("for i in 1 2 3 4 5 6 7 8; do echo $RANDOM; done")
+            .await;
+        let values: std::collections::HashSet<&str> = out.stdout.lines().collect();
+        assert!(values.len() > 1, "{}", out.stdout);
+    }));
+}
+
+#[test]
+fn random_in_subshell_differs_from_parent() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("RANDOM=42; echo $(echo $RANDOM $RANDOM $RANDOM); echo $RANDOM $RANDOM $RANDOM")
+            .await;
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        assert_eq!(lines[1], "17772 26794 1435");
+        assert_ne!(lines[0], lines[1]);
+    }));
+}
+
+#[test]
 fn cd_persists_across_runs() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
@@ -1301,6 +1339,36 @@ fn redir_dup_output_target_before_redirect() {
             let out = shell.run(cmd).await;
             assert_eq!(out.status, 0, "{cmd}: status");
             assert_eq!(out.stdout, "hi\n", "{cmd}: stdout");
+            assert_eq!(out.stderr, "", "{cmd}: stderr");
+        }
+    }));
+}
+
+#[test]
+fn redir_two_fds_on_one_file_keep_both_writes() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (cmd, expected) in [
+            ("echo o >> out 2>> out; cat out", "o\n"),
+            ("echo o > out 2> out; cat out", "o\n"),
+            (
+                "f(){ echo o; echo e >&2; }; f >> out 2>> out; cat out",
+                "o\ne\n",
+            ),
+            (
+                "f(){ echo o; echo e >&2; }; f > out 2>> out; cat out",
+                "o\ne\n",
+            ),
+            ("f(){ echo o; echo e >&2; }; f > out 2> out; cat out", "e\n"),
+            (
+                "echo keep > out; echo o >> out 2>> out; cat out",
+                "keep\no\n",
+            ),
+        ] {
+            let mut shell = Shell::builder().build().unwrap();
+            let out = shell.run(cmd).await;
+            assert_eq!(out.status, 0, "{cmd}: status");
+            assert_eq!(out.stdout, expected, "{cmd}: stdout");
             assert_eq!(out.stderr, "", "{cmd}: stderr");
         }
     }));
@@ -2353,6 +2421,206 @@ fn find_newer_missing_reference_fails() {
         out.stderr.trim(),
         "find: '/tmp/nosuch': No such file or directory"
     );
+}
+
+// ── find -delete ─────────────────────────────────────────────────────
+
+#[test]
+fn find_delete_removes_entries_before_their_directory() {
+    let out = find_run(
+        "mkdir -p /tmp/fdl/a/b && touch /tmp/fdl/a/b/c /tmp/fdl/x",
+        "find /tmp/fdl -delete; echo st=$?; test -e /tmp/fdl || echo gone",
+    );
+    assert_eq!(out.stdout, "st=0\ngone\n");
+    assert_eq!(out.stderr, "");
+}
+
+#[test]
+fn find_delete_visits_entries_first_under_print() {
+    let out = find_run(
+        "mkdir -p /tmp/fdo/k && touch /tmp/fdo/k/l",
+        "find /tmp/fdo -print -delete",
+    );
+    assert_eq!(out.stdout, "/tmp/fdo/k/l\n/tmp/fdo/k\n/tmp/fdo\n");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+}
+
+#[test]
+fn find_delete_with_predicates_keeps_the_rest_and_prints_nothing() {
+    let out = find_run(
+        "mkdir -p /tmp/fdp/sub && touch /tmp/fdp/a.log /tmp/fdp/b.txt /tmp/fdp/sub/c.log",
+        "find /tmp/fdp -type f -name '*.log' -delete; find /tmp/fdp | sort",
+    );
+    assert_eq!(out.stdout, "/tmp/fdp\n/tmp/fdp/b.txt\n/tmp/fdp/sub\n");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+}
+
+#[test]
+fn find_delete_reports_a_non_empty_directory_and_continues() {
+    let out = find_run(
+        "mkdir -p /tmp/fdn/d1/x /tmp/fdn/d2 && touch /tmp/fdn/d1/x/f",
+        "find /tmp/fdn -name 'd*' -delete; echo st=$?; find /tmp/fdn | sort",
+    );
+    assert_eq!(
+        out.stdout,
+        "st=1\n/tmp/fdn\n/tmp/fdn/d1\n/tmp/fdn/d1/x\n/tmp/fdn/d1/x/f\n"
+    );
+    assert_eq!(
+        out.stderr.trim(),
+        "find: cannot delete '/tmp/fdn/d1': directory not empty"
+    );
+}
+
+#[test]
+fn find_delete_empty_removes_directories_emptied_below_them() {
+    let out = find_run(
+        "mkdir -p /tmp/fde/a/b/c /tmp/fde/keep && echo x > /tmp/fde/keep/f",
+        "find /tmp/fde -empty -delete; find /tmp/fde | sort",
+    );
+    assert_eq!(out.stdout, "/tmp/fde\n/tmp/fde/keep\n/tmp/fde/keep/f\n");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+}
+
+#[test]
+fn find_delete_leaves_the_dot_starting_point() {
+    let out = find_run(
+        "mkdir -p /tmp/fdd/a && touch /tmp/fdd/a/b /tmp/fdd/c",
+        "cd /tmp/fdd && find . -delete; echo st=$?; ls /tmp/fdd; test -d /tmp/fdd && echo kept",
+    );
+    assert_eq!(out.stdout, "st=0\nkept\n");
+    assert_eq!(out.stderr, "");
+}
+
+#[test]
+fn find_delete_refuses_other_paths_ending_in_dot() {
+    for start in ["./", "./.", ".//", ".."] {
+        let out = find_run(
+            "mkdir -p /tmp/fdx/w/a && touch /tmp/fdx/w/a/b",
+            &format!(
+                "cd /tmp/fdx/w && find {start} -maxdepth 0 -delete; echo st=$?; test -d /tmp/fdx/w && echo kept"
+            ),
+        );
+        assert_eq!(out.stdout, "st=1\nkept\n", "{start}");
+        assert_eq!(
+            out.stderr.trim(),
+            format!("find: cannot delete '{start}': Invalid argument"),
+        );
+    }
+}
+
+#[test]
+fn find_delete_refuses_the_root_directory() {
+    // GNU find would empty the whole tree here; like `rm -r /`, refuse up
+    // front and delete nothing, not even under the other start paths.
+    for (cd, start) in [
+        ("/", "/"),
+        ("/", "//"),
+        ("/", "/tmp/.."),
+        ("/", "."),
+        ("/tmp", ".."),
+    ] {
+        let out = find_run(
+            "mkdir -p /tmp/fdroot && touch /tmp/fdroot/a",
+            &format!(
+                "cd {cd} && find /tmp/fdroot {start} -delete; echo st=$?; test -e /tmp/fdroot/a && echo kept"
+            ),
+        );
+        assert_eq!(out.stdout, "st=1\nkept\n", "{start}");
+        assert_eq!(
+            out.stderr.trim(),
+            format!(
+                "find: '{start}': -delete from the root directory not supported; start from a subdirectory"
+            ),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn find_delete_removes_symlinks_not_their_targets_on_a_direct_bind() {
+    let dir = TestDir::new("lsh_find_delete_links");
+    std::fs::create_dir_all(dir.join("t/sub")).unwrap();
+    std::fs::create_dir_all(dir.join("d")).unwrap();
+    std::fs::write(dir.join("t/f"), "x").unwrap();
+    std::fs::write(dir.join("t/sub/g"), "x").unwrap();
+    std::os::unix::fs::symlink("../t", dir.join("d/ldir")).unwrap();
+    std::os::unix::fs::symlink("../t/f", dir.join("d/lfile")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.join("d/dangling")).unwrap();
+    let (rt, local) = rt();
+    let out = rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/b")
+            .build()
+            .unwrap();
+        let typed = shell.run("find /b/d -type l -name 'l*' -delete").await;
+        assert_eq!(typed.status, 0, "{}", typed.stderr);
+        assert!(dir.join("d/dangling").symlink_metadata().is_ok());
+        assert!(dir.join("d/ldir").symlink_metadata().is_err());
+        shell.run("find /b/d -delete").await
+    }));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!dir.join("d").exists());
+    assert!(dir.join("t/f").exists());
+    assert!(dir.join("t/sub/g").exists());
+}
+
+#[test]
+fn find_delete_refuses_exec_each() {
+    let out = find_run(
+        "mkdir -p /tmp/fdc && touch /tmp/fdc/a",
+        "find /tmp/fdc -type f -exec false ';' -delete; echo st=$?; ls /tmp/fdc",
+    );
+    assert_eq!(out.stdout, "st=1\na\n");
+    assert_eq!(
+        out.stderr.trim(),
+        "find: -delete with -exec ... ; not supported; use grep -rl PATTERN DIR | xargs rm"
+    );
+}
+
+#[test]
+fn find_delete_reports_a_kernel_refusal() {
+    let out = find_run(
+        "mkdir -p /tmp/fdr/s && touch /tmp/fdr/s/t /tmp/fdr/u && chmod 555 /tmp/fdr/s",
+        "find /tmp/fdr /bin/cat -delete; echo st=$?; find /tmp/fdr | sort; test -e /bin/cat && echo kept",
+    );
+    assert_eq!(
+        out.stdout,
+        "st=1\n/tmp/fdr\n/tmp/fdr/s\n/tmp/fdr/s/t\nkept\n"
+    );
+    let errors: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(errors.len(), 4, "{}", out.stderr);
+    for (line, path) in errors
+        .iter()
+        .zip(["/tmp/fdr/s/t", "/tmp/fdr/s", "/tmp/fdr", "/bin/cat"])
+    {
+        assert!(
+            line.starts_with(&format!("find: cannot delete '{path}': ")),
+            "{}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn find_delete_on_a_readonly_bind_fails() {
+    let dir = TestDir::new("lsh_find_delete_ro");
+    std::fs::write(dir.join("keep.txt"), "x").unwrap();
+    let (rt, local) = rt();
+    let out = rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct_readonly(dir.to_str().unwrap(), "/mnt/ro")
+            .build()
+            .unwrap();
+        shell.run("find /mnt/ro -name keep.txt -delete").await
+    }));
+    assert_eq!(out.status, 1);
+    assert!(
+        out.stderr
+            .contains("find: cannot delete '/mnt/ro/keep.txt': "),
+        "{}",
+        out.stderr
+    );
+    assert!(dir.join("keep.txt").exists());
 }
 
 // ── xargs builtin ───────────────────────────────────────────────────
@@ -4561,6 +4829,59 @@ fn mktemp_template() {
     }));
 }
 
+// ── md5sum coverage ─────────────────────────────────────────────────
+
+const MD5_OF_EVERY_BYTE: &str = "e2c865db4162bed963bfaa9ef6ac18f0";
+
+#[test]
+fn md5sum_hashes_non_utf8_bytes_from_a_file_and_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum /tmp/bin; md5sum < /tmp/bin").await;
+        assert_eq!(out.status, 0);
+        assert_eq!(
+            out.stdout,
+            format!("{MD5_OF_EVERY_BYTE}  /tmp/bin\n{MD5_OF_EVERY_BYTE}  -\n")
+        );
+    }));
+}
+
+#[test]
+fn md5sum_check_notices_a_changed_byte() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let mut data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum -b /tmp/bin > /tmp/sums").await;
+        assert_eq!(out.status, 0);
+        let out = shell.run("md5sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (0, "/tmp/bin: OK\n"));
+        data[200] ^= 1;
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("md5sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (1, "/tmp/bin: FAILED\n"));
+        assert!(out.stderr.contains("1 computed checksum did NOT match"));
+    }));
+}
+
+shell_test!(
+    md5sum_check_rejects_lines_of_another_digest_length,
+    "printf '%s  f\\n' 0123456789abcdef0123456789abcdef01234567 > /tmp/sums; md5sum -c /tmp/sums",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(
+            out.stderr
+                .contains("no properly formatted MD5 checksum lines"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
 // ── base64 coverage ─────────────────────────────────────────────────
 
 #[test]
@@ -4637,6 +4958,108 @@ shell_test!(
         assert!(out.stderr.contains("extra operand"), "{}", out.stderr);
     }
 );
+
+// ── sha256sum coverage ──────────────────────────────────────────────
+
+const SHA256_OF_EVERY_BYTE: &str =
+    "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880";
+
+#[test]
+fn sha256sum_hashes_non_utf8_bytes_from_a_file_and_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum /tmp/bin; sha256sum < /tmp/bin").await;
+        assert_eq!(out.status, 0);
+        assert_eq!(
+            out.stdout,
+            format!("{SHA256_OF_EVERY_BYTE}  /tmp/bin\n{SHA256_OF_EVERY_BYTE}  -\n")
+        );
+    }));
+}
+
+#[test]
+fn sha256sum_check_notices_a_changed_byte() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let mut data: Vec<u8> = (0..=255).collect();
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum -b /tmp/bin > /tmp/sums").await;
+        assert_eq!(out.status, 0);
+        let out = shell.run("sha256sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (0, "/tmp/bin: OK\n"));
+        data[200] ^= 1;
+        shell.write_file("/tmp/bin", &data).await.unwrap();
+        let out = shell.run("sha256sum -c /tmp/sums").await;
+        assert_eq!((out.status, out.stdout.as_str()), (1, "/tmp/bin: FAILED\n"));
+        assert!(out.stderr.contains("1 computed checksum did NOT match"));
+    }));
+}
+
+shell_test!(
+    sha256sum_rejects_status_without_check,
+    "echo hi | sha256sum --status",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert!(
+            out.stderr.contains("only when verifying checksums"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
+// ── hostname ────────────────────────────────────────────────────────
+
+expect!(hostname_default, "hostname", "localhost");
+expect!(hostname_follows_variable, "HOSTNAME=box hostname", "box");
+expect!(hostname_empty_variable, "HOSTNAME= hostname", "localhost");
+expect!(
+    hostname_help,
+    "hostname --help | head -1",
+    "Usage: hostname"
+);
+shell_test!(
+    hostname_refuses_to_set,
+    "hostname newname",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr
+                .contains("hostname: unexpected argument \"newname\""),
+            "{}",
+            out.stderr
+        );
+    }
+);
+shell_test!(
+    hostname_bad_option,
+    "hostname -x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stderr.contains("hostname: invalid option"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+
+#[test]
+fn hostname_uses_builder_variable() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().env("HOSTNAME", "box").build().unwrap();
+        let out = shell.run("hostname").await;
+        assert_eq!(out.stdout, "box\n");
+        assert_eq!(out.status, 0);
+    }));
+}
 
 // ── test builtin coverage ───────────────────────────────────────────
 
@@ -4756,7 +5179,8 @@ fn ls_fixture(name: &str, files: &[(&str, u64, u64)]) -> TestDir {
         let path = dir.join(file);
         let f = std::fs::File::create(&path).unwrap();
         f.set_len(len).unwrap();
-        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))
             .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
@@ -4915,6 +5339,442 @@ expect!(
      printf xx > /tmp/lsrecursive/a/big; ls -RS /tmp/lsrecursive",
     "/tmp/lsrecursive:\na\nb\n\n/tmp/lsrecursive/a:\nbig\nsmall\n\n/tmp/lsrecursive/b:"
 );
+
+// ── du ──────────────────────────────────────────────────────────────
+
+/// A tree of 2003 bytes: `a/big` (2000), `a/b/y` (1), `f` (1) and `l`, a
+/// symlink to `f` (1).
+const DU_TREE: &str = "mkdir -p /tmp/du/a/b; printf '%2000s' x > /tmp/du/a/big; \
+                       printf x > /tmp/du/a/b/y; printf x > /tmp/du/f; ln -s f /tmp/du/l; cd /tmp";
+
+shell_test!(
+    du_prints_directory_totals_in_kilobytes,
+    &format!("{DU_TREE}; du du; du --apparent-size -k du/a/b"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\tdu/a/b\n2\tdu/a\n2\tdu\n1\tdu/a/b\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    du_all_lists_files_in_name_order,
+    &format!("{DU_TREE}; du -a du"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stdout,
+            "1\tdu/a/b/y\n1\tdu/a/b\n2\tdu/a/big\n2\tdu/a\n1\tdu/f\n1\tdu/l\n2\tdu\n"
+        );
+    }
+);
+shell_test!(
+    du_summarize_bytes_and_human_sizes,
+    &format!("{DU_TREE}; du -s du du/f; du -sb du; du -sh du; du --bytes du/a/b; du -h du/a/b/y"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stdout,
+            "2\tdu\n1\tdu/f\n2003\tdu\n2.0K\tdu\n1\tdu/a/b\n1\tdu/a/b/y\n"
+        );
+    }
+);
+shell_test!(
+    du_last_unit_option_wins,
+    &format!("{DU_TREE}; du -s -b -k du; du -s -h -b du; du -s -b -h du"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "2\tdu\n2003\tdu\n2.0K\tdu\n");
+    }
+);
+shell_test!(
+    du_total_and_max_depth,
+    &format!("{DU_TREE}; du -c du/a du/f; du -d 1 du; du -a --max-depth=1 du; du -d0 du"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stdout,
+            "1\tdu/a/b\n2\tdu/a\n1\tdu/f\n2\ttotal\n\
+             2\tdu/a\n2\tdu\n\
+             2\tdu/a\n1\tdu/f\n1\tdu/l\n2\tdu\n\
+             2\tdu\n"
+        );
+    }
+);
+shell_test!(
+    du_defaults_to_the_current_directory,
+    &format!("{DU_TREE}/du/a; du; du b/"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\t./b\n2\t.\n1\tb/\n");
+    }
+);
+shell_test!(
+    du_missing_file_fails_but_reports_the_rest,
+    &format!("{DU_TREE}; du -c /nope du/f"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\tdu/f\n1\ttotal\n");
+        assert_eq!(
+            out.stderr,
+            "du: cannot access '/nope': No such file or directory\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    du_rejects_conflicting_options,
+    "du -sa /tmp; echo $?; du -s -d 1 /tmp; echo $?; du -d x /tmp; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n1\n");
+        assert_eq!(
+            out.stderr,
+            "du: cannot both summarize and show all entries\n\
+             Try 'du --help' for more information.\n\
+             du: warning: summarizing conflicts with --max-depth=1\n\
+             Try 'du --help' for more information.\n\
+             du: invalid maximum depth 'x'\n\
+             Try 'du --help' for more information.\n"
+        );
+    }
+);
+shell_test!(
+    du_reports_unknown_options,
+    "du --foo; echo $?; du -x /tmp; du -d",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n");
+        assert!(
+            out.stderr.contains("du: invalid option '--foo'"),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("du: invalid option '-x'"),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("du: missing argument for option '-d'"),
+            "{}",
+            out.stderr
+        );
+    }
+);
+shell_test!(
+    du_joins_children_under_trailing_slashes,
+    &format!("{DU_TREE}; du du/a//"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\tdu/a/b\n2\tdu/a/\n");
+    }
+);
+shell_test!(
+    du_follows_a_link_operand_with_a_trailing_slash,
+    &format!("{DU_TREE}; ln -s du/a al; du -b al al/ al/."),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(
+            out.stdout,
+            "4\tal\n1\tal/b\n2001\tal/\n1\tal/./b\n2001\tal/.\n"
+        );
+    }
+);
+
+// On a direct bind du counts a link to a directory as the link, like GNU.
+#[cfg(unix)]
+#[test]
+fn du_does_not_follow_directory_symlinks_on_a_direct_bind() {
+    let dir = ls_fixture("du_symlink", &[]);
+    std::fs::create_dir(dir.join("d")).unwrap();
+    std::os::unix::fs::symlink("..", dir.join("d/up")).unwrap();
+    let out = run_ls_fixture(&dir, "du -ab /fx");
+    assert!(out.stdout.contains("2\t/fx/d/up\n"), "{}", out.stdout);
+    assert!(!out.stdout.contains("/fx/d/up/"), "{}", out.stdout);
+}
+
+// A dangling link operand on a direct bind is counted as a link (#254).
+// GNU prints `7\tdang`.
+#[cfg(unix)]
+#[test]
+fn du_counts_a_dangling_link_operand_on_a_direct_bind() {
+    let dir = ls_fixture("du_dangling", &[]);
+    std::os::unix::fs::symlink("nowhere", dir.join("dang")).unwrap();
+    let out = run_ls_fixture(&dir, "du -b /fx/dang");
+    assert_eq!(out.stdout, "7\t/fx/dang\n");
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn du_human_sizes_on_a_direct_bind() {
+    let dir = ls_fixture("du_human", &[("a", 1536, LS_T0), ("b", 5_000_000, LS_T0)]);
+    let out = run_ls_fixture(&dir, "du -ah /fx/a /fx/b; du -sk /fx/b");
+    assert_eq!(out.stdout, "1.5K\t/fx/a\n4.8M\t/fx/b\n4883\t/fx/b\n");
+    assert_eq!(out.status, 0);
+}
+
+// ── stat ────────────────────────────────────────────────────────────
+
+#[cfg(unix)]
+#[test]
+fn stat_default_output() {
+    let dir = ls_fixture("stat_default", &[("f", 1536, LS_T0)]);
+    let out = run_ls_fixture(&dir, "stat /fx/f");
+    assert_eq!(
+        out.stdout,
+        "  File: /fx/f\n  Size: 1536      \tBlocks: 3          IO Block: 4096   regular file\n\
+         Device: 0h/0d\tInode: 0           Links: 1\n\
+         Access: (0644/-rw-r--r--)  Uid: ( 1000/    lash)   Gid: ( 1000/    lash)\n\
+         Access: 2020-01-01 00:00:00.000000000 +0000\n\
+         Modify: 2020-01-01 00:00:00.000000000 +0000\n\
+         Change: 2020-01-01 00:00:00.000000000 +0000\n Birth: -\n"
+    );
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_format_specifiers() {
+    let dir = ls_fixture("stat_format", &[("f", 1536, LS_T0), ("e", 0, LS_T0)]);
+    let out = run_ls_fixture(
+        &dir,
+        "stat -c '%n|%s|%F|%a|%A|%U|%G|%u|%g|%Y|%y|%X|%Z|%b|%B|%h|%o|%f|%w|%W|%q' /fx/f; \
+         stat --format='%F %5s|%-5s|%05s' /fx/e /fx/f",
+    );
+    assert_eq!(
+        out.stdout,
+        "/fx/f|1536|regular file|644|-rw-r--r--|lash|lash|1000|1000|1577836800|\
+         2020-01-01 00:00:00.000000000 +0000|1577836800|1577836800|3|512|1|4096|81a4|-|0|?\n\
+         regular empty file     0|0    |00000\n\
+         regular file  1536|1536 |01536\n"
+    );
+    assert_eq!(out.status, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_precision_and_alternate_form() {
+    let dir = ls_fixture("stat_precision", &[("f", 5, LS_T0)]);
+    let out = run_ls_fixture(
+        &dir,
+        "stat -c '%.3Y|%.Y|%.0Y|%.12X|%#a|%#.3a|%.3a|%.3n|%#f|%#t|%.6s|%-#8a|' /fx/f",
+    );
+    // GNU prints these for a file whose mtime has no fractional seconds.
+    assert_eq!(
+        out.stdout,
+        "1577836800.000|1577836800.000000000|1577836800|1577836800.000000000000|\
+         0644|0644|644|/fx|0x81a4|0|000005|0644    |\n"
+    );
+    let out = run_ls_fixture(
+        &dir,
+        "stat -c '%+s|% s|%+a|%+06s|% 06s|%+-5s|%+f|%+h|%+u|% b|%+Y' /fx/f",
+    );
+    assert_eq!(
+        out.stdout,
+        "+5| 5|644|+00005| 00005|+5   |81a4|1|1000|1|+1577836800\n"
+    );
+}
+
+shell_test!(
+    stat_format_ending_in_percent_keeps_the_newline,
+    "printf x > /tmp/spc; stat -c '100%' /tmp/spc /tmp/spc; stat -c '%s%' /tmp/spc",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "100%\n100%\n1%\n");
+        assert_eq!(out.status, 0);
+    }
+);
+
+shell_test!(
+    stat_rejects_a_cut_short_directive,
+    "printf x > /tmp/scd; stat -c '%5' /tmp/scd; echo $?; stat --printf '%-' /tmp/scd",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n");
+        assert_eq!(
+            out.stderr,
+            "stat: '%5': invalid directive\nstat: '%-': invalid directive\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+
+expect!(
+    stat_caps_a_huge_field_width,
+    "printf x > /tmp/shw; stat -c '%99999999999s' /tmp/shw | wc -c | tr -d ' '; \
+     stat -c '%-99999999999999999999999s|' /tmp/shw | wc -c | tr -d ' '",
+    "65536\n65537"
+);
+
+#[cfg(unix)]
+#[test]
+fn stat_terse() {
+    let dir = ls_fixture("stat_terse", &[("f", 1536, LS_T0)]);
+    let out = run_ls_fixture(&dir, "stat -t /fx/f");
+    assert_eq!(
+        out.stdout,
+        "/fx/f 1536 3 81a4 1000 1000 0 0 1 0 0 1577836800 1577836800 1577836800 0 4096\n"
+    );
+}
+
+expect!(
+    stat_directory_and_symlink,
+    "mkdir /tmp/sd; printf hello > /tmp/sd/f; ln -s f /tmp/sd/l; \
+     stat -c '%n %F %h %b' /tmp/sd /tmp/sd/l; stat -c %N /tmp/sd/l; stat /tmp/sd/l | head -1",
+    "/tmp/sd directory 2 0\n/tmp/sd/l symbolic link 1 0\n'/tmp/sd/l' -> 'f'\n  File: /tmp/sd/l -> f"
+);
+expect!(
+    stat_dereference_follows_links,
+    "printf hello > /tmp/sdf; ln -s sdf /tmp/sdl; stat -L -c '%n %F %s' /tmp/sdl; \
+     stat --dereference /tmp/sdl | head -1",
+    "/tmp/sdl regular file 5\n  File: /tmp/sdl"
+);
+expect!(
+    stat_quotes_names_like_gnu,
+    "cd /tmp; touch 'a b' \"it's\"; stat -c %N 'a b' \"it's\"",
+    "'a b'\n\"it's\""
+);
+expect!(
+    stat_character_device,
+    "stat /dev/null | sed -n 2p; stat /dev/null | grep -c 'Links: 1     Device type: 0,0$'",
+    "Size: 0         \tBlocks: 0          IO Block: 4096   character special file\n1"
+);
+
+shell_test!(
+    stat_printf_interprets_escapes_without_newline,
+    "printf hello > /tmp/sp; stat --printf '%s\\t\\101\\x42\\q|' /tmp/sp /tmp/sp",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "5\tABq|5\tABq|");
+        assert_eq!(
+            out.stderr,
+            "stat: warning: unrecognized escape '\\q'\n\
+             stat: warning: unrecognized escape '\\q'\n"
+        );
+        assert_eq!(out.status, 0);
+    }
+);
+
+shell_test!(
+    stat_missing_file_fails_but_reports_the_rest,
+    "printf x > /tmp/sm; stat -c %n /nope /tmp/sm",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "/tmp/sm\n");
+        assert_eq!(
+            out.stderr,
+            "stat: cannot stat '/nope': No such file or directory\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+
+shell_test!(
+    stat_missing_operand,
+    "stat",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(out.stderr.starts_with("stat: missing operand\n"));
+        assert_eq!(out.status, 1);
+    }
+);
+
+// ── tree ────────────────────────────────────────────────────────────
+
+/// `/tmp/tr` holds `B/c`, `Z.md`, `a.txt`, `.dot`, `src/lib/mod.rs`,
+/// `src/main.rs`, a link to a file, a link to a directory and a dangling link.
+const TREE_FIXTURE: &str = "mkdir -p /tmp/tr/src/lib /tmp/tr/B; cd /tmp/tr; \
+                            touch B/c Z.md a.txt .dot src/lib/mod.rs src/main.rs; \
+                            ln -s a.txt link; ln -s src dirlink; ln -s missing broken";
+
+fn tree_test(args: &str) -> strands_shell::Output {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run(&format!("{TREE_FIXTURE}; tree {args}")).await
+    }))
+}
+
+// Expected output is from tree 1.8, which pads the vertical bar with no-break
+// spaces in a UTF-8 locale.
+#[test]
+fn tree_default_output() {
+    let out = tree_test("");
+    assert_eq!(
+        out.stdout,
+        ".\n\
+         ├── B\n\
+         │\u{a0}\u{a0} └── c\n\
+         ├── Z.md\n\
+         ├── a.txt\n\
+         ├── broken -> missing\n\
+         ├── dirlink -> src\n\
+         ├── link -> a.txt\n\
+         └── src\n    \
+             ├── lib\n    \
+             │\u{a0}\u{a0} └── mod.rs\n    \
+             └── main.rs\n\
+         \n\
+         4 directories, 7 files\n"
+    );
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 0);
+}
+
+#[test]
+fn tree_all_and_dirs_only() {
+    let out = tree_test("-a -L 1");
+    assert!(out.stdout.starts_with(".\n├── .dot\n├── B\n"));
+    assert!(out.stdout.ends_with("\n3 directories, 5 files\n"));
+    let out = tree_test("-d");
+    assert_eq!(
+        out.stdout,
+        ".\n├── B\n├── dirlink -> src\n└── src\n    └── lib\n\n4 directories\n"
+    );
+}
+
+#[test]
+fn tree_level_ignore_full_path_and_noreport() {
+    let out = tree_test("-L 1 -I 'B|*.txt' -I 'Z*' src .");
+    assert_eq!(
+        out.stdout,
+        "src\n├── lib\n└── main.rs\n\
+         .\n├── broken -> missing\n├── dirlink -> src\n├── link -> a.txt\n└── src\n\
+         \n3 directories, 3 files\n"
+    );
+    let out = tree_test("-f --noreport src/");
+    assert_eq!(
+        out.stdout,
+        "src\n├── src/lib\n│\u{a0}\u{a0} └── src/lib/mod.rs\n└── src/main.rs\n"
+    );
+    let out = tree_test("-f -L 1 ./ | head -2; tree -f -L 1 / | head -2");
+    assert_eq!(out.stdout, ".\n├── ./B\n/\n├── /bin\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn tree_does_not_follow_symlinks_on_a_direct_bind() {
+    let dir = ls_fixture("tree_symlink", &[("f", 1, LS_T0)]);
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/main.rs"), "").unwrap();
+    std::os::unix::fs::symlink("src", dir.join("linkdir")).unwrap();
+    std::os::unix::fs::symlink(".", dir.join("loop")).unwrap();
+    std::os::unix::fs::symlink("nope", dir.join("dangling")).unwrap();
+    let out = run_ls_fixture(&dir, "tree /fx");
+    assert_eq!(
+        out.stdout,
+        "/fx\n\
+         ├── dangling -> nope\n\
+         ├── f\n\
+         ├── linkdir -> src\n\
+         ├── loop -> .\n\
+         └── src\n    \
+             └── main.rs\n\
+         \n3 directories, 3 files\n"
+    );
+}
+
+#[test]
+fn tree_reports_a_non_directory_and_bad_level() {
+    let out = tree_test("a.txt nope");
+    assert_eq!(
+        out.stdout,
+        "a.txt [error opening dir]\nnope [error opening dir]\n\n0 directories, 0 files\n"
+    );
+    assert_eq!(out.status, 0);
+    let out = tree_test("-L 0");
+    assert_eq!(out.stdout, "");
+    assert_eq!(out.stderr, "tree: Invalid level, must be greater than 0.\n");
+    assert_eq!(out.status, 1);
+}
 
 // ── tail coverage ───────────────────────────────────────────────────
 
@@ -5625,6 +6485,177 @@ expect!(
     "mkdir -p /tmp/proj/bin && ln -s /tmp/proj/bin /tmp/b && echo : > /tmp/proj/bin/run && \
      cd /tmp && dirname \"$(readlink -f b/run)\"",
     "/tmp/proj/bin"
+);
+
+// ── realpath ────────────────────────────────────────────────────────
+macro_rules! realpath_case {
+    ($name:ident, $args:expr, $stdout:expr, $stderr:expr, $status:expr) => {
+        expect_output!(
+            $name,
+            &format!("{READLINK_TREE}realpath {}", $args),
+            $stdout,
+            $stderr,
+            $status
+        );
+    };
+}
+
+realpath_case!(realpath_symlink_chain, "l2", "/tmp/rc/d/f\n", "", 0);
+realpath_case!(realpath_missing_last, "nofile", "/tmp/rc/nofile\n", "", 0);
+realpath_case!(realpath_dangling_link, "dang", "/tmp/rc/missing\n", "", 0);
+realpath_case!(
+    realpath_missing_middle,
+    "no/x",
+    "",
+    "realpath: no/x: No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_file_as_dir,
+    "d/f/x",
+    "",
+    "realpath: d/f/x: Not a directory\n",
+    1
+);
+realpath_case!(
+    realpath_loop,
+    "loopa",
+    "",
+    "realpath: loopa: Too many levels of symbolic links\n",
+    1
+);
+realpath_case!(
+    realpath_empty,
+    "''",
+    "",
+    "realpath: '': No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_keeps_going,
+    "l2 no/x ld/sub",
+    "/tmp/rc/d/f\n/tmp/rc/d/sub\n",
+    "realpath: no/x: No such file or directory\n",
+    1
+);
+realpath_case!(realpath_quiet, "-q no/x l1", "/tmp/rc/d/f\n", "", 1);
+realpath_case!(
+    realpath_e_missing_last,
+    "-e nofile",
+    "",
+    "realpath: nofile: No such file or directory\n",
+    1
+);
+realpath_case!(realpath_m_missing, "-m no/x/../y", "/tmp/rc/no/y\n", "", 0);
+realpath_case!(realpath_z, "-z l1 ld", "/tmp/rc/d/f\0/tmp/rc/d\0", "", 0);
+realpath_case!(realpath_s_link, "-s l2", "/tmp/rc/l2\n", "", 0);
+realpath_case!(
+    realpath_s_dir_link,
+    "--strip ld/sub",
+    "/tmp/rc/ld/sub\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_s_dotdot,
+    "--no-symlinks ld/../l1",
+    "/tmp/rc/l1\n",
+    "",
+    0
+);
+realpath_case!(realpath_s_dangling_last, "-s dang", "/tmp/rc/dang\n", "", 0);
+realpath_case!(
+    realpath_es_dangling,
+    "-es dang",
+    "",
+    "realpath: dang: No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_s_loop,
+    "-s loopa",
+    "",
+    "realpath: loopa: Too many levels of symbolic links\n",
+    1
+);
+realpath_case!(
+    realpath_s_missing_middle,
+    "-s no/x dang/x no/./x no/x/",
+    "/tmp/rc/no/x\n/tmp/rc/dang/x\n/tmp/rc/no/x\n/tmp/rc/no/x\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_s_missing_dotdot,
+    "-s no/x/.. no/.",
+    "",
+    "realpath: no/x/..: No such file or directory\nrealpath: no/.: No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_s_file_as_dir,
+    "-s d/f/x",
+    "",
+    "realpath: d/f/x: Not a directory\n",
+    1
+);
+realpath_case!(
+    realpath_s_relative_to_missing,
+    "-s --relative-to=new/dir d",
+    "../../d\n",
+    "",
+    0
+);
+realpath_case!(realpath_sm_loop, "-sm loopa/x", "/tmp/rc/loopa/x\n", "", 0);
+realpath_case!(
+    realpath_relative_to,
+    "--relative-to=d/sub l2 /",
+    "../f\n../../../..\n",
+    "",
+    0
+);
+realpath_case!(realpath_relative_to_self, "--relative-to d d", ".\n", "", 0);
+realpath_case!(
+    realpath_relative_base,
+    "--relative-base=d d/f l2 . /",
+    "f\nf\n/tmp/rc\n/\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_relative_to_under_base,
+    "--relative-base=d --relative-to=d/sub d/f .",
+    "../f\n/tmp/rc\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_relative_to_outside_base,
+    "--relative-base=d/sub --relative-to=d d/f",
+    "/tmp/rc/d/f\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_relative_to_missing,
+    "--relative-to=no/x l1",
+    "",
+    "strands-shell: realpath: no/x: No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_e_relative_to_file,
+    "-e --relative-to=d/f d",
+    "",
+    "strands-shell: realpath: d/f: Not a directory\n",
+    1
+);
+realpath_case!(
+    realpath_no_operand,
+    "-q",
+    "",
+    "strands-shell: realpath: missing operand\n",
+    1
 );
 
 // ── type builtin extended ───────────────────────────────────────────
@@ -11538,6 +12569,17 @@ expect_status!(
     1
 );
 expect_status!(rmdir_file, "echo x > /tmp/notdir && rmdir /tmp/notdir", 1);
+expect_output!(
+    rmdir_reports_each_failing_operand_and_removes_the_rest,
+    "mkdir blocked first last && printf data > blocked/file || exit 2; \
+     rmdir missing first blocked last; result=$?; \
+     [ ! -d first ] && [ ! -d last ] && [ -f blocked/file ] && echo checked; \
+     exit \"$result\"",
+    "checked\n",
+    "strands-shell: rmdir: missing: no such file or directory\n\
+     strands-shell: rmdir: directory not empty\n",
+    1
+);
 
 // ── VFS rename edge cases ───────────────────────────────────────────
 
@@ -14784,6 +15826,153 @@ expect!(
     "in\nafter"
 );
 
+// ── seq ─────────────────────────────────────────────────────────────
+
+expect!(seq_last_only, "seq 3", "1\n2\n3");
+expect!(seq_first_increment_last, "seq 10 -3 1", "10\n7\n4\n1");
+expect!(seq_decimal_step, "seq 0 0.1 0.3", "0.0\n0.1\n0.2\n0.3");
+expect!(seq_precision_ignores_last, "seq 1 1 2.50", "1\n2");
+expect!(seq_equal_width, "seq -w 8 10", "08\n09\n10");
+expect!(seq_equal_width_negative, "seq -w -10 5 0", "-10\n-05\n000");
+expect!(seq_equal_width_decimal, "seq -w 0.5 2.5 6", "0.5\n3.0\n5.5");
+expect!(seq_negative_operands, "seq -3 -1", "-3\n-2\n-1");
+expect!(seq_format, "seq -f 'n%03g%%' 1 2", "n001%\nn002%");
+expect!(
+    seq_big_integers_stay_exact,
+    "seq 99999999999999999999 100000000000000000001",
+    "99999999999999999999\n100000000000000000000\n100000000000000000001"
+);
+shell_test!(
+    seq_separator_ends_with_newline,
+    "seq -s ', ' 3; seq 5 1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1, 2, 3\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    seq_rejects_zero_increment_and_bad_numbers,
+    "seq 1 0 5; echo $?; seq abc; echo $?; seq -f %d 3; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n1\n");
+        assert_eq!(out.stderr.lines().count(), 3, "stderr={:?}", out.stderr);
+    }
+);
+expect_output!(
+    seq_stops_quietly_when_the_reader_goes_away,
+    "seq 100000000000 | head -2",
+    "1\n2\n",
+    "",
+    0
+);
+
+#[test]
+fn seq_stops_at_the_deadline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let out = shell.run("seq 100000000000 > /tmp/seq").await;
+        assert_eq!(out.status, 1);
+        assert!(out.stderr.contains("timeout"), "stderr={:?}", out.stderr);
+    }));
+}
+expect!(seq_format_long_double_modifier, "seq -f %Lg 2", "1\n2");
+expect!(seq_plus_sign_is_not_printed, "seq -w +5 7", "5\n6\n7");
+expect_status!(seq_rejects_a_doubled_sign, "seq ++5", 1);
+expect_output!(
+    seq_rejects_a_flag_after_the_width,
+    "seq -f %1+f 1",
+    "",
+    "strands-shell: seq: format '%1+f' has unknown %+ directive\n",
+    1
+);
+expect_output!(
+    seq_rejects_a_second_precision_point,
+    "seq -f %1.2.3f 1",
+    "",
+    "strands-shell: seq: format '%1.2.3f' has unknown %. directive\n",
+    1
+);
+// ── nl ──────────────────────────────────────────────────────────────
+
+expect_output!(
+    nl_numbers_nonempty_lines_by_default,
+    "printf 'a\\n\\nb\\n' | nl",
+    "     1\ta\n       \n     2\tb\n",
+    "",
+    0
+);
+expect_output!(
+    nl_numbers_all_or_no_lines,
+    "printf 'a\\n\\n' | nl -b a; printf 'a\\n' | nl -b n",
+    "     1\ta\n     2\t\n       a\n",
+    "",
+    0
+);
+expect_output!(
+    nl_number_formats,
+    "printf 'a\\n' | nl -n ln; printf 'a\\n' | nl -n rz; printf 'a\\n' | nl -n rn",
+    "1     \ta\n000001\ta\n     1\ta\n",
+    "",
+    0
+);
+expect_output!(
+    nl_width_and_separator,
+    "printf 'a\\n\\nb\\n' | nl -w 3 -s ': '",
+    "  1: a\n     \n  2: b\n",
+    "",
+    0
+);
+expect_output!(
+    nl_ends_an_unterminated_line_and_numbers_across_files,
+    "printf 'x\\n' > /tmp/n1; printf 'a\\nb' | nl /tmp/n1 - /tmp/n1",
+    "     1\tx\n     2\ta\n     3\tb\n     4\tx\n",
+    "",
+    0
+);
+shell_test!(
+    nl_rejects_an_unknown_style,
+    "echo a | nl -b x",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    nl_reports_each_missing_file_and_continues,
+    "printf 'x\\n' > /tmp/n1; nl /tmp/nope /tmp/nope2 /tmp/n1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "     1\tx\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    nl_second_dash_reads_nothing,
+    "printf 'x\\n' > /tmp/n1; printf 'a\\nb\\n' | nl - - /tmp/n1",
+    "     1\ta\n     2\tb\n     3\tx\n",
+    "",
+    0
+);
+shell_test!(
+    nl_rejects_a_width_too_large_to_format,
+    "echo a | nl -w 65536; echo $?; echo a | nl -w 100000000000; echo $?",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "1\n1\n");
+        assert_eq!(out.stderr.lines().count(), 2, "stderr={:?}", out.stderr);
+    }
+);
+expect_status!(nl_short_h_is_not_help, "echo a | nl -h a", 1);
+
 // ── rev ─────────────────────────────────────────────────────────────
 
 expect_output!(
@@ -14848,6 +16037,21 @@ fn head_bytes_in_a_substitution_leaves_the_rest_of_stdin() {
     rt.block_on(local.run_until(async {
         let out = run_with_stdin(r#"x=$(head -c 1); printf "[%s]" "$x"; cat"#, b"abc\n").await;
         assert_eq!(out.stdout, "[a]bc\n", "stderr={}", out.stderr);
+        assert_eq!(out.status, 0);
+    }));
+}
+
+/// `command NAME ARGS` expands its arguments once, so a substitution reads stdin once (#364).
+#[test]
+fn command_expands_its_arguments_once() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_stdin(
+            r#"n=0; command echo $((n += 1)) "got: $(cat)""#,
+            b"l1\nl2\n",
+        )
+        .await;
+        assert_eq!(out.stdout, "1 got: l1\nl2\n", "stderr={}", out.stderr);
         assert_eq!(out.status, 0);
     }));
 }
@@ -14966,6 +16170,53 @@ fn read_custom_delim_empty_ifs_keeps_trailing_newline() {
         assert_eq!(out.stdout, "[one\ntwo\n] 1", "stderr={}", out.stderr);
     }));
 }
+
+// ── paste ───────────────────────────────────────────────────────────
+
+expect_output!(
+    paste_joins_files_side_by_side,
+    "printf '1\\n2\\n3\\n' > /tmp/p1; printf 'a\\nb\\n' > /tmp/p2; paste /tmp/p1 /tmp/p2",
+    "1\ta\n2\tb\n3\t\n",
+    "",
+    0
+);
+expect_output!(
+    paste_cycles_the_delimiter_list,
+    "printf '1\\n2\\n' > /tmp/p1; paste -d ',;' /tmp/p1 /tmp/p1 /tmp/p1 /tmp/p1",
+    "1,1;1,1\n2,2;2,2\n",
+    "",
+    0
+);
+expect_output!(
+    paste_serial,
+    "printf '1\\n2\\n3\\n' > /tmp/p1; paste -s /tmp/p1; paste -s -d ',;' /tmp/p1",
+    "1\t2\t3\n1,2;3\n",
+    "",
+    0
+);
+expect_output!(
+    paste_dashes_share_stdin,
+    "printf 'x\\ny\\nz\\n' | paste -d: - -",
+    "x:y\nz:\n",
+    "",
+    0
+);
+expect_output!(
+    paste_delimiter_escapes,
+    "printf '1\\n' > /tmp/p1; paste -d '\\n\\0\\\\' /tmp/p1 /tmp/p1 /tmp/p1 /tmp/p1",
+    "1\n11\\1\n",
+    "",
+    0
+);
+shell_test!(
+    paste_rejects_a_trailing_backslash,
+    "echo a | paste -d '\\' - -",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
 
 // ── id ──────────────────────────────────────────────────────────────
 
@@ -15135,3 +16386,292 @@ shell_test!(
         assert_eq!(out.stderr, "");
     }
 );
+
+// ── comm ────────────────────────────────────────────────────────────
+
+const COMM_FILES: &str = "printf 'a\\nb\\nd\\n' > /tmp/c1; printf 'b\\nc\\nd\\ne\\n' > /tmp/c2; ";
+
+shell_test!(
+    comm_three_columns,
+    &format!("{COMM_FILES}comm /tmp/c1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n\t\tb\n\tc\n\t\td\n\te\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_suppresses_columns,
+    &format!(
+        "{COMM_FILES}comm -12 /tmp/c1 /tmp/c2; echo -; comm -3 /tmp/c1 /tmp/c2; echo -; comm -1 /tmp/c1 /tmp/c2"
+    ),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "b\nd\n-\na\n\tc\n\te\n-\n\tb\nc\n\td\ne\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_output_delimiter_and_stdin,
+    &format!("{COMM_FILES}comm --output-delimiter=, - /tmp/c2 < /tmp/c1"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n,,b\n,c\n,,d\n,e\n");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_warns_about_unsorted_input_and_fails,
+    &format!("{COMM_FILES}printf 'b\\na\\n' > /tmp/u1; comm /tmp/u1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tb\na\n\tc\n\td\n\te\n");
+        assert_eq!(
+            out.stderr,
+            "comm: file 1 is not in sorted order\ncomm: input is not in sorted order\n"
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    comm_check_order_stops_at_the_first_unsorted_line,
+    &format!("{COMM_FILES}printf 'x\\nc\\n' > /tmp/u2; comm --check-order /tmp/c1 /tmp/u2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\nb\nd\n\tx\n");
+        assert_eq!(out.stderr, "comm: file 2 is not in sorted order\n");
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    comm_nocheck_order_ignores_unsorted_input,
+    &format!("{COMM_FILES}printf 'b\\na\\n' > /tmp/u1; comm --nocheck-order /tmp/u1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tb\na\n\tc\n\td\n\te\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }
+);
+expect_status!(comm_needs_two_files, "comm /tmp/c1", 1);
+shell_test!(
+    comm_unsorted_but_fully_paired_input_is_silent,
+    "printf 'c\\nb\\na\\n' > /tmp/u3; comm /tmp/u3 /tmp/u3",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "\t\tc\n\t\tb\n\t\ta\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }
+);
+shell_test!(
+    comm_empty_output_delimiter_is_nul,
+    &format!("{COMM_FILES}comm --output-delimiter= /tmp/c1 /tmp/c2"),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "a\n\0\0b\n\0c\n\0\0d\n\0e\n");
+    }
+);
+
+// ── tac ─────────────────────────────────────────────────────────────
+
+expect_output!(
+    tac_reverses_stdin,
+    "printf 'a\\nb\\nc\\n' | tac",
+    "c\nb\na\n",
+    "",
+    0
+);
+expect_output!(
+    tac_keeps_an_unterminated_last_line_unterminated,
+    "printf 'a\\nb' | tac",
+    "ba\n",
+    "",
+    0
+);
+expect_output!(
+    tac_reverses_each_file_and_dash_is_stdin,
+    "printf '1\\n2\\n' > /tmp/t1; printf 'x\\ny\\n' | tac /tmp/t1 - /tmp/t1",
+    "2\n1\ny\nx\n2\n1\n",
+    "",
+    0
+);
+expect_output!(
+    tac_string_separator,
+    "printf 'aXYbXYc' | tac -s XY",
+    "cbXYaXY",
+    "",
+    0
+);
+expect_output!(
+    tac_separator_before,
+    "printf ',a,b,c' | tac -b -s ,",
+    ",c,b,a",
+    "",
+    0
+);
+shell_test!(
+    tac_reports_each_missing_file_and_continues,
+    "printf '1\\n2\\n' > /tmp/t1; tac /tmp/nope /tmp/nope2 /tmp/t1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "2\n1\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    tac_finds_an_overlapping_separator_from_the_end,
+    "printf 'xaaay' | tac -s aa",
+    "yxaaa",
+    "",
+    0
+);
+expect_output!(
+    tac_second_dash_reads_nothing,
+    "printf 'a\\nb\\n' | tac - -",
+    "b\na\n",
+    "",
+    0
+);
+
+// ── fold ────────────────────────────────────────────────────────────
+
+expect_output!(
+    fold_wraps_at_the_width,
+    "printf 'abcdefghij\\n' | fold -w 4",
+    "abcd\nefgh\nij\n",
+    "",
+    0
+);
+expect_output!(
+    fold_breaks_at_spaces,
+    "printf 'the quick brown fox jumps\\n' | fold -s -w 10",
+    "the quick \nbrown fox \njumps\n",
+    "",
+    0
+);
+expect_output!(
+    fold_counts_tab_stops_unless_counting_bytes,
+    "printf 'a\\tbcdefghijkl\\n' | fold -w 10; printf 'a\\tbcdefghijkl\\n' | fold -b -w 5",
+    "a\tbc\ndefghijkl\na\tbcd\nefghi\njkl\n",
+    "",
+    0
+);
+expect_output!(
+    fold_accepts_the_obsolete_width_option,
+    "printf 'abcdef\\n' | fold -2; printf 'a b c d e\\n' | fold -s5",
+    "ab\ncd\nef\na b \nc d e\n",
+    "",
+    0
+);
+expect_output!(
+    fold_counts_characters_not_bytes,
+    "printf '\\303\\251\\303\\251\\303\\251\\303\\251\\303\\251\\n' | fold -w 3",
+    "ééé\néé\n",
+    "",
+    0
+);
+expect_output!(
+    fold_keeps_an_unterminated_line_unterminated,
+    "printf 'abcdefgh' | fold -w 3",
+    "abc\ndef\ngh",
+    "",
+    0
+);
+shell_test!(
+    fold_rejects_a_zero_width,
+    "echo abc | fold -w 0",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(out.status, 1);
+    }
+);
+shell_test!(
+    fold_reports_each_missing_file_and_continues,
+    "printf 'abc\\n' > /tmp/f1; fold -w 2 /tmp/nope /tmp/nope2 /tmp/f1",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "ab\nc\n");
+        assert!(out.stderr.contains("/tmp/nope:"), "stderr={:?}", out.stderr);
+        assert!(
+            out.stderr.contains("/tmp/nope2:"),
+            "stderr={:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }
+);
+expect_output!(
+    fold_counts_display_width,
+    "printf '日本語日本語\\n' | fold -w 4; printf 'e\\314\\201e\\314\\201e\\n' | fold -w 2",
+    "日本\n語日\n本語\ne\u{301}e\u{301}\ne\n",
+    "",
+    0
+);
+expect_output!(
+    fold_bytes_keeps_characters_whole,
+    "printf 'a\\303\\251\\n' | fold -b -w 2",
+    "a\né\n",
+    "",
+    0
+);
+expect_output!(
+    fold_second_dash_reads_nothing,
+    "printf 'abc\\n' | fold -w 2 - -",
+    "ab\nc\n",
+    "",
+    0
+);
+
+// ── yes ─────────────────────────────────────────────────────────────
+
+expect_output!(
+    yes_stops_quietly_when_head_closes_the_pipe,
+    "yes | head -3",
+    "y\ny\ny\n",
+    "",
+    0
+);
+expect_output!(
+    yes_joins_its_arguments,
+    "yes ab cd | head -2; yes -- -n | head -1",
+    "ab cd\nab cd\n-n\n",
+    "",
+    0
+);
+expect_output!(
+    yes_ends_a_while_read_loop_that_breaks,
+    "yes go | while read l; do echo $l; break; done; echo done",
+    "go\ndone\n",
+    "",
+    0
+);
+expect_status!(yes_rejects_an_option, "yes -n", 1);
+
+#[test]
+fn yes_stops_at_the_deadline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let out = shell.run("yes > /dev/null").await;
+        assert_eq!(out.status, 1);
+        assert!(out.stderr.contains("timeout"), "stderr={:?}", out.stderr);
+    }));
+}
+
+#[test]
+fn yes_stops_at_the_output_limit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let out = run_with_max_output(100, "yes").await;
+        assert_ne!(out.status, 0);
+        assert!(
+            out.stdout.len() <= 100,
+            "stdout has {} bytes",
+            out.stdout.len()
+        );
+        // A capture over the limit also ends; what it keeps is up to the shell.
+        let out = run_with_max_output(100, "x=$(yes); echo done").await;
+        assert!(out.stdout.ends_with("done\n"), "stdout={:?}", out.stdout);
+    }));
+}

@@ -633,7 +633,8 @@ fn expand_part_split<'a>(
                     // A quoted expansion is one field even when it comes out empty.
                     segments.last_mut().unwrap().push("", false, false);
                 }
-                if uses_alternate_word(proc, name, op, *colon) {
+                let val = resolve_var(proc, name);
+                if uses_alternate_word(val.as_deref(), op, *colon) {
                     for p in word {
                         if !quoted && let WordPart::Literal(s) = p {
                             // Unquoted, the word's own text is split like an expansion.
@@ -643,7 +644,7 @@ fn expand_part_split<'a>(
                         }
                     }
                 } else if op == "-"
-                    && let Some(v) = resolve_var(proc, name)
+                    && let Some(v) = val
                 {
                     segments.last_mut().unwrap().push(&v, !quoted, false);
                 }
@@ -680,8 +681,8 @@ fn expand_part_split<'a>(
 }
 
 /// Whether `${name-word}` or `${name+word}` expands to `word` rather than to the value.
-fn uses_alternate_word(proc: &Process, name: &str, op: &str, colon: bool) -> bool {
-    let is_unset_or_null = match resolve_var(proc, name) {
+fn uses_alternate_word(val: Option<&str>, op: &str, colon: bool) -> bool {
+    let is_unset_or_null = match val {
         None => true,
         Some(v) => colon && v.is_empty(),
     };
@@ -989,10 +990,13 @@ impl<'a> ArithParser<'a> {
 
     /// Resolve a variable name to its integer value.
     fn var_val(&self, name: &str) -> i64 {
-        self.proc
-            .env
-            .get(name)
-            .and_then(|v| v.parse().ok())
+        resolve_var(self.proc, name)
+            // Like bash, accept blanks and newlines around the number.
+            .and_then(|v| {
+                v.trim_matches(|c| matches!(c, ' ' | '\t' | '\n'))
+                    .parse()
+                    .ok()
+            })
             .unwrap_or(0)
     }
 
@@ -1430,6 +1434,7 @@ fn resolve_var(proc: &Process, name: &str) -> Option<String> {
         "$" => Some(proc.pid.to_string()),
         "!" => proc.last_bg_pid.map(|p| p.to_string()),
         "#" => Some(proc.args.len().to_string()),
+        "RANDOM" => Some(proc.next_random().to_string()),
         "-" => {
             let mut flags = String::new();
             if proc.opt_errexit {
@@ -1476,7 +1481,7 @@ fn check_nounset(proc: &mut Process, name: &str) -> bool {
     }
     // Special variables never trigger nounset
     match name {
-        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" => return false,
+        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" | "RANDOM" => return false,
         n if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => return false,
         _ => {}
     }
@@ -3599,10 +3604,14 @@ async fn execute_pipeline_checked(
                         return run_special_redirected(os, proc, &pipeline[0], special, names)
                             .await;
                     }
-                    // `command name args...` — run name bypassing functions
+                    // `command name args...` — run name bypassing functions. The args are
+                    // already expanded, so pass them single-quoted, as `exec` does.
                     let fake_cmd = parser::Command {
                         env: pipeline[0].env.clone(),
-                        args: pipeline[0].args[1..].to_vec(),
+                        args: args
+                            .into_iter()
+                            .map(|a| vec![WordPart::SingleQuoted(a)])
+                            .collect(),
                         redirects: pipeline[0].redirects.clone(),
                     };
                     proc.skip_function = true;
@@ -3767,17 +3776,6 @@ fn take_stdin(proc: &mut Process) -> Option<TakenFd> {
 fn give_stdin(proc: &mut Process, stdin: Option<TakenFd>) {
     if let Some(stdin) = stdin {
         proc.put_fd(STDIN, stdin);
-    }
-}
-
-/// Put back the variables a builtin's prefix assignments replaced, last first.
-fn restore_env(proc: &mut Process, saved: Vec<(String, (Option<String>, bool))>) {
-    for (key, (value, exported)) in saved.into_iter().rev() {
-        match value {
-            Some(value) => proc.set_env(&key, value),
-            None => proc.unset_env(&key),
-        };
-        proc.set_exported(&key, exported);
     }
 }
 
@@ -4000,22 +3998,14 @@ async fn run_pipeline(
             let name = expanded_args[0][0].clone();
             let args: Vec<String> = expanded_args[0][1..].to_vec();
 
-            // A regular builtin sees its prefix assignments, exported, for this command
-            // only; the previous values come back when it ends. `local` is left out, since
-            // it would save the temporary value as the one to restore when the function returns.
-            let mut saved_env = Vec::new();
-            if !is_special(&name) && name != "local" {
-                for (k, v) in &expanded_env[0] {
-                    let prev = (
-                        shell_proc.get_env(k).map(str::to_string),
-                        shell_proc.is_exported(k),
-                    );
-                    if shell_proc.set_env(k, v) {
-                        shell_proc.set_exported(k, true);
-                        saved_env.push((k.clone(), prev));
-                    }
-                }
-            }
+            // `local` is left out, since it would save the temporary value as the one to
+            // restore when the function returns.
+            let prefix_env: &[(String, String)] = if !is_special(&name) && name != "local" {
+                &expanded_env[0]
+            } else {
+                &[]
+            };
+            shell_proc.push_prefix_scope(prefix_env, false);
 
             let mut io_proc = shell_proc.fork();
             // Inherit stdin from shell_proc if present (e.g. CompoundPipeline). A stdin
@@ -4046,7 +4036,7 @@ async fn run_pipeline(
                 shell_proc.err_msg(&format!("strands-shell: {e}"));
                 shell_proc.clear_err_tx();
                 give_stdin(shell_proc, kept_stdin);
-                restore_env(shell_proc, saved_env);
+                shell_proc.pop_prefix_scope();
                 return (1, String::new());
             }
             // Builtin diagnostics follow the command's own stderr redirection.
@@ -4130,7 +4120,7 @@ async fn run_pipeline(
                     }),
                 )
                 .await;
-            restore_env(shell_proc, saved_env);
+            shell_proc.pop_prefix_scope();
             if let Err(e) = &result {
                 shell_proc.err_msg(&format!("strands-shell: {name}: {e}"));
             }
@@ -4165,6 +4155,7 @@ async fn run_pipeline(
             .filter(|_| !skip_function)
             .cloned()
         {
+            shell_proc.push_prefix_scope(&expanded_env[0], true);
             let saved_args =
                 std::mem::replace(&mut shell_proc.args, expanded_args[0][1..].to_vec());
             shell_proc.push_local_scope();
@@ -4208,6 +4199,7 @@ async fn run_pipeline(
             shell_proc.depth -= 1;
             shell_proc.pop_local_scope();
             shell_proc.args = saved_args;
+            shell_proc.pop_prefix_scope();
             let func_output = if capture {
                 std::mem::take(&mut shell_proc.captured_output)
             } else {
@@ -4238,10 +4230,11 @@ async fn run_pipeline(
     let (stdin_back, mut stdin_returned) = tokio::sync::oneshot::channel();
     let mut stdin_back = (!redirects_stdin).then_some(stdin_back);
 
-    // Apply per-command env prefixes, which the command sees exported
+    // Apply per-command env prefixes, which the command sees exported. A plain set, so
+    // `RANDOM=` reaches the command as a value rather than seeding the stage.
     for (i, env) in expanded_env.iter().enumerate() {
         for (k, v) in env {
-            procs[i].set_env(k, v);
+            procs[i].set_plain_env(k, v);
             procs[i].set_exported(k, true);
         }
     }

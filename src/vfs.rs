@@ -560,6 +560,30 @@ impl Vfs {
         }
     }
 
+    /// Write `data` at byte `offset`, zero-filling any gap past the end.
+    pub fn write_at(&mut self, ino: Ino, offset: usize, data: &[u8]) -> io::Result<()> {
+        let max = self.max_file_size;
+        let inode = self.get_mut(ino)?;
+        match &mut inode.data {
+            InodeData::File(buf) => {
+                let end = offset + data.len();
+                if max > 0 && end > max {
+                    return Err(io::Error::other("file size limit exceeded"));
+                }
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                buf[offset..end].copy_from_slice(data);
+                inode.mtime = SystemTime::now();
+                Ok(())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            )),
+        }
+    }
+
     /// List directory entries (excluding . and ..).
     pub fn read_dir(&self, ino: Ino) -> io::Result<Vec<(String, Ino)>> {
         match &self.get(ino)?.data {
@@ -848,10 +872,56 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
     {
         // Create /bin symlinks for all known commands on WASM
         let cmds = [
-            "base64", "basename", "cat", "chmod", "cp", "cut", "date", "dirname", "echo", "env",
-            "false", "grep", "head", "id", "jq", "ln", "ls", "mkdir", "mktemp", "mv", "pwd",
-            "readlink", "rev", "rm", "rmdir", "sed", "sort", "tail", "tee", "touch", "tr", "true",
-            "uname", "uniq", "wc", "whoami",
+            "base64",
+            "basename",
+            "cat",
+            "chmod",
+            "comm",
+            "cp",
+            "cut",
+            "date",
+            "dirname",
+            "du",
+            "echo",
+            "env",
+            "false",
+            "fold",
+            "grep",
+            "head",
+            "hostname",
+            "id",
+            "jq",
+            "ln",
+            "ls",
+            "md5sum",
+            "mkdir",
+            "mktemp",
+            "mv",
+            "nl",
+            "paste",
+            "pwd",
+            "readlink",
+            "realpath",
+            "rev",
+            "rm",
+            "rmdir",
+            "sed",
+            "seq",
+            "sha256sum",
+            "sort",
+            "stat",
+            "tac",
+            "tail",
+            "tee",
+            "touch",
+            "tr",
+            "tree",
+            "true",
+            "uname",
+            "uniq",
+            "wc",
+            "whoami",
+            "yes",
         ];
         for name in cmds {
             let path = format!("/bin/{name}");

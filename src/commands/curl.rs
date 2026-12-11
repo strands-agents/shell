@@ -1,3 +1,4 @@
+use crate::http_credentials::ResponseCredentials;
 use crate::prelude::*;
 
 const HELP: &str = "Usage: curl [OPTIONS] URL
@@ -379,6 +380,8 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut redirects_left = max_redirects;
     // `-I` shows the headers of every redirect hop, not just the last.
     let mut hop_headers = String::new();
+    let mut credentials = ResponseCredentials::default();
+    let mut reported_modification = false;
     let resp = loop {
         // Build header list for this request
         let mut req_headers: Vec<(String, String)> = Vec::new();
@@ -411,10 +414,13 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
         }
 
         // Inject credentials (only for original URL, not redirects)
-        if redirects_left == max_redirects {
+        let initial_request = redirects_left == max_redirects;
+        let mut request_url = current_url.clone();
+        if initial_request {
             // Query param credentials — modify URL
-            let mut request_url = current_url.clone();
-            for (name, value) in os.resolve_credential(&current_url, &method) {
+            let injected = os.resolve_credential(&current_url, &method);
+            credentials = ResponseCredentials::from_injected(&injected)?;
+            for (name, value) in injected {
                 if name == "__query_param__" {
                     // The parameter goes into the query, ahead of any fragment:
                     // after a `#` it is part of the fragment and never sent.
@@ -460,154 +466,95 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 let b64 = crate::os::base64_encode(&encoded);
                 req_headers.push(("Authorization".to_string(), format!("Basic {}", b64)));
             }
-
-            let http_req = crate::os::HttpRequest {
-                method: method.clone(),
-                url: request_url,
-                headers: req_headers,
-                body: data.as_ref().map(|d| d.as_bytes().to_vec()),
-                insecure,
-                max_response,
-            };
-
-            let r = match within(deadline, os.http_request(http_req)).await {
-                Ok(r) => r,
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    if (!silent || show_error)
-                        && let Some(ref mut w) = err
-                    {
-                        wprintln!(w, "curl: (28) Operation timed out")?;
-                    }
-                    break Err(28);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    if let Some(ref mut w) = err {
-                        wprintln!(w, "curl: {}", e)?;
-                    }
-                    break Err(1);
-                }
-                Err(e) => {
-                    if (!silent || show_error)
-                        && let Some(ref mut w) = err
-                    {
-                        wprintln!(w, "curl: (6) {}", e)?;
-                    }
-                    break Err(6);
-                }
-            };
-
-            if redirects_left > 0
-                && (301..=308).contains(&r.status)
-                && let Some(loc) = r
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                    .map(|(_, v)| v.clone())
-                    .filter(|loc| !loc.is_empty())
-            {
-                let next = if is_absolute(&loc) {
-                    loc
-                } else if loc.starts_with("//") {
-                    let scheme = current_url
-                        .split_once("://")
-                        .map_or("http", |(scheme, _)| scheme);
-                    format!("{scheme}:{loc}")
-                } else if loc.starts_with('/') {
-                    let scheme_end = current_url.find("://").map(|i| i + 3).unwrap_or(0);
-                    let host_end = current_url[scheme_end..]
-                        .find('/')
-                        .map(|i| i + scheme_end)
-                        .unwrap_or(current_url.len());
-                    format!("{}{loc}", &current_url[..host_end])
-                } else {
-                    resolve_relative(&current_url, &loc)
-                };
-                if verbose && let Some(ref mut w) = err {
-                    wprintln!(w, "* Redirecting to {next}")?;
-                }
-                if head {
-                    hop_headers.push_str(&header_block(&r));
-                }
-                current_url = next;
-                redirects_left -= 1;
-                continue;
-            }
-            break Ok(r);
-        } else {
-            // Redirect hop — minimal headers, no credentials
-            let http_req = crate::os::HttpRequest {
-                method: method.clone(),
-                url: current_url.clone(),
-                headers: req_headers,
-                body: None,
-                insecure,
-                max_response,
-            };
-
-            let r = match within(deadline, os.http_request(http_req)).await {
-                Ok(r) => r,
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    if (!silent || show_error)
-                        && let Some(ref mut w) = err
-                    {
-                        wprintln!(w, "curl: (28) Operation timed out")?;
-                    }
-                    break Err(28);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    if let Some(ref mut w) = err {
-                        wprintln!(w, "curl: {}", e)?;
-                    }
-                    break Err(1);
-                }
-                Err(e) => {
-                    if (!silent || show_error)
-                        && let Some(ref mut w) = err
-                    {
-                        wprintln!(w, "curl: (6) {}", e)?;
-                    }
-                    break Err(6);
-                }
-            };
-
-            if redirects_left > 0
-                && (301..=308).contains(&r.status)
-                && let Some(loc) = r
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                    .map(|(_, v)| v.clone())
-                    .filter(|loc| !loc.is_empty())
-            {
-                let next = if is_absolute(&loc) {
-                    loc
-                } else if loc.starts_with("//") {
-                    let scheme = current_url
-                        .split_once("://")
-                        .map_or("http", |(scheme, _)| scheme);
-                    format!("{scheme}:{loc}")
-                } else if loc.starts_with('/') {
-                    let scheme_end = current_url.find("://").map(|i| i + 3).unwrap_or(0);
-                    let host_end = current_url[scheme_end..]
-                        .find('/')
-                        .map(|i| i + scheme_end)
-                        .unwrap_or(current_url.len());
-                    format!("{}{loc}", &current_url[..host_end])
-                } else {
-                    resolve_relative(&current_url, &loc)
-                };
-                if verbose && let Some(ref mut w) = err {
-                    wprintln!(w, "* Redirecting to {next}")?;
-                }
-                if head {
-                    hop_headers.push_str(&header_block(&r));
-                }
-                current_url = next;
-                redirects_left -= 1;
-                continue;
-            }
-            break Ok(r);
         }
+        let http_req = crate::os::HttpRequest {
+            method: method.clone(),
+            url: request_url,
+            headers: req_headers,
+            body: if initial_request {
+                data.as_ref().map(|d| d.as_bytes().to_vec())
+            } else {
+                None
+            },
+            insecure,
+            max_response,
+        };
+
+        let result = within(deadline, credentials.send(os, http_req))
+            .await
+            .and_then(|response| credentials.protect(response, redirects_left > 0, &method));
+        let (r, modified) = match result {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                if (!silent || show_error)
+                    && let Some(ref mut w) = err
+                {
+                    wprintln!(w, "curl: (28) Operation timed out")?;
+                }
+                break Err(28);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Some(ref mut w) = err {
+                    wprintln!(w, "curl: {}", e)?;
+                }
+                break Err(1);
+            }
+            Err(e) => {
+                if (!silent || show_error)
+                    && let Some(ref mut w) = err
+                {
+                    wprintln!(w, "curl: (6) {}", e)?;
+                }
+                break Err(6);
+            }
+        };
+        if modified && !reported_modification {
+            if let Some(ref mut w) = err {
+                wprintln!(
+                    w,
+                    "curl: note: response modified to protect a request credential"
+                )?;
+            }
+            reported_modification = true;
+        }
+
+        if redirects_left > 0
+            && (301..=308).contains(&r.status)
+            && let Some(loc) = r
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.clone())
+                .filter(|loc| !loc.is_empty())
+        {
+            let next = if is_absolute(&loc) {
+                loc
+            } else if loc.starts_with("//") {
+                let scheme = current_url
+                    .split_once("://")
+                    .map_or("http", |(scheme, _)| scheme);
+                format!("{scheme}:{loc}")
+            } else if loc.starts_with('/') {
+                let scheme_end = current_url.find("://").map(|i| i + 3).unwrap_or(0);
+                let host_end = current_url[scheme_end..]
+                    .find('/')
+                    .map(|i| i + scheme_end)
+                    .unwrap_or(current_url.len());
+                format!("{}{loc}", &current_url[..host_end])
+            } else {
+                resolve_relative(&current_url, &loc)
+            };
+            if verbose && let Some(ref mut w) = err {
+                wprintln!(w, "* Redirecting to {next}")?;
+            }
+            if head {
+                hop_headers.push_str(&header_block(&r));
+            }
+            current_url = next;
+            redirects_left -= 1;
+            continue;
+        }
+        break Ok(r);
     };
     let resp = match resp {
         Ok(resp) => resp,
