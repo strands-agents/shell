@@ -1,0 +1,7 @@
+status: 0
+stderr: empty
+--- stdout
+-d: 0
+-m: 0
+pattern: 0
+some unknown: 0

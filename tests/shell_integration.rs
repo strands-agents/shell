@@ -3349,13 +3349,55 @@ expect!(
     "help cd",
     "cd: cd [DIR]\n    Change the current directory to DIR, or to $HOME with no DIR.\n    `cd -` changes to $OLDPWD."
 );
+/// The quoted names in each `"name" | "name" =>` arm of `fn_name`'s match in `path`.
+fn match_arm_names(path: &str, fn_name: &str) -> Vec<String> {
+    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    let text = std::fs::read_to_string(&full).unwrap();
+    let body = &text[text.find(&format!("fn {fn_name}(")).unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    body.split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn help_covers_every_builtin() {
+    let mut names = match_arm_names("src/builtins/mod.rs", "lookup");
+    names.extend(match_arm_names("src/exec.rs", "runs_in_executor"));
+    assert!(names.contains(&"which".to_string()) && names.contains(&"exec".to_string()));
+    let script = format!(
+        "for b in {}; do case $(help -s \"$b\") in \"$b: \"*) ;; *) echo \"$b\";; esac; done",
+        names
+            .iter()
+            .map(|n| format!("'{n}'"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run(&script).await;
+        assert_eq!(out.stdout, "", "builtins without a help topic");
+    }));
+}
+expect!(help_which, "help -s which", "which: which [-a] NAME...");
 expect!(
-    help_covers_every_builtin,
-    "for b in : . [ alias break builtin cd command continue echo eval exec exit export \
-     false find getopts hash help local lua printf pwd read readonly return set shift \
-     shopt source test trap true type umask unalias unset wait xargs; do \
-     case $(help -s \"$b\") in \"$b: \"*) ;; *) echo \"$b\";; esac; done",
-    ""
+    help_read_lists_delimiter,
+    "help read | grep -c -e '^ *-d DELIM '",
+    "1"
+);
+expect!(
+    help_export_lists_n,
+    "help -s export",
+    "export: export [-n] NAME[=VALUE]..."
+);
+expect!(
+    help_find_lists_delete,
+    "help find | grep -c -e '-delete'",
+    "1"
 );
 expect!(
     help_lists_builtins_and_commands,
