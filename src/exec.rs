@@ -1770,6 +1770,22 @@ async fn apply_redirects(
                     .map_err(|e| format!("{target}: {e}"))?;
                 let _ = proc.dup2(opened, *fd);
             }
+            Redirect::DupWrite(STDOUT, word)
+                if names_file(target) && splits(proc, word, target) =>
+            {
+                return Err(format!("{target}: ambiguous redirect"));
+            }
+            // `>&word` with a word that isn't an fd number or `-` is `>word 2>&1`.
+            Redirect::DupWrite(STDOUT, _) if names_file(target) => {
+                let opened = os
+                    .open(proc, target, OpenFlags::write())
+                    .await
+                    .map_err(|e| format!("{target}: {e}"))?;
+                let _ = proc.dup2(opened, STDOUT);
+                proc.dup_fd(STDOUT, STDERR)
+                    .await
+                    .map_err(|e| format!("{target}: {e}"))?;
+            }
             Redirect::DupWrite(fd, _) | Redirect::DupRead(fd, _) => {
                 if target == "-" {
                     proc.close(*fd);
@@ -2604,7 +2620,20 @@ async fn execute_item(
                         },
                         _ => continue,
                     };
-                    if let Redirect::DupWrite(..) = redir {
+                    let dup_to_file =
+                        matches!(redir, Redirect::DupWrite(STDOUT, _)) && names_file(target);
+                    if let Redirect::DupWrite(_, word) = redir
+                        && dup_to_file
+                        && splits(proc, word, target)
+                    {
+                        if !stdin_expanded.is_empty() {
+                            proc.close(STDIN);
+                            saved_stdin.transfer_fd(STDIN, proc);
+                        }
+                        proc.err_msg(&format!("strands-shell: {target}: ambiguous redirect"));
+                        return Ok(1);
+                    }
+                    if matches!(redir, Redirect::DupWrite(..)) && !dup_to_file {
                         sinks[index] = match target.as_str() {
                             "1" => sinks[0],
                             "2" => sinks[1],
@@ -2620,6 +2649,9 @@ async fn execute_item(
                         Ok(fd) => {
                             if let Ok(w) = proc.take_writer(fd) {
                                 sinks[index] = GroupSink::File(writers.len());
+                                if dup_to_file {
+                                    sinks[1] = sinks[0];
+                                }
                                 writers.push((target, w, String::new()));
                             }
                         }
@@ -3756,6 +3788,27 @@ async fn report_finished(
             RECORD_FAILURE_STATUS
         }
     }
+}
+
+/// Whether the target of `>&target` names a file rather than an fd: not `N`, `-`, `N-` or `-…`.
+fn names_file(target: &str) -> bool {
+    let fd = target.strip_suffix('-').unwrap_or(target);
+    !target.starts_with('-') && !fd.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether an unquoted expansion in `word` leaves IFS characters in `target`, which bash would
+/// field-split. Refusing it keeps `v=" 2"; >&$v` and `v="a b"; >&$v` from creating files.
+fn splits(proc: &Process, word: &Word, target: &str) -> bool {
+    let ifs = proc.env.get("IFS").map_or(" \t\n", String::as_str);
+    word.iter().any(|part| {
+        matches!(
+            part,
+            WordPart::Var(_)
+                | WordPart::VarOp(..)
+                | WordPart::DollarParen(_)
+                | WordPart::Backtick(_)
+        )
+    }) && target.chars().any(|c| ifs.contains(c))
 }
 
 /// Whether `redirects` replace stdin, other than `0<&0`.

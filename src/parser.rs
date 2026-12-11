@@ -467,6 +467,10 @@ enum Token {
     DupOut,
     /// `<&` or `N<&`
     DupIn,
+    /// `&>`
+    AmpOut,
+    /// `&>>`
+    AmpAppend,
     LParen,
     RParen,
     Amp,
@@ -491,6 +495,8 @@ fn tok_name(tok: &Token) -> &str {
         Token::RedirectReadWrite => "<>",
         Token::DupOut => ">&",
         Token::DupIn => "<&",
+        Token::AmpOut => "&>",
+        Token::AmpAppend => "&>>",
         Token::LParen => "(",
         Token::RParen => ")",
         Token::Amp => "&",
@@ -1020,6 +1026,14 @@ fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<Str
                 if chars.peek() == Some(&'&') {
                     chars.next();
                     tokens.push(Token::And);
+                } else if chars.peek() == Some(&'>') {
+                    chars.next();
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                        tokens.push(Token::AmpAppend);
+                    } else {
+                        tokens.push(Token::AmpOut);
+                    }
                 } else {
                     tokens.push(Token::Amp);
                 }
@@ -1349,6 +1363,15 @@ fn collect_compound_pipe(
             Token::RedirectReadWrite => Redirect::ReadWrite(fd_prefix.unwrap_or(0), word),
             Token::DupOut => Redirect::DupWrite(fd_prefix.unwrap_or(1), word),
             Token::DupIn => Redirect::DupRead(fd_prefix.unwrap_or(0), word),
+            // `&>word` is `>word 2>&1`.
+            Token::AmpOut | Token::AmpAppend => {
+                redirects.push(if tok == Token::AmpOut {
+                    Redirect::Write(1, word)
+                } else {
+                    Redirect::Append(1, word)
+                });
+                Redirect::DupWrite(2, vec![WordPart::Literal("1".into())])
+            }
             Token::HereDoc => {
                 let delim = word_to_str(&word).unwrap_or_default();
                 let quoted = word
@@ -2071,6 +2094,8 @@ fn is_redirect_token(tok: &Token) -> bool {
             | Token::RedirectReadWrite
             | Token::DupOut
             | Token::DupIn
+            | Token::AmpOut
+            | Token::AmpAppend
             | Token::HereDoc
             | Token::HereDocStrip
     )
@@ -2110,6 +2135,8 @@ fn build_pipeline(tokens: &[&Token]) -> Result<Pipeline, String> {
             | Token::RedirectReadWrite
             | Token::DupOut
             | Token::DupIn
+            | Token::AmpOut
+            | Token::AmpAppend
             | Token::HereDoc
             | Token::HereDocStrip => {
                 let tok = tokens[i].clone();
@@ -2126,6 +2153,14 @@ fn build_pipeline(tokens: &[&Token]) -> Result<Pipeline, String> {
                     Token::RedirectReadWrite => Redirect::ReadWrite(fd_prefix.unwrap_or(0), word),
                     Token::DupOut => Redirect::DupWrite(fd_prefix.unwrap_or(1), word),
                     Token::DupIn => Redirect::DupRead(fd_prefix.unwrap_or(0), word),
+                    Token::AmpOut | Token::AmpAppend => {
+                        redirects.push(if tok == Token::AmpOut {
+                            Redirect::Write(1, word)
+                        } else {
+                            Redirect::Append(1, word)
+                        });
+                        Redirect::DupWrite(2, vec![WordPart::Literal("1".into())])
+                    }
                     Token::HereDoc => {
                         let delim = word_to_str(&word).unwrap_or_default();
                         let quoted = word.iter().any(|p| {
@@ -2259,6 +2294,21 @@ mod tests {
         ] {
             assert_eq!(p(adjacent).unwrap(), p(spaced).unwrap(), "{adjacent}");
         }
+    }
+
+    #[test]
+    fn amp_redirect_is_stdout_then_stderr_to_stdout() {
+        for (amp, spelled) in [
+            ("echo hi &>out", "echo hi >out 2>&1"),
+            ("echo hi&>>out", "echo hi >>out 2>&1"),
+            ("{ echo hi; } &>out", "{ echo hi; } >out 2>&1"),
+        ] {
+            assert_eq!(p(amp).unwrap(), p(spelled).unwrap(), "{amp}");
+        }
+        assert_eq!(
+            p("echo hi & >out").unwrap()[0].1,
+            Some(Connector::Background)
+        );
     }
 
     #[test]

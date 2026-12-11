@@ -1386,6 +1386,120 @@ fn redir_dup_input_target_before_redirect() {
     }));
 }
 
+// `&>f`, `&>>f` and `>&f` send stdout and stderr to `f`. Expected outputs are bash's.
+#[test]
+fn redir_both_streams_to_file() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (cmd, status, stdout, stderr) in [
+            ("ls /missing &>/dev/null", 2, "", ""),
+            ("ls /missing &>/dev/null; echo rc=$?", 0, "rc=2\n", ""),
+            ("echo hi &>/tmp/f; wait; cat /tmp/f", 0, "hi\n", ""),
+            (
+                "f() { echo o; echo e >&2; }; f &>/tmp/f; cat /tmp/f",
+                0,
+                "o\ne\n",
+                "",
+            ),
+            (
+                "echo a >/tmp/f; { echo b >&2; } &>>/tmp/f; cat /tmp/f",
+                0,
+                "a\nb\n",
+                "",
+            ),
+            ("echo a&>/tmp/f; cat /tmp/f", 0, "a\n", ""),
+            (
+                "echo old >/tmp/f; echo new &>/tmp/f; cat /tmp/f",
+                0,
+                "new\n",
+                "",
+            ),
+            ("echo hi &>/tmp/f | cat; cat /tmp/f", 0, "hi\n", ""),
+            ("echo n &>2; cat 2", 0, "n\n", ""),
+            ("ls /missing >&/dev/null", 2, "", ""),
+            (
+                "echo hi >&/tmp/f; echo rc=$?; cat /tmp/f",
+                0,
+                "rc=0\nhi\n",
+                "",
+            ),
+            ("echo hi 1>&/tmp/f; cat /tmp/f", 0, "hi\n", ""),
+            ("x=/tmp/f; echo hi >&$x; cat /tmp/f", 0, "hi\n", ""),
+            (
+                "{ echo o; echo e >&2; } >&/tmp/f; cat /tmp/f",
+                0,
+                "o\ne\n",
+                "",
+            ),
+            ("echo q >&/tmp/f 2>/dev/null; cat /tmp/f", 0, "q\n", ""),
+            (
+                "if command -v cd >&/dev/null; then echo yes; fi",
+                0,
+                "yes\n",
+                "",
+            ),
+            // `&` alone, `>&N` and `>&-` keep their meaning.
+            ("echo bg & wait", 0, "bg\n", ""),
+            ("echo e >&2", 0, "", "e\n"),
+            ("echo a >&- 2>/dev/null; echo b", 0, "b\n", ""),
+            // Only fd 1 can take a file name; `N-` and `-…` aren't file names.
+            (
+                "{ echo hi 2>&f; } 2>/dev/null; echo rc=$?; [ -e f ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "",
+            ),
+            (
+                "{ echo hi >&2-; } 2>/dev/null; [ -e 2- ] || echo none",
+                0,
+                "none\n",
+                "",
+            ),
+            (
+                "{ echo hi >&-1; } 2>/dev/null; [ -e -1 ] || echo none",
+                0,
+                "none\n",
+                "",
+            ),
+            // A padded fd number or `-` from an unquoted variable still fails and creates no file.
+            (
+                "v=' 2'; { echo hi >&$v; } 2>/dev/null; echo rc=$?; [ -e ' 2' ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "",
+            ),
+            (
+                "v=' - '; { echo hi >&$v; } 2>/dev/null; echo rc=$?; [ -e ' - ' ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "",
+            ),
+            // An unquoted expansion that would split is ambiguous; a quoted one is a file name.
+            (
+                "v='a b'; f() { echo o; }; f >&$v; echo rc=$?; [ -e 'a b' ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "strands-shell: a b: ambiguous redirect\n",
+            ),
+            (
+                "v='a b'; { echo o; } >&$v; echo rc=$?; [ -e 'a b' ] || echo none",
+                0,
+                "rc=1\nnone\n",
+                "strands-shell: a b: ambiguous redirect\n",
+            ),
+            ("echo hi >&\"q z\"; cat 'q z'", 0, "hi\n", ""),
+            ("echo hi >&\" 2\"; cat ' 2'", 0, "hi\n", ""),
+            ("v='q z'; echo hi >&\"$v\"; cat 'q z'", 0, "hi\n", ""),
+        ] {
+            let mut shell = Shell::builder().build().unwrap();
+            let out = shell.run(cmd).await;
+            assert_eq!(out.status, status, "{cmd}: status");
+            assert_eq!(out.stdout, stdout, "{cmd}: stdout");
+            assert_eq!(out.stderr, stderr, "{cmd}: stderr");
+        }
+    }));
+}
+
 // Redirect in variable expansion
 expect!(
     redir_var_filename,
