@@ -2537,6 +2537,206 @@ fn find_newer_missing_reference_fails() {
     );
 }
 
+// ── find -delete ─────────────────────────────────────────────────────
+
+#[test]
+fn find_delete_removes_entries_before_their_directory() {
+    let out = find_run(
+        "mkdir -p /tmp/fdl/a/b && touch /tmp/fdl/a/b/c /tmp/fdl/x",
+        "find /tmp/fdl -delete; echo st=$?; test -e /tmp/fdl || echo gone",
+    );
+    assert_eq!(out.stdout, "st=0\ngone\n");
+    assert_eq!(out.stderr, "");
+}
+
+#[test]
+fn find_delete_visits_entries_first_under_print() {
+    let out = find_run(
+        "mkdir -p /tmp/fdo/k && touch /tmp/fdo/k/l",
+        "find /tmp/fdo -print -delete",
+    );
+    assert_eq!(out.stdout, "/tmp/fdo/k/l\n/tmp/fdo/k\n/tmp/fdo\n");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+}
+
+#[test]
+fn find_delete_with_predicates_keeps_the_rest_and_prints_nothing() {
+    let out = find_run(
+        "mkdir -p /tmp/fdp/sub && touch /tmp/fdp/a.log /tmp/fdp/b.txt /tmp/fdp/sub/c.log",
+        "find /tmp/fdp -type f -name '*.log' -delete; find /tmp/fdp | sort",
+    );
+    assert_eq!(out.stdout, "/tmp/fdp\n/tmp/fdp/b.txt\n/tmp/fdp/sub\n");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+}
+
+#[test]
+fn find_delete_reports_a_non_empty_directory_and_continues() {
+    let out = find_run(
+        "mkdir -p /tmp/fdn/d1/x /tmp/fdn/d2 && touch /tmp/fdn/d1/x/f",
+        "find /tmp/fdn -name 'd*' -delete; echo st=$?; find /tmp/fdn | sort",
+    );
+    assert_eq!(
+        out.stdout,
+        "st=1\n/tmp/fdn\n/tmp/fdn/d1\n/tmp/fdn/d1/x\n/tmp/fdn/d1/x/f\n"
+    );
+    assert_eq!(
+        out.stderr.trim(),
+        "find: cannot delete '/tmp/fdn/d1': directory not empty"
+    );
+}
+
+#[test]
+fn find_delete_empty_removes_directories_emptied_below_them() {
+    let out = find_run(
+        "mkdir -p /tmp/fde/a/b/c /tmp/fde/keep && echo x > /tmp/fde/keep/f",
+        "find /tmp/fde -empty -delete; find /tmp/fde | sort",
+    );
+    assert_eq!(out.stdout, "/tmp/fde\n/tmp/fde/keep\n/tmp/fde/keep/f\n");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+}
+
+#[test]
+fn find_delete_leaves_the_dot_starting_point() {
+    let out = find_run(
+        "mkdir -p /tmp/fdd/a && touch /tmp/fdd/a/b /tmp/fdd/c",
+        "cd /tmp/fdd && find . -delete; echo st=$?; ls /tmp/fdd; test -d /tmp/fdd && echo kept",
+    );
+    assert_eq!(out.stdout, "st=0\nkept\n");
+    assert_eq!(out.stderr, "");
+}
+
+#[test]
+fn find_delete_refuses_other_paths_ending_in_dot() {
+    for start in ["./", "./.", ".//", ".."] {
+        let out = find_run(
+            "mkdir -p /tmp/fdx/w/a && touch /tmp/fdx/w/a/b",
+            &format!(
+                "cd /tmp/fdx/w && find {start} -maxdepth 0 -delete; echo st=$?; test -d /tmp/fdx/w && echo kept"
+            ),
+        );
+        assert_eq!(out.stdout, "st=1\nkept\n", "{start}");
+        assert_eq!(
+            out.stderr.trim(),
+            format!("find: cannot delete '{start}': Invalid argument"),
+        );
+    }
+}
+
+#[test]
+fn find_delete_refuses_the_root_directory() {
+    // GNU find would empty the whole tree here; like `rm -r /`, refuse up
+    // front and delete nothing, not even under the other start paths.
+    for (cd, start) in [
+        ("/", "/"),
+        ("/", "//"),
+        ("/", "/tmp/.."),
+        ("/", "."),
+        ("/tmp", ".."),
+    ] {
+        let out = find_run(
+            "mkdir -p /tmp/fdroot && touch /tmp/fdroot/a",
+            &format!(
+                "cd {cd} && find /tmp/fdroot {start} -delete; echo st=$?; test -e /tmp/fdroot/a && echo kept"
+            ),
+        );
+        assert_eq!(out.stdout, "st=1\nkept\n", "{start}");
+        assert_eq!(
+            out.stderr.trim(),
+            format!(
+                "find: '{start}': -delete from the root directory not supported; start from a subdirectory"
+            ),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn find_delete_removes_symlinks_not_their_targets_on_a_direct_bind() {
+    let dir = TestDir::new("lsh_find_delete_links");
+    std::fs::create_dir_all(dir.join("t/sub")).unwrap();
+    std::fs::create_dir_all(dir.join("d")).unwrap();
+    std::fs::write(dir.join("t/f"), "x").unwrap();
+    std::fs::write(dir.join("t/sub/g"), "x").unwrap();
+    std::os::unix::fs::symlink("../t", dir.join("d/ldir")).unwrap();
+    std::os::unix::fs::symlink("../t/f", dir.join("d/lfile")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.join("d/dangling")).unwrap();
+    let (rt, local) = rt();
+    let out = rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/b")
+            .build()
+            .unwrap();
+        let typed = shell.run("find /b/d -type l -name 'l*' -delete").await;
+        assert_eq!(typed.status, 0, "{}", typed.stderr);
+        assert!(dir.join("d/dangling").symlink_metadata().is_ok());
+        assert!(dir.join("d/ldir").symlink_metadata().is_err());
+        shell.run("find /b/d -delete").await
+    }));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!dir.join("d").exists());
+    assert!(dir.join("t/f").exists());
+    assert!(dir.join("t/sub/g").exists());
+}
+
+#[test]
+fn find_delete_refuses_exec_each() {
+    let out = find_run(
+        "mkdir -p /tmp/fdc && touch /tmp/fdc/a",
+        "find /tmp/fdc -type f -exec false ';' -delete; echo st=$?; ls /tmp/fdc",
+    );
+    assert_eq!(out.stdout, "st=1\na\n");
+    assert_eq!(
+        out.stderr.trim(),
+        "find: -delete with -exec ... ; not supported; use grep -rl PATTERN DIR | xargs rm"
+    );
+}
+
+#[test]
+fn find_delete_reports_a_kernel_refusal() {
+    let out = find_run(
+        "mkdir -p /tmp/fdr/s && touch /tmp/fdr/s/t /tmp/fdr/u && chmod 555 /tmp/fdr/s",
+        "find /tmp/fdr /bin/cat -delete; echo st=$?; find /tmp/fdr | sort; test -e /bin/cat && echo kept",
+    );
+    assert_eq!(
+        out.stdout,
+        "st=1\n/tmp/fdr\n/tmp/fdr/s\n/tmp/fdr/s/t\nkept\n"
+    );
+    let errors: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(errors.len(), 4, "{}", out.stderr);
+    for (line, path) in errors
+        .iter()
+        .zip(["/tmp/fdr/s/t", "/tmp/fdr/s", "/tmp/fdr", "/bin/cat"])
+    {
+        assert!(
+            line.starts_with(&format!("find: cannot delete '{path}': ")),
+            "{}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn find_delete_on_a_readonly_bind_fails() {
+    let dir = TestDir::new("lsh_find_delete_ro");
+    std::fs::write(dir.join("keep.txt"), "x").unwrap();
+    let (rt, local) = rt();
+    let out = rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct_readonly(dir.to_str().unwrap(), "/mnt/ro")
+            .build()
+            .unwrap();
+        shell.run("find /mnt/ro -name keep.txt -delete").await
+    }));
+    assert_eq!(out.status, 1);
+    assert!(
+        out.stderr
+            .contains("find: cannot delete '/mnt/ro/keep.txt': "),
+        "{}",
+        out.stderr
+    );
+    assert!(dir.join("keep.txt").exists());
+}
+
 // ── xargs builtin ───────────────────────────────────────────────────
 
 expect!(xargs_basic, "printf 'a b c' | xargs echo", "a b c");
@@ -6399,6 +6599,177 @@ expect!(
     "mkdir -p /tmp/proj/bin && ln -s /tmp/proj/bin /tmp/b && echo : > /tmp/proj/bin/run && \
      cd /tmp && dirname \"$(readlink -f b/run)\"",
     "/tmp/proj/bin"
+);
+
+// ── realpath ────────────────────────────────────────────────────────
+macro_rules! realpath_case {
+    ($name:ident, $args:expr, $stdout:expr, $stderr:expr, $status:expr) => {
+        expect_output!(
+            $name,
+            &format!("{READLINK_TREE}realpath {}", $args),
+            $stdout,
+            $stderr,
+            $status
+        );
+    };
+}
+
+realpath_case!(realpath_symlink_chain, "l2", "/tmp/rc/d/f\n", "", 0);
+realpath_case!(realpath_missing_last, "nofile", "/tmp/rc/nofile\n", "", 0);
+realpath_case!(realpath_dangling_link, "dang", "/tmp/rc/missing\n", "", 0);
+realpath_case!(
+    realpath_missing_middle,
+    "no/x",
+    "",
+    "realpath: no/x: No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_file_as_dir,
+    "d/f/x",
+    "",
+    "realpath: d/f/x: Not a directory\n",
+    1
+);
+realpath_case!(
+    realpath_loop,
+    "loopa",
+    "",
+    "realpath: loopa: Too many levels of symbolic links\n",
+    1
+);
+realpath_case!(
+    realpath_empty,
+    "''",
+    "",
+    "realpath: '': No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_keeps_going,
+    "l2 no/x ld/sub",
+    "/tmp/rc/d/f\n/tmp/rc/d/sub\n",
+    "realpath: no/x: No such file or directory\n",
+    1
+);
+realpath_case!(realpath_quiet, "-q no/x l1", "/tmp/rc/d/f\n", "", 1);
+realpath_case!(
+    realpath_e_missing_last,
+    "-e nofile",
+    "",
+    "realpath: nofile: No such file or directory\n",
+    1
+);
+realpath_case!(realpath_m_missing, "-m no/x/../y", "/tmp/rc/no/y\n", "", 0);
+realpath_case!(realpath_z, "-z l1 ld", "/tmp/rc/d/f\0/tmp/rc/d\0", "", 0);
+realpath_case!(realpath_s_link, "-s l2", "/tmp/rc/l2\n", "", 0);
+realpath_case!(
+    realpath_s_dir_link,
+    "--strip ld/sub",
+    "/tmp/rc/ld/sub\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_s_dotdot,
+    "--no-symlinks ld/../l1",
+    "/tmp/rc/l1\n",
+    "",
+    0
+);
+realpath_case!(realpath_s_dangling_last, "-s dang", "/tmp/rc/dang\n", "", 0);
+realpath_case!(
+    realpath_es_dangling,
+    "-es dang",
+    "",
+    "realpath: dang: No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_s_loop,
+    "-s loopa",
+    "",
+    "realpath: loopa: Too many levels of symbolic links\n",
+    1
+);
+realpath_case!(
+    realpath_s_missing_middle,
+    "-s no/x dang/x no/./x no/x/",
+    "/tmp/rc/no/x\n/tmp/rc/dang/x\n/tmp/rc/no/x\n/tmp/rc/no/x\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_s_missing_dotdot,
+    "-s no/x/.. no/.",
+    "",
+    "realpath: no/x/..: No such file or directory\nrealpath: no/.: No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_s_file_as_dir,
+    "-s d/f/x",
+    "",
+    "realpath: d/f/x: Not a directory\n",
+    1
+);
+realpath_case!(
+    realpath_s_relative_to_missing,
+    "-s --relative-to=new/dir d",
+    "../../d\n",
+    "",
+    0
+);
+realpath_case!(realpath_sm_loop, "-sm loopa/x", "/tmp/rc/loopa/x\n", "", 0);
+realpath_case!(
+    realpath_relative_to,
+    "--relative-to=d/sub l2 /",
+    "../f\n../../../..\n",
+    "",
+    0
+);
+realpath_case!(realpath_relative_to_self, "--relative-to d d", ".\n", "", 0);
+realpath_case!(
+    realpath_relative_base,
+    "--relative-base=d d/f l2 . /",
+    "f\nf\n/tmp/rc\n/\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_relative_to_under_base,
+    "--relative-base=d --relative-to=d/sub d/f .",
+    "../f\n/tmp/rc\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_relative_to_outside_base,
+    "--relative-base=d/sub --relative-to=d d/f",
+    "/tmp/rc/d/f\n",
+    "",
+    0
+);
+realpath_case!(
+    realpath_relative_to_missing,
+    "--relative-to=no/x l1",
+    "",
+    "strands-shell: realpath: no/x: No such file or directory\n",
+    1
+);
+realpath_case!(
+    realpath_e_relative_to_file,
+    "-e --relative-to=d/f d",
+    "",
+    "strands-shell: realpath: d/f: Not a directory\n",
+    1
+);
+realpath_case!(
+    realpath_no_operand,
+    "-q",
+    "",
+    "strands-shell: realpath: missing operand\n",
+    1
 );
 
 // ── type builtin extended ───────────────────────────────────────────
