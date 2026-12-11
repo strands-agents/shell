@@ -49,7 +49,21 @@ Our team follows these core principles when designing and implementing features.
 
 When proposing solutions or reviewing code, we reference these principles to guide our decisions. If two approaches seem equally valid, we choose the one that best aligns with our tenets.
 
-### Review a public interface change
+### Adding or changing a command
+
+When you change a command’s behavior, check the reference for the affected option or operation in the [command specifications table](docs/command-compatibility.md#command-specifications-and-compliance). For a new command, add a row with its reference. Test the changed behavior and update **Deviations** in the command’s Notes cell if the change introduces or resolves a difference.
+
+## Review a public interface change
+
+### Product decisions
+
+The [Shell development tenets](#development-tenets) govern what Shell offers and guarantees. If a proposal changes either, explain who needs the change and which product tenet supports it. That decision takes precedence over interface preferences. For example, use *Composability* to weigh adding a built-in command against combining existing commands in a pipeline.
+
+If API review uncovers an unresolved product choice that the interface depends on, raise it with maintainers before settling the interface. An independent product idea can go in a follow-up.
+
+### API design tenets
+
+If only the interface changes, apply the API tenets directly. One example is choosing how a script passes an option that a command already supports.
 
 When a PR changes a public command, configuration key, or library call, show what a caller would write. Name the API design tenet below that explains why you chose that interface. When suggesting a different design, identify the tenet and explain what improves for the caller.
 
@@ -58,12 +72,6 @@ When a PR changes a public command, configuration key, or library call, show wha
 - **Make defaults predictable.** Explain why the default fits the caller's workflow and where they can override it. When both `shell.toml` and a constructor accept an option, show what the caller gets with neither set, with a file setting alone, and with an explicit override. Omitting the argument should preserve the file setting.
 - **Account for existing callers.** Show what an existing caller gets before and after the change. If the caller must update a command or configuration, explain why and show the replacement.
 - **Make failures actionable.** Tell the caller which argument failed and how to correct it. Verify when the caller receives the error, such as when creating a shell or running a command, and how each affected language reports it.
-
-How a script passes an option to a command is an interface choice. Whether Shell should add a built-in command for a task users can already perform with a pipeline is a product decision. When the proposed API depends on a product decision, explain the customer need and cite the relevant [Shell development tenet](#development-tenets). For example, use *Composability* to weigh adding a command against combining existing ones. A product idea that the API can ship without can go in a follow-up.
-
-### Adding or changing a command
-
-When you change a command’s behavior, check the reference for the affected option or operation in the [command specifications table](docs/command-compatibility.md#command-specifications-and-compliance). For a new command, add a row with its reference. Test the changed behavior and update **Deviations** in the command’s Notes cell if the change introduces or resolves a difference.
 
 ## Development Environment
 
