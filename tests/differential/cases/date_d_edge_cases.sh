@@ -9,3 +9,7 @@ for s in @1. @999999999999999999 @67768036191676800 @-67768040609740801 \
   date -d "$s" +%F
   echo "status=$?"
 done
+# The default format pads the year like %Y.
+for s in 0001-01-01T00:00:00Z 0999-12-31 @-62200000000 1000-01-01; do
+  date -d "$s"
+done

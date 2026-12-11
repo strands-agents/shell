@@ -14327,6 +14327,13 @@ expect_streams!(
     "status=1\n",
     "strands-shell: date: invalid date 'xyz'\n"
 );
+expect_streams!(
+    date_d_out_of_range_names_the_floored_seconds,
+    "date -d @-67768040609740800.5; date -d @+67768036191676800; echo \"status=$?\"",
+    "status=1\n",
+    "strands-shell: date: time '-67768040609740801' is out of range\n\
+     strands-shell: date: time '67768036191676800' is out of range\n"
+);
 
 // ── sleep ───────────────────────────────────────────────────────────
 
