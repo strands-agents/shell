@@ -3336,6 +3336,141 @@ shell_test!(
     }
 );
 
+// ── help builtin ────────────────────────────────────────────────────
+
+expect!(help_short, "help -s cd", "cd: cd [DIR]");
+expect!(
+    help_short_alias_name,
+    "help -s [",
+    "[: test EXPR  or  [ EXPR ]"
+);
+expect!(
+    help_details,
+    "help cd",
+    "cd: cd [DIR]\n    Change the current directory to DIR, or to $HOME with no DIR.\n    `cd -` changes to $OLDPWD."
+);
+/// The quoted names in each `"name" | "name" =>` arm of `fn_name`'s match in `path`.
+fn match_arm_names(path: &str, fn_name: &str) -> Vec<String> {
+    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    // A Windows checkout may have CRLF line endings.
+    let text = std::fs::read_to_string(&full)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let body = &text[text.find(&format!("fn {fn_name}(")).unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    body.split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn help_covers_every_builtin() {
+    let mut names = match_arm_names("src/builtins/mod.rs", "lookup");
+    names.extend(match_arm_names("src/exec.rs", "runs_in_executor"));
+    assert!(names.contains(&"which".to_string()) && names.contains(&"exec".to_string()));
+    let script = format!(
+        "for b in {}; do case $(help -s \"$b\") in \"$b: \"*) ;; *) echo \"$b\";; esac; done",
+        names
+            .iter()
+            .map(|n| format!("'{n}'"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run(&script).await;
+        assert_eq!(out.stdout, "", "builtins without a help topic");
+    }));
+}
+expect!(help_which, "help -s which", "which: which [-a] NAME...");
+expect!(
+    help_read_lists_delimiter,
+    "help read | grep -c -e '^ *-d DELIM '",
+    "1"
+);
+expect!(
+    help_export_lists_n,
+    "help -s export",
+    "export: export [-n] NAME[=VALUE]..."
+);
+expect!(
+    help_find_lists_delete,
+    "help find | grep -c -e '-delete'",
+    "1"
+);
+expect!(
+    help_lists_builtins_and_commands,
+    "help | grep -c -e '^  cd \\[DIR\\]$' -e '^  .* grep .*$'",
+    "2"
+);
+expect!(
+    help_runs_command_help,
+    "help cut | head -n 1",
+    "Usage: cut OPTION [FILE]..."
+);
+expect!(
+    help_command_skips_function,
+    "cut() { echo shadowed; }; help cut | head -n 1",
+    "Usage: cut OPTION [FILE]..."
+);
+
+expect!(
+    help_short_command_first_line,
+    "help -s cut",
+    "Usage: cut OPTION [FILE]..."
+);
+expect!(help_after_double_dash, "help -s -- cd", "cd: cd [DIR]");
+
+shell_test!(
+    help_command_not_traced,
+    "set -x; help -s cut",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 0);
+        assert_eq!(out.stdout.trim(), "Usage: cut OPTION [FILE]...");
+        assert_eq!(out.stderr.trim(), "+ help -s cut");
+    }
+);
+
+shell_test!(
+    help_rejects_option,
+    "help -d cd",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 2);
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.stderr.trim(), "strands-shell: help: -d: invalid option");
+    }
+);
+
+shell_test!(
+    help_rejects_unknown,
+    "help nosuch_xyz",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert_eq!(out.stdout, "");
+        assert_eq!(
+            out.stderr.trim(),
+            "strands-shell: help: no help topics match 'nosuch_xyz'"
+        );
+    }
+);
+
+shell_test!(
+    help_reports_unknown_among_known,
+    "help -s cd nosuch_xyz",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.status, 1);
+        assert_eq!(out.stdout.trim(), "cd: cd [DIR]");
+        assert_eq!(
+            out.stderr.trim(),
+            "strands-shell: help: no help topics match 'nosuch_xyz'"
+        );
+    }
+);
+
 // ── Redirections: read-write, dup, close ────────────────────────────
 
 expect!(
