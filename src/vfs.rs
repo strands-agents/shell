@@ -56,6 +56,8 @@ pub struct Inode {
     pub gid: Gid,
     pub nlink: u32,
     pub mtime: SystemTime,
+    /// The access time, which only an explicit time change sets.
+    pub atime: SystemTime,
 }
 
 impl Inode {
@@ -64,6 +66,7 @@ impl Inode {
             InodeData::Dir(_) => 2, // . and parent
             _ => 1,
         };
+        let now = SystemTime::now();
         Self {
             ino: alloc_ino(),
             data,
@@ -71,7 +74,8 @@ impl Inode {
             uid,
             gid,
             nlink,
-            mtime: SystemTime::now(),
+            mtime: now,
+            atime: now,
         }
     }
 }
@@ -106,6 +110,7 @@ impl Vfs {
             gid: ROOT_GID,
             nlink: 2,
             mtime: SystemTime::now(),
+            atime: SystemTime::now(),
         };
         let mut inodes = HashMap::new();
         inodes.insert(ROOT_INO, root);
@@ -298,8 +303,8 @@ impl Vfs {
         let (parent_ino, name) = self.resolve_parent(path)?;
         let inode = Inode::new(InodeData::File(Vec::new()), effective_mode, uid, gid);
         let ino = inode.ino;
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         Ok(ino)
     }
 
@@ -320,9 +325,10 @@ impl Vfs {
             gid,
             nlink: 2,
             mtime: SystemTime::now(),
+            atime: SystemTime::now(),
         };
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         // Increment parent nlink for the ".." entry
         if let Some(p) = self.inodes.get_mut(&parent_ino) {
             p.nlink += 1;
@@ -403,8 +409,8 @@ impl Vfs {
         let (parent_ino, name) = self.resolve_parent(path)?;
         let inode = Inode::new(data, mode, uid, gid);
         let ino = inode.ino;
-        self.inodes.insert(ino, inode);
         self.dir_insert(parent_ino, &name, ino)?;
+        self.inodes.insert(ino, inode);
         Ok(ino)
     }
 
@@ -554,6 +560,30 @@ impl Vfs {
         }
     }
 
+    /// Write `data` at byte `offset`, zero-filling any gap past the end.
+    pub fn write_at(&mut self, ino: Ino, offset: usize, data: &[u8]) -> io::Result<()> {
+        let max = self.max_file_size;
+        let inode = self.get_mut(ino)?;
+        match &mut inode.data {
+            InodeData::File(buf) => {
+                let end = offset + data.len();
+                if max > 0 && end > max {
+                    return Err(io::Error::other("file size limit exceeded"));
+                }
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                buf[offset..end].copy_from_slice(data);
+                inode.mtime = SystemTime::now();
+                Ok(())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            )),
+        }
+    }
+
     /// List directory entries (excluding . and ..).
     pub fn read_dir(&self, ino: Ino) -> io::Result<Vec<(String, Ino)>> {
         match &self.get(ino)?.data {
@@ -628,6 +658,7 @@ impl Vfs {
                     dev: 0,
                     ino: inode.ino,
                     modified: Some(inode.mtime),
+                    accessed: Some(inode.atime),
                 }
             }
         }
@@ -736,6 +767,21 @@ pub fn normalize(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Make a path absolute against `cwd`, then normalize it. An empty path names no file, as in
+/// POSIX.
+pub fn absolute(cwd: &std::path::Path, path: &str) -> io::Result<String> {
+    if path.is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such file or directory: ''",
+        ))
+    } else if path.starts_with('/') {
+        Ok(normalize(path))
+    } else {
+        Ok(normalize(&format!("{}/{}", cwd.display(), path)))
+    }
+}
+
 /// Split a path into (parent, basename).
 fn split_path(path: &str) -> (String, String) {
     let path = normalize(path);
@@ -826,9 +872,57 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
     {
         // Create /bin symlinks for all known commands on WASM
         let cmds = [
-            "basename", "cat", "chmod", "cp", "cut", "date", "diff", "dirname", "echo", "env",
-            "false", "grep", "head", "jq", "ln", "ls", "mkdir", "mktemp", "mv", "pwd", "readlink",
-            "rm", "rmdir", "sed", "sort", "tail", "tee", "touch", "tr", "true", "uniq", "wc",
+            "base64",
+            "basename",
+            "cat",
+            "chmod",
+            "comm",
+            "cp",
+            "cut",
+            "date",
+            "diff",
+            "dirname",
+            "du",
+            "echo",
+            "env",
+            "false",
+            "fold",
+            "grep",
+            "head",
+            "hostname",
+            "id",
+            "jq",
+            "ln",
+            "ls",
+            "md5sum",
+            "mkdir",
+            "mktemp",
+            "mv",
+            "nl",
+            "paste",
+            "pwd",
+            "readlink",
+            "realpath",
+            "rev",
+            "rm",
+            "rmdir",
+            "sed",
+            "seq",
+            "sha256sum",
+            "sort",
+            "stat",
+            "tac",
+            "tail",
+            "tee",
+            "touch",
+            "tr",
+            "tree",
+            "true",
+            "uname",
+            "uniq",
+            "wc",
+            "whoami",
+            "yes",
         ];
         for name in cmds {
             let path = format!("/bin/{name}");

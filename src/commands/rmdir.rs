@@ -21,8 +21,15 @@ async fn cmd_rmdir(os: &dyn Kernel, args: &[String]) -> CommandResult {
     if dirs.is_empty() {
         return Err("rmdir: missing operand".into());
     }
+    let mut ew = None;
     for dir in &dirs {
-        io::remove_dir(os, dir).await?;
+        if let Err(e) = io::remove_dir(os, dir).await {
+            if ew.is_none() {
+                ew = Some(io::stderr()?);
+            }
+            let ew = ew.as_mut().expect("stderr was just taken");
+            wprintln!(ew, "strands-shell: rmdir: {}", e)?;
+        }
     }
-    Ok(0)
+    Ok(i32::from(ew.is_some()))
 }

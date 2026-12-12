@@ -1,0 +1,11 @@
+status: 0
+stderr: empty
+--- stdout
+known: 0
+after --: 0
+test
+[
+read
+unknown: 1
+bad option: 2
+cd

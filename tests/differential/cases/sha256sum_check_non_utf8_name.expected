@@ -1,0 +1,6 @@
+status: 0
+stderr: non-empty
+--- stdout
+status=1
+FAILED open or read
+status=1

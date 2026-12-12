@@ -35,14 +35,14 @@
 
 Agents run shell commands in tight loops: Install deps, run tests, grep for errors, iterate. Those loops need speed and isolation. 
 
-Strands Shell is a Bourne-compatible shell that runs in-process. `grep`, `sed`, `jq`, `curl`, `find`, 50+ commands and it does this without fork, exec, syscalls, or cold starts. You declare what the agent can reach (files, URLs, credentials) and everything else doesn't exist to the agent.
+Strands Shell is a Bourne-compatible shell that runs in-process. `grep`, `sed`, `jq`, `curl`, `find`, 50+ commands and it does this without fork, exec, syscalls, or cold starts. You choose which host files to expose and which URLs receive credentials. The default native kernel permits public destinations and restricts access to private networks.
 
 | | Docker | Cloud sandbox | Strands Shell |
 |---|---|---|---|
 | **Cold start** | ~200ms | ~1s (network) | <1ms |
 | **Isolation** | Container namespace | MicroVM | In-process VFS |
-| **Network** | iptables / sidecar | Platform policy | URL allowlist + SSRF guard |
-| **Secrets** | Env vars (agent can read them) | Platform-specific | Injected per-request, agent never sees them |
+| **Network** | iptables / sidecar | Platform policy | URL checks and address filtering |
+| **Secrets** | Env vars (agent can read them) | Platform-specific | Kernel injects credentials into matching requests |
 | **Setup** | Docker daemon | API key + network | `pip install strands-shell` |
 | **Platforms** | Linux | Cloud-only | macOS, Linux, WASM |
 
@@ -77,7 +77,7 @@ import strands_shell
 shell = strands_shell.Shell(
     binds=[strands_shell.Bind("/my/project", "/workspace", mode="copy")],
     credentials=[strands_shell.Cred("https://api.example.com/", env_var="API_TOKEN")],
-    allowed_urls=["https://api.example.com/"],
+    network=strands_shell.Network(access="deny", allowed_urls=["https://api.example.com/"]),
 )
 
 out = shell.run("grep -rn TODO /workspace")
@@ -115,7 +115,7 @@ flowchart TB
             creds["Credentials: injected per-URL"]
             limits["Limits: timeout, output, fds"]
         end
-        engine["Shell engine: parser, 25 builtins, 34 commands, Lua 5.4"]
+        engine["Shell engine: parser, 26 builtins, 53 commands, Lua 5.4"]
     end
 ```
 
@@ -132,7 +132,10 @@ shell = strands_shell.Shell(
     credentials=[
         strands_shell.Cred("https://api.example.com/", env_var="API_TOKEN"),
     ],
-    allowed_urls=["https://api.example.com/", "https://pypi.org/"],
+    network=strands_shell.Network(
+        access="deny",
+        allowed_urls=["https://api.example.com/", "https://pypi.org/"],
+    ),
     timeout=30.0,
     env={"PROJECT": "demo"},
     limits=strands_shell.Limits(
@@ -144,6 +147,31 @@ shell = strands_shell.Shell(
 
 > ⚠️ **`mode: "direct"` mounts are live.** The agent can read and modify host files in real time. Use only for designated output directories. Never direct-bind directories containing secrets, credentials, or configuration you don't want the agent to modify.
 
+### Network access
+
+`network` sets what `curl` may reach. Its `allowed_urls` are URL prefixes granted whatever `access` says, and `access` decides every other URL:
+
+| `access` | URLs not in `allowed_urls` |
+|---|---|
+| `"deny"` | Refused. With no `allowed_urls`, the shell has no network access. |
+| `"public"` (default) | Public addresses only. Private, loopback, link-local and cloud metadata addresses are refused. |
+| `"all"` | Every `http://` and `https://` URL, with no address checks. Use it only when something outside the shell limits what it can reach. It takes no `allowed_urls`. |
+
+```python
+# Only api.example.com, nothing else.
+shell = strands_shell.Shell(
+    network=strands_shell.Network(access="deny", allowed_urls=["https://api.example.com/"]),
+)
+```
+
+```javascript
+const shell = await Shell.create({
+  network: { access: 'deny', allowedUrls: ['https://api.example.com/'] },
+})
+```
+
+Leaving `access` out keeps the level a [config file](#toml) sets, or `"public"` without one, so adding URLs in code never widens access. The top-level `allowed_urls` / `allowedUrls` option is shorthand for a `network` with only that list, and can't be combined with `network`. Under `"deny"` and `"public"`, an `allowed_urls` entry whose host is a name (other than `localhost`) still has the addresses it resolves to checked, so a name that resolves to a private address is refused. Grant an internal endpoint by its IP address, for example `http://10.0.0.5:8080/`.
+
 ### Inspecting configuration
 
 A constructed shell exposes a read-only snapshot of how it was configured. This
@@ -153,13 +181,14 @@ active resource caps from a shell object you were handed.
 
 ```python
 shell = strands_shell.Shell(
-    allowed_urls=["https://api.example.com/"],
+    network=strands_shell.Network(access="deny", allowed_urls=["https://api.example.com/"]),
     credentials=[strands_shell.Cred("https://api.example.com/", env_var="API_TOKEN")],
     timeout=30.0,
 )
 
 cfg = shell.config           # a frozen ShellConfig snapshot
-cfg.allowed_urls             # ('https://api.example.com/',)
+cfg.network                  # Network(access='deny', allowed_urls=('https://api.example.com/',))
+cfg.network.access           # 'deny'
 cfg.timeout                  # 30.0
 cfg.credentials[0].url       # 'https://api.example.com/'
 cfg.credentials[0].env_var   # 'API_TOKEN'  (the secret value is never exposed)
@@ -167,18 +196,19 @@ cfg.credentials[0].env_var   # 'API_TOKEN'  (the secret value is never exposed)
 
 ```javascript
 const shell = await Shell.create({
-  allowedUrls: ['https://api.example.com/'],
+  network: { access: 'deny', allowedUrls: ['https://api.example.com/'] },
   credentials: [{ url: 'https://api.example.com/', envVar: 'API_TOKEN' }],
   timeout: 30,
 })
 
 const cfg = await shell.config()   // a deep-frozen snapshot object
-cfg.allowedUrls                    // ['https://api.example.com/']
+cfg.network                        // { access: 'deny', allowedUrls: ['https://api.example.com/'] }
+cfg.network.access                 // 'deny'
 cfg.timeout                        // 30
 cfg.credentials[0].envVar          // 'API_TOKEN'  (the secret value is never exposed)
 ```
 
-The snapshot reports binds, credentials, the network allowlist, environment
+The snapshot reports binds, credentials, network access, environment
 variables, umask, timeout, and resource limits. Credential **secrets are never
 included** — each entry reports its URL pattern, kind, and source (a literal
 token was supplied, or the name of the environment variable it is read from),
@@ -187,9 +217,13 @@ seeing the secret itself.
 
 ### TOML
 
-You can load all of this from a config file instead:
+You can load all of this from a config file instead, passed as `config_file=` in Python, `configFile` in Node, or `--config` on the CLI. Settings in code add to the file's rather than replacing them: binds, credentials, env and `allowed_urls` from both apply, and a value such as `[network] access` or `umask` is overridden only when code sets it. So a file's `allowed_urls` still apply under `access = "deny"` set in code.
 
 ```toml
+[network]
+access = "deny"
+allowed_urls = ["https://api.openai.com/v1/"]
+
 [[bind]]
 mode = "copy"
 source = "/host/project"
@@ -207,6 +241,12 @@ command = "/path/to/mcp-server"
 args = ["--stdio"]
 ```
 
+For `[[cred]]` entries with `kind = "query"`, set `param` to the parameter name.
+Supply the original key in `api_key` or in the environment variable named by
+`api_key_env`. Shell URL-encodes the name and value when it builds the request.
+For example, supply `demo/key` for a key containing a slash. If you previously
+encoded that slash as `%2F` in your configuration, change it back to `/`.
+
 ## MCP Server
 
 The built-in [MCP](https://modelcontextprotocol.io/) server exposes the shell over JSON-RPC on stdio, working with anything that speaks MCP.
@@ -220,15 +260,13 @@ If you declare `[[mcp]]` servers in your TOML config, they show up as Lua module
 
 ## Security Model
 
-> **Strands Shell is a mediation layer, not a security sandbox.** It enforces what the agent *should* access via Kernel-mediated deny-by-default. It does NOT protect against: memory-safety exploits in the shell engine itself, timing side-channels, or an attacker who controls the host process. For multi-tenant or adversarial workloads, run each Shell instance inside a container or microVM.
+> **Strands Shell is a mediation layer, not a security sandbox.** Its Kernel checks file and network operations in the same process as your application. Memory-safety exploits in the shell engine, timing side channels, and attackers who control the host process are outside this boundary. For multi-tenant or adversarial workloads, run each Shell instance inside a container or microVM.
 
-The Kernel mediates everything; it runs in the same process as your code, not in a VM. If your threat model is "untrusted tenant running arbitrary code," put Strands Shell inside a container too. For "my agent shouldn't access things I haven't explicitly allowed," the Kernel handles it.
-
-**Default-deny. You allowlist what the agent can reach:**
+**What the default Kernel controls**
 
 - Files: only bound paths exist, everything else is hidden.
-- Network: `curl` blocks private ranges (RFC1918, link-local, loopback, IMDS, `0.0.0.0/8`, and two cloud metadata addresses outside `169.254.0.0/16`, plus their IPv4-mapped, IPv4-compatible, IPv4-translated, 6to4, Teredo, and `64:ff9b::/96` NAT64 encodings and all of `64:ff9b:1::/48`) by default while letting public URLs pass through. Use `allowed_urls` to permit specific internal hosts.
-- Secrets: the Kernel injects credentials per-URL at request time, ensuring the agent never holds them. The Kernel never re-injects on redirects, even back to the same host.
+- Network: The native kernel checks the requested URL against the `network` setting. By default it blocks private addresses, including when it resolves a destination or proxy hostname. `"deny"` blocks everything not listed, and `"all"` turns the address checks off. Configure a [trusted HTTP proxy](SECURITY.md#trusted-http-proxies) to check the destination addresses it resolves.
+- Secrets: The kernel adds credentials to matching requests without putting them in the agent's environment. It never re-injects them on redirects, even back to the same host.
 - Syscalls: there are none; no `fork`, no `exec` because the shell is pure userspace.
 
 If you bypass any of these, report it. See [SECURITY.md](SECURITY.md).
@@ -239,19 +277,22 @@ If you bypass any of these, report it. See [SECURITY.md](SECURITY.md).
 
 ### Secure Defaults
 
-Out of the box, the shell is an empty sandbox — no files, no network, no credentials. When you grant access, follow least privilege:
+Grant only the access your agent needs.
 
 - **Prefer `mode: "copy"` over `mode: "direct"` for source code.** Copy-on-create isolates the agent from your live files. Use `direct` only for output directories where the agent needs to persist results.
 - **Scope binds narrowly.** Bind `/my/project/src` rather than `/my/project` or `/`. The agent doesn't need your `.git/`, `.env`, or `node_modules/`.
-- **Allowlist URLs explicitly.** Don't use `allowed_urls: ["https://"]` — this disables SSRF protection entirely. List the specific API endpoints the agent needs.
+- **Limit internal access.** Use `network`'s `allowed_urls` to grant access to specific internal endpoints, by IP address.
+- **Turn off what you don't need.** If the agent needs no network, or only a few APIs, set `network` to `access="deny"` and list those APIs in its `allowed_urls`. This also limits where the agent can send data.
 - **Rely on adjustable timeouts.** Commands run under an adjustable per-command timeout, defaulting to 30 seconds, which bounds runaway commands out of the box. Set `timeout` to raise or lower it for your agent loop.
 - **Use limits.** Set `max_output` to prevent agents from filling memory with unbounded command output (1MB is a good default).
 
 ## Commands
 
-25 builtins, 34 commands, and a Bourne-compatible shell with pipes, loops, functions, and subshells.
+Strands Shell supports builtins, commands, and Bourne-compatible shell features such as pipes, loops, functions, and subshells.
 
 The commands agents use constantly: `grep`, `find`, `cat`, `head`, `tail`, `jq` for reading and searching. `sed`, `sort`, `tr`, `cut` for transforming output. `cp`, `mv`, `rm`, `mkdir` for managing files. `curl` for HTTP (SSRF-guarded, credentials auto-injected). `lua` for scripting when shell gets awkward.
+
+See [Command behaviors](docs/command-compatibility.md) for each command’s reference and known deviations.
 
 The [full command reference](https://strandsagents.com/docs/user-guide/shell/commands/) has the inventory with implementation status, supported flags, and known gaps vs GNU coreutils.
 

@@ -1,0 +1,22 @@
+status: 0
+stderr: empty
+--- stdout
+amp rc=2
+amp: out
+err
+amp append: out
+err
+out
+err
+dup rc=2
+dup: out
+err
+dup var: out
+err
+group: group
+group-err
+command -v found cd
+background
+no file named 2
+no file named -
+end

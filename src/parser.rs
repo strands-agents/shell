@@ -118,6 +118,17 @@ pub enum Item {
         name: String,
         body: CommandLine,
     },
+    /// `[[ ... ]]`: its operands stay unexpanded until the evaluation reaches them.
+    Conditional(Vec<CondTerm>),
+}
+
+/// One word of a `[[ ... ]]` expression.
+#[derive(Debug, PartialEq, Clone)]
+pub enum CondTerm {
+    /// An unquoted operator: `!`, `&&`, `||`, `(`, `)`, or a test operator.
+    Operator(String),
+    /// An operand, expanded without splitting or globbing.
+    Operand(Word),
 }
 
 /// A single arm in a case statement: patterns and body.
@@ -193,7 +204,7 @@ pub(crate) fn parse_source(
     aliases: &std::collections::HashMap<String, String>,
     more_input: bool,
 ) -> Result<CommandLine, String> {
-    let mut tokens = tokenize(input, more_input)?;
+    let (mut tokens, body_lines) = tokenize_source(input, more_input)?;
     if tokens.is_empty() {
         return Ok(vec![]);
     }
@@ -204,8 +215,12 @@ pub(crate) fn parse_source(
     if let Some(tok) = rest.first() {
         return Err(format!("unexpected token: {}", tok_name(tok)));
     }
-    // Resolve pending here-doc bodies
-    resolve_heredocs(&mut cl, read_line)?;
+    // Resolve pending here-doc bodies: first from the body lines the input
+    // itself held, then from the lines after it.
+    let mut body_lines = body_lines.into_iter();
+    resolve_heredocs(&mut cl, &mut |delim| {
+        body_lines.next().or_else(|| read_line(delim))
+    })?;
     Ok(cl)
 }
 
@@ -217,6 +232,15 @@ fn expand_aliases(tokens: &mut Vec<Token>, aliases: &std::collections::HashMap<S
     let mut cmd_pos = true;
 
     while i < tokens.len() {
+        // No alias expands inside `[[ ... ]]`.
+        if cmd_pos && tokens[i] == Token::Word("[[".into()) {
+            i += tokens[i..]
+                .iter()
+                .position(|tok| *tok == Token::Word("]]".into()))
+                .map_or(tokens.len() - i, |close| close + 1);
+            cmd_pos = false;
+            continue;
+        }
         if cmd_pos {
             let mut seen = std::collections::HashSet::new();
             let mut trail_space = false;
@@ -259,6 +283,62 @@ fn expand_aliases(tokens: &mut Vec<Token>, aliases: &std::collections::HashMap<S
         ));
         i += 1;
     }
+}
+
+/// Whether an unquoted word inside `[[` is an operator rather than an operand.
+fn is_conditional_operator(word: &str) -> bool {
+    matches!(word, "!" | "==" | "=" | "!=" | "=~" | "-v") || crate::builtins::is_test_operator(word)
+}
+
+/// Parse the words of `[[ ... ]]` after the opening `[[`, through the closing `]]`.
+fn parse_conditional(tokens: &[Token]) -> Result<(Item, &[Token]), String> {
+    let mut terms: Vec<CondTerm> = Vec::new();
+    let mut i = 0;
+    loop {
+        let Some(tok) = tokens.get(i) else {
+            return Err("syntax error: expected `]]`".into());
+        };
+        i += 1;
+        if *tok == Token::Word("]]".into()) {
+            break;
+        }
+        // The pattern of `=~` runs to `]]`, whatever it holds.
+        if matches!(terms.last(), Some(CondTerm::Operator(op)) if op == "=~") {
+            let mut text = String::new();
+            let mut j = i - 1;
+            while let Some(t) = tokens.get(j)
+                && *t != Token::Word("]]".into())
+            {
+                text.push_str(&match t {
+                    Token::Word(w) => w.clone(),
+                    Token::WordParts(w) => word_to_str(w).unwrap_or_default(),
+                    other => tok_name(other).to_string(),
+                });
+                j += 1;
+            }
+            terms.push(CondTerm::Operand(vec![WordPart::SingleQuoted(text)]));
+            i = j;
+            continue;
+        }
+        let term = match tok {
+            Token::And => CondTerm::Operator("&&".into()),
+            Token::Or => CondTerm::Operator("||".into()),
+            Token::LParen => CondTerm::Operator("(".into()),
+            Token::RParen => CondTerm::Operator(")".into()),
+            Token::RedirectIn => CondTerm::Operator("<".into()),
+            Token::RedirectOut => CondTerm::Operator(">".into()),
+            Token::Word(w) if is_conditional_operator(w) => CondTerm::Operator(w.clone()),
+            Token::Word(_) | Token::WordParts(_) => CondTerm::Operand(tok_to_word(tok)),
+            other => {
+                return Err(format!("unexpected '{}' in `[[`", tok_name(other)));
+            }
+        };
+        terms.push(term);
+    }
+    if terms.is_empty() {
+        return Err("unexpected ']]': `[[` needs an expression".into());
+    }
+    Ok((Item::Conditional(terms), &tokens[i..]))
 }
 
 /// Walk the AST and fill in here-doc bodies by reading lines from the reader.
@@ -304,6 +384,7 @@ fn resolve_heredocs(
                 }
             }
             Item::Function { body, .. } => resolve_heredocs(body, read_line)?,
+            Item::Conditional(_) => {}
             Item::CompoundPipeline { compound, tail, .. } => {
                 let mut inner_cl = vec![(*compound.clone(), None)];
                 resolve_heredocs(&mut inner_cl, read_line)?;
@@ -386,6 +467,10 @@ enum Token {
     DupOut,
     /// `<&` or `N<&`
     DupIn,
+    /// `&>`
+    AmpOut,
+    /// `&>>`
+    AmpAppend,
     LParen,
     RParen,
     Amp,
@@ -410,6 +495,8 @@ fn tok_name(tok: &Token) -> &str {
         Token::RedirectReadWrite => "<>",
         Token::DupOut => ">&",
         Token::DupIn => "<&",
+        Token::AmpOut => "&>",
+        Token::AmpAppend => "&>>",
         Token::LParen => "(",
         Token::RParen => ")",
         Token::Amp => "&",
@@ -780,13 +867,87 @@ pub fn collect_dollar_pub(
     collect_dollar(chars)
 }
 
+/// Tracks whether the tokenizer is between a command-position `[[` and its `]]`.
+#[derive(Default)]
+struct ConditionalTracker {
+    seen: usize,
+    after_command: bool,
+    inside: bool,
+}
+
+impl ConditionalTracker {
+    fn observe(&mut self, tokens: &[Token]) {
+        for tok in &tokens[self.seen..] {
+            let command_start = !self.after_command;
+            self.seen += 1;
+            if self.inside {
+                if *tok == Token::Word("]]".into()) {
+                    self.inside = false;
+                }
+                continue;
+            }
+            self.after_command = match tok {
+                Token::Semi
+                | Token::DoubleSemi
+                | Token::And
+                | Token::Or
+                | Token::Pipe
+                | Token::Amp
+                | Token::LParen
+                | Token::RParen => false,
+                Token::Word(w) if command_start && w == "[[" => {
+                    self.inside = true;
+                    true
+                }
+                Token::Word(w)
+                    if command_start
+                        && matches!(
+                            w.as_str(),
+                            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "{" | "!"
+                        ) =>
+                {
+                    false
+                }
+                _ => true,
+            };
+        }
+    }
+}
+
 /// Tokenize shell input, treating a final unquoted backslash as incomplete when `more_input` is true.
 fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
+    tokenize_source(input, more_input).map(|(tokens, _)| tokens)
+}
+
+/// The here-docs (delimiter, strip tabs) redirected in `tokens`, in order.
+fn pending_heredocs(tokens: &[Token]) -> Vec<(String, bool)> {
+    tokens
+        .windows(2)
+        .filter_map(|pair| match &pair[0] {
+            Token::HereDoc | Token::HereDocStrip if is_word_token(&pair[1]) => Some((
+                word_to_str(&tok_to_word(&pair[1])).unwrap_or_default(),
+                pair[0] == Token::HereDocStrip,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`tokenize`], also returning the here-doc body lines that follow a newline
+/// inside `input`: they are set aside, delimiters included, rather than tokenized.
+fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<String>), String> {
     let mut tokens = Vec::new();
     let mut chars = input.chars().peekable();
+    let mut conditional = ConditionalTracker::default();
+    let mut body_lines = Vec::new();
+    let mut line_start = 0;
 
     while let Some(&c) = chars.peek() {
+        conditional.observe(&tokens);
         match c {
+            '\n' if conditional.inside => {
+                chars.next();
+            }
             '#' => {
                 // comment — skip rest of line
                 while let Some(&c) = chars.peek() {
@@ -798,6 +959,27 @@ fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
             }
             '\n' => {
                 chars.next();
+                // A here-doc body starts on the line after the newline that ends its redirect.
+                for (delim, strip) in pending_heredocs(&tokens[line_start..]) {
+                    let mut closed = false;
+                    while chars.peek().is_some() {
+                        let line: String = chars.by_ref().take_while(|&c| c != '\n').collect();
+                        let check = if strip {
+                            line.trim_start_matches('\t')
+                        } else {
+                            &line
+                        };
+                        closed = check.trim_end_matches('\r') == delim;
+                        body_lines.push(line);
+                        if closed {
+                            break;
+                        }
+                    }
+                    if !closed && more_input {
+                        return Err(format!("here-document `{delim}` is not closed"));
+                    }
+                }
+                line_start = tokens.len();
                 // Emit semicolon for newline as command separator
                 // but collapse consecutive newlines / trailing newlines
                 // and don't emit after keywords where newlines are not separators
@@ -811,6 +993,9 @@ fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
                             if matches!(
                                 w.as_str(),
                                 "in" | "do" | "then" | "else" | "elif" | "{" | "!"
+                            ) && !matches!(
+                                tokens.iter().rev().nth(1),
+                                Some(Token::HereDoc | Token::HereDocStrip)
                             ) => {}
                         _ => tokens.push(Token::Semi),
                     }
@@ -841,6 +1026,14 @@ fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
                 if chars.peek() == Some(&'&') {
                     chars.next();
                     tokens.push(Token::And);
+                } else if chars.peek() == Some(&'>') {
+                    chars.next();
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                        tokens.push(Token::AmpAppend);
+                    } else {
+                        tokens.push(Token::AmpOut);
+                    }
                 } else {
                     tokens.push(Token::Amp);
                 }
@@ -1037,7 +1230,7 @@ fn tokenize(input: &str, more_input: bool) -> Result<Vec<Token>, String> {
         }
     }
 
-    Ok(tokens)
+    Ok((tokens, body_lines))
 }
 
 /// Whether `text` is `name=`, `name+=`, or `name[index]=` — the spelling an array literal follows.
@@ -1133,8 +1326,10 @@ fn is_stop(tok: &Token, stop: &[&str], at_command_start: bool) -> bool {
 }
 
 /// If the next token after a compound command is `|`, collect the trailing
-/// pipeline commands and wrap everything in a `CompoundPipeline`. A negated
-/// compound with no pipe becomes a `CompoundPipeline` with an empty tail.
+/// pipeline commands and wrap everything in a `CompoundPipeline`, or, when the
+/// pipeline reaches another compound, in the subshell that
+/// [`pipe_compound_into_compound`] builds. A negated compound with no pipe
+/// becomes a `CompoundPipeline` with an empty tail.
 fn collect_compound_pipe(
     tokens: &[Token],
     i: &mut usize,
@@ -1168,6 +1363,15 @@ fn collect_compound_pipe(
             Token::RedirectReadWrite => Redirect::ReadWrite(fd_prefix.unwrap_or(0), word),
             Token::DupOut => Redirect::DupWrite(fd_prefix.unwrap_or(1), word),
             Token::DupIn => Redirect::DupRead(fd_prefix.unwrap_or(0), word),
+            // `&>word` is `>word 2>&1`.
+            Token::AmpOut | Token::AmpAppend => {
+                redirects.push(if tok == Token::AmpOut {
+                    Redirect::Write(1, word)
+                } else {
+                    Redirect::Append(1, word)
+                });
+                Redirect::DupWrite(2, vec![WordPart::Literal("1".into())])
+            }
             Token::HereDoc => {
                 let delim = word_to_str(&word).unwrap_or_default();
                 let quoted = word
@@ -1204,12 +1408,23 @@ fn collect_compound_pipe(
             match &tokens[*i] {
                 Token::Semi | Token::And | Token::Or | Token::Amp => break,
                 t if is_reserved(t) => break,
+                t if opens_a_compound(t)
+                    && (tail_tokens.is_empty() || tail_tokens.last() == Some(&&Token::Pipe)) =>
+                {
+                    break;
+                }
                 Token::LParen | Token::RParen => break,
                 _ => {
                     tail_tokens.push(&tokens[*i]);
                     *i += 1;
                 }
             }
+        }
+        // The tail reaches a compound command: `{ ...; } | [cmd |] while ...`
+        if (tail_tokens.is_empty() || tail_tokens.last() == Some(&&Token::Pipe))
+            && tokens.get(*i).is_some_and(opens_a_compound)
+        {
+            return pipe_compound_into_compound(tokens, i, tail_tokens, item, negated);
         }
         if tail_tokens.is_empty() {
             return Err("expected command after '|'".into());
@@ -1336,6 +1551,15 @@ fn parse_command_line<'a>(
                 }
                 i = tokens.len() - rest.len();
                 let item = Item::Subshell(group);
+                let item =
+                    collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
+                negated = false;
+                result.push((item, None));
+                continue;
+            }
+            Token::Word(w) if w == "[[" && at_start => {
+                let (item, rest) = parse_conditional(&tokens[i + 1..])?;
+                i = tokens.len() - rest.len();
                 let item =
                     collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
                 negated = false;
@@ -1513,12 +1737,70 @@ fn parse_pipeline_into_compound<'a>(
     })
 }
 
-/// Whether `cl` is the subshell body that [`parse_pipeline_into_compound`] builds.
+/// Parse the rest of `compound | [cmd |] compound2 ...`, with `compound2` at `tokens[*i]`
+/// and `tail_tokens` holding `cmd |`.
+///
+/// Everything after the first `|` becomes the body of a function, called as the tail of
+/// a [`Item::CompoundPipeline`] in a subshell.
+fn pipe_compound_into_compound<'a>(
+    tokens: &'a [Token],
+    i: &mut usize,
+    mut tail_tokens: Vec<&'a Token>,
+    compound: Item,
+    negated: bool,
+) -> Result<Item, String> {
+    let rest = if tail_tokens.pop().is_some() {
+        parse_pipeline_into_compound(tokens, i, &mut tail_tokens, false)?
+    } else {
+        let (next, rest) = parse_compound(&tokens[*i..])?;
+        *i = tokens.len() - rest.len();
+        collect_compound_pipe(tokens, i, &mut tail_tokens, next, false)?
+    };
+    let call = Command {
+        env: Vec::new(),
+        args: vec![
+            compound_stage_word(),
+            vec![WordPart::DoubleQuoted(vec![WordPart::Var("@".into())])],
+        ],
+        redirects: Vec::new(),
+    };
+    let item = Item::Subshell(vec![
+        (
+            Item::Function {
+                name: COMPOUND_STAGE.into(),
+                body: vec![(rest, None)],
+            },
+            Some(Connector::Semi),
+        ),
+        (
+            Item::CompoundPipeline {
+                compound: Box::new(compound),
+                tail: vec![call],
+                negated: false,
+            },
+            None,
+        ),
+    ]);
+    if !negated {
+        return Ok(item);
+    }
+    // The negation goes outside the subshell, where `set -e` sees it.
+    Ok(Item::CompoundPipeline {
+        compound: Box::new(item),
+        tail: Vec::new(),
+        negated,
+    })
+}
+
+/// Whether `cl` is the subshell body that [`parse_pipeline_into_compound`] or
+/// [`pipe_compound_into_compound`] builds.
 fn is_compound_stage(cl: &CommandLine) -> bool {
     matches!(
         cl.as_slice(),
-        [(Item::Function { name, .. }, Some(Connector::Semi)), (Item::Pipeline(..), None)]
-            if name == COMPOUND_STAGE
+        [
+            (Item::Function { name, .. }, Some(Connector::Semi)),
+            (Item::Pipeline(..) | Item::CompoundPipeline { .. }, None)
+        ] if name == COMPOUND_STAGE
     )
 }
 
@@ -1527,6 +1809,20 @@ fn resolve_compound_stage_heredocs(
     cl: &mut CommandLine,
     read_line: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<(), String> {
+    // `compound | compound2`: the first compound's here-documents come before the function's.
+    if let [
+        (Item::Function { body, .. }, _),
+        (Item::CompoundPipeline { compound, .. }, _),
+    ] = cl.as_mut_slice()
+    {
+        let mut first = vec![(
+            std::mem::replace(&mut **compound, Item::Group(Vec::new())),
+            None,
+        )];
+        resolve_heredocs(&mut first, read_line)?;
+        **compound = first.pop().unwrap().0;
+        return resolve_heredocs(body, read_line);
+    }
     let [
         (Item::Function { body, .. }, _),
         (Item::Pipeline(stages, _), _),
@@ -1541,7 +1837,12 @@ fn resolve_compound_stage_heredocs(
     for cmd in &mut stages[..call] {
         resolve_command_heredocs(cmd, read_line)?;
     }
-    resolve_heredocs(body, read_line)?;
+    // `cmd | compound | compound2` puts a `compound | compound2` stage in the body.
+    if is_compound_stage(body) {
+        resolve_compound_stage_heredocs(body, read_line)?;
+    } else {
+        resolve_heredocs(body, read_line)?;
+    }
     for cmd in &mut stages[call..] {
         resolve_command_heredocs(cmd, read_line)?;
     }
@@ -1572,7 +1873,12 @@ pub(crate) fn is_array_literal(word: &[WordPart]) -> bool {
 fn opens_a_compound(tok: &Token) -> bool {
     match tok {
         Token::LParen => true,
-        Token::Word(w) => matches!(w.as_str(), "{" | "if" | "while" | "until" | "for" | "case"),
+        Token::Word(w) => {
+            matches!(
+                w.as_str(),
+                "{" | "if" | "while" | "until" | "for" | "case" | "[["
+            )
+        }
         _ => false,
     }
 }
@@ -1598,6 +1904,7 @@ fn parse_compound(tokens: &[Token]) -> Result<(Item, &[Token]), String> {
         Token::Word(w) if w == "until" => parse_while_until(&tokens[1..], true),
         Token::Word(w) if w == "for" => parse_for(&tokens[1..]),
         Token::Word(w) if w == "case" => parse_case(&tokens[1..]),
+        Token::Word(w) if w == "[[" => parse_conditional(&tokens[1..]),
         other => Err(format!("unexpected '{}'", tok_name(other))),
     }
 }
@@ -1787,6 +2094,8 @@ fn is_redirect_token(tok: &Token) -> bool {
             | Token::RedirectReadWrite
             | Token::DupOut
             | Token::DupIn
+            | Token::AmpOut
+            | Token::AmpAppend
             | Token::HereDoc
             | Token::HereDocStrip
     )
@@ -1826,6 +2135,8 @@ fn build_pipeline(tokens: &[&Token]) -> Result<Pipeline, String> {
             | Token::RedirectReadWrite
             | Token::DupOut
             | Token::DupIn
+            | Token::AmpOut
+            | Token::AmpAppend
             | Token::HereDoc
             | Token::HereDocStrip => {
                 let tok = tokens[i].clone();
@@ -1842,6 +2153,14 @@ fn build_pipeline(tokens: &[&Token]) -> Result<Pipeline, String> {
                     Token::RedirectReadWrite => Redirect::ReadWrite(fd_prefix.unwrap_or(0), word),
                     Token::DupOut => Redirect::DupWrite(fd_prefix.unwrap_or(1), word),
                     Token::DupIn => Redirect::DupRead(fd_prefix.unwrap_or(0), word),
+                    Token::AmpOut | Token::AmpAppend => {
+                        redirects.push(if tok == Token::AmpOut {
+                            Redirect::Write(1, word)
+                        } else {
+                            Redirect::Append(1, word)
+                        });
+                        Redirect::DupWrite(2, vec![WordPart::Literal("1".into())])
+                    }
                     Token::HereDoc => {
                         let delim = word_to_str(&word).unwrap_or_default();
                         let quoted = word.iter().any(|p| {
@@ -1975,6 +2294,21 @@ mod tests {
         ] {
             assert_eq!(p(adjacent).unwrap(), p(spaced).unwrap(), "{adjacent}");
         }
+    }
+
+    #[test]
+    fn amp_redirect_is_stdout_then_stderr_to_stdout() {
+        for (amp, spelled) in [
+            ("echo hi &>out", "echo hi >out 2>&1"),
+            ("echo hi&>>out", "echo hi >>out 2>&1"),
+            ("{ echo hi; } &>out", "{ echo hi; } >out 2>&1"),
+        ] {
+            assert_eq!(p(amp).unwrap(), p(spelled).unwrap(), "{amp}");
+        }
+        assert_eq!(
+            p("echo hi & >out").unwrap()[0].1,
+            Some(Connector::Background)
+        );
     }
 
     #[test]
@@ -2305,6 +2639,8 @@ mod tests {
             "echo a; ;;",
             "echo *(N)",
             "echo a (",
+            "[[ a ; b ]]",
+            "[[ ]]",
         ] {
             let err = p(input).unwrap_err();
             assert!(is_definite_error(&err), "{input:?}: {err}");
@@ -2320,6 +2656,8 @@ mod tests {
             "echo 'a",
             "echo $(a",
             "f()",
+            "[[ -n a",
+            "[[ -n a\n&& -n b",
         ] {
             let err = p(input).unwrap_err();
             assert!(!is_definite_error(&err), "{input:?}: {err}");
