@@ -880,6 +880,7 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "cp",
             "cut",
             "date",
+            "diff",
             "dirname",
             "du",
             "echo",
