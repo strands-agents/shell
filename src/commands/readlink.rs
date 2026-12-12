@@ -92,6 +92,12 @@ async fn cmd_readlink(os: &dyn Kernel, args: &[String]) -> CommandResult {
     Ok(0)
 }
 
+/// Resolves every symlink in `path`, all of whose components must exist, as
+/// `readlink -e` does.
+pub(super) async fn resolve(os: &dyn Kernel, path: &str) -> Option<String> {
+    canonicalize(os, path, Mode::Existing, true).await.ok()
+}
+
 /// Resolve `path` to an absolute path with no `.`, `..` or symlink
 /// components, walking it one component at a time through the kernel.
 /// Fails when `mode` requires a component that is missing, a non-directory
