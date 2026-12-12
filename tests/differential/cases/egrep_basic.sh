@@ -1,3 +1,4 @@
+# compare: stdout, status
 printf 'apple\nBanana\ncherry\napricot\n' > fruit.txt
 egrep '^(a|c)' fruit.txt
 egrep -c 'an+a' fruit.txt
