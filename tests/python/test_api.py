@@ -20,6 +20,7 @@ def test_all_is_exactly_the_public_surface():
         "Bind",
         "Cred",
         "Limits",
+        "Network",
         "Output",
         "FileInfo",
         "ShellConfig",
@@ -46,6 +47,7 @@ CONSTRUCTOR_SIGNATURES = {
         "(*, binds: 'list[Bind] | None' = None, "
         "credentials: 'list[Cred] | None' = None, "
         "allowed_urls: 'list[str] | None' = None, "
+        "network: 'Network | None' = None, "
         "env: 'dict[str, str] | None' = None, "
         "umask: 'int | None' = None, "
         "timeout: 'float | None' = None, "
@@ -70,9 +72,15 @@ CONSTRUCTOR_SIGNATURES = {
     "ShellConfig": (
         "(binds: 'tuple[ConfigBind, ...]', "
         "credentials: 'tuple[ConfigCred, ...]', "
-        "allowed_urls: 'tuple[str, ...]', env: 'dict[str, str]', "
+        "allowed_urls: 'tuple[str, ...]', "
+        "network: 'Network', "
+        "env: 'dict[str, str]', "
         "umask: 'int', timeout: 'float | None', "
         "limits: 'ConfigLimits') -> None"
+    ),
+    "Network": (
+        "(access: \"Literal['deny', 'public', 'all'] | None\" = None, "
+        "allowed_urls: 'Sequence[str]' = ()) -> None"
     ),
     "ConfigBind": (
         "(source: 'str', destination: 'str', "

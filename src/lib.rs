@@ -145,6 +145,7 @@ pub mod cli;
 mod command_fallback;
 pub mod commands;
 pub mod exec;
+mod http_credentials;
 pub mod io;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
@@ -169,4 +170,4 @@ pub use shell::{
     BindInfo, CredInfo, FileInfo, FileOpErrorKind, LimitsInfo, Output, Shell, ShellBuilder,
     ShellConfig,
 };
-pub use vfs_config::CredKind;
+pub use vfs_config::{CredKind, UrlAccess};

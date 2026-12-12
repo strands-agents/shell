@@ -1,0 +1,6 @@
+status: 0
+stderr: empty
+--- stdout
+append, stdout around stderr: o1 e o2
+append, stderr first: e o
+write, stderr first: o

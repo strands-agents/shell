@@ -218,6 +218,8 @@ pub struct ShellConfig {
     pub binds: Vec<BindInfo>,
     pub credentials: Vec<CredInfo>,
     pub allowed_urls: Vec<String>,
+    /// `"deny"`, `"public"` or `"all"`.
+    pub default_url_access: String,
     /// Seeded environment variables as a plain object.
     pub env: std::collections::HashMap<String, String>,
     pub umask: f64,
@@ -304,6 +306,16 @@ impl ShellBuilder {
     #[napi]
     pub fn allow_url(&self, prefix: String) -> Result<&Self> {
         self.chain(|b| b.allow_url(&prefix))
+    }
+
+    /// Set what curl may reach beyond `allowUrl` prefixes: `"deny"`,
+    /// `"public"` (default) or `"all"`.
+    #[napi]
+    pub fn default_url_access(&self, access: String) -> Result<&Self> {
+        let access: crate::UrlAccess = access
+            .parse()
+            .map_err(|e: std::io::Error| Error::new(Status::InvalidArg, e.to_string()))?;
+        self.chain(|b| b.default_url_access(access))
     }
 
     /// Set an environment variable.
@@ -493,6 +505,7 @@ impl Shell {
                         })
                         .collect(),
                     allowed_urls: c.allowed_urls.clone(),
+                    default_url_access: c.default_url_access.as_str().to_string(),
                     env: c.env.iter().cloned().collect(),
                     umask: c.umask as f64,
                     timeout: c.timeout_secs,

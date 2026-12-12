@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -223,6 +223,9 @@ pub struct ShellConfig {
     pub credentials: Vec<CredInfo>,
     #[pyo3(get)]
     pub allowed_urls: Vec<String>,
+    /// `"deny"`, `"public"` or `"all"`.
+    #[pyo3(get)]
+    pub default_url_access: String,
     /// List of `(key, value)` pairs, in declaration order.
     #[pyo3(get)]
     pub env: Vec<(String, String)>,
@@ -239,10 +242,11 @@ pub struct ShellConfig {
 impl ShellConfig {
     fn __repr__(&self) -> String {
         format!(
-            "ShellConfig(binds={} entries, credentials={} entries, allowed_urls={:?}, env={} vars, umask={:#o}, timeout={:?})",
+            "ShellConfig(binds={} entries, credentials={} entries, allowed_urls={:?}, default_url_access={:?}, env={} vars, umask={:#o}, timeout={:?})",
             self.binds.len(),
             self.credentials.len(),
             self.allowed_urls,
+            self.default_url_access,
             self.env.len(),
             self.umask,
             self.timeout
@@ -397,6 +401,18 @@ impl ShellBuilder {
         chain(slf, |b| b.allow_url(prefix))
     }
 
+    /// Set what curl may reach beyond `allow_url` prefixes: `"deny"`,
+    /// `"public"` (default) or `"all"`.
+    fn default_url_access<'py>(
+        slf: PyRefMut<'py, Self>,
+        access: &str,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let access: crate::UrlAccess = access
+            .parse()
+            .map_err(|e: std::io::Error| PyValueError::new_err(e.to_string()))?;
+        chain(slf, |b| b.default_url_access(access))
+    }
+
     /// Load config from a TOML file.
     fn config_file<'py>(mut slf: PyRefMut<'py, Self>, path: &str) -> PyResult<PyRefMut<'py, Self>> {
         let b = slf
@@ -421,6 +437,33 @@ impl ShellBuilder {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Shell::new(shell))
     }
+}
+
+/// Drives `fut` to completion with the GIL released, so other Python threads
+/// (and an asyncio loop on another thread) keep running while a command executes.
+fn block_on_detached<F>(py: Python<'_>, runtime: &tokio::runtime::Runtime, fut: F) -> F::Output
+where
+    F: std::future::Future,
+    F::Output: Send,
+{
+    /// Lets a `!Send` value cross [`Python::detach`]. Scoped to this function
+    /// so it can't be reused somewhere the value would leave the thread.
+    struct SameThread<T>(T);
+    // SAFETY: `Python::detach` runs its closure synchronously on the calling
+    // thread, so the wrapped value never crosses a thread boundary. `T` must hold
+    // no Python references (`Py`, `Bound`, `Python`); the `Send` bound on `detach`
+    // is PyO3's stand-in for that check, and this impl bypasses it.
+    unsafe impl<T> Send for SameThread<T> {}
+
+    impl<T> SameThread<T> {
+        /// Unwraps by value, so a closure captures the whole wrapper rather than its `!Send` field.
+        fn into_inner(self) -> T {
+            self.0
+        }
+    }
+
+    let job = SameThread(fut);
+    py.detach(move || runtime.block_on(tokio::task::LocalSet::new().run_until(job.into_inner())))
 }
 
 /// A sandboxed shell environment.
@@ -452,13 +495,12 @@ impl Shell {
     }
 
     /// Run a command and capture output.
-    fn run(&mut self, command: &str) -> PyResult<Output> {
+    fn run(&mut self, py: Python<'_>, command: &str) -> PyResult<Output> {
         let shell = self
             .inner
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let local = tokio::task::LocalSet::new();
-        let output = self.runtime.block_on(local.run_until(shell.run(command)));
+        let output = block_on_detached(py, &self.runtime, shell.run(command));
         Ok(Output {
             status: output.status,
             stdout: output.stdout,
@@ -519,6 +561,7 @@ impl Shell {
                 })
                 .collect(),
             allowed_urls: c.allowed_urls.clone(),
+            default_url_access: c.default_url_access.as_str().to_string(),
             env: c.env.clone(),
             umask: c.umask,
             timeout: c.timeout_secs,
@@ -543,10 +586,7 @@ impl Shell {
             .inner
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let local = tokio::task::LocalSet::new();
-        let bytes = self
-            .runtime
-            .block_on(local.run_until(shell.read_file(path)))
+        let bytes = block_on_detached(py, &self.runtime, shell.read_file(path))
             .map_err(|e| native_file_error(py, path, &e))?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -560,9 +600,7 @@ impl Shell {
             .inner
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let local = tokio::task::LocalSet::new();
-        self.runtime
-            .block_on(local.run_until(shell.write_file(path, content)))
+        block_on_detached(py, &self.runtime, shell.write_file(path, content))
             .map_err(|e| native_file_error(py, path, &e))
     }
 
@@ -572,9 +610,7 @@ impl Shell {
             .inner
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let local = tokio::task::LocalSet::new();
-        self.runtime
-            .block_on(local.run_until(shell.remove_file(path)))
+        block_on_detached(py, &self.runtime, shell.remove_file(path))
             .map_err(|e| native_file_error(py, path, &e))
     }
 
@@ -587,10 +623,7 @@ impl Shell {
             .inner
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let local = tokio::task::LocalSet::new();
-        let infos = self
-            .runtime
-            .block_on(local.run_until(shell.list_files(path)))
+        let infos = block_on_detached(py, &self.runtime, shell.list_files(path))
             .map_err(|e| native_file_error(py, path, &e))?;
         Ok(infos
             .into_iter()
