@@ -127,6 +127,8 @@ A bypass of filesystem mediation, SSRF protection, or credential injection is a 
 
 ## Creating a High-Quality PR
 
+Use the [public interface review tenets](CONTRIBUTING.md#review-a-public-interface-change) when a change affects callers.
+
 If you are an agent opening a PR on behalf of a contributor, the human is the author and is accountable for everything you submit. A small, focused change that its author fully understands is the single biggest predictor of a fast review and an accepted PR. (See [CONTRIBUTING.md](./CONTRIBUTING.md#using-ai-tools) for the human-facing version.)
 
 - **Understand before you submit.** The contributor must be able to explain why every line works and defend the design. If you produced code you cannot explain plainly, simplify or explain it before opening the PR.

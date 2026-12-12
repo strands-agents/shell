@@ -53,6 +53,26 @@ When proposing solutions or reviewing code, we reference these principles to gui
 
 When you change a command’s behavior, check the reference for the affected option or operation in the [command specifications table](docs/command-compatibility.md#command-specifications-and-compliance). For a new command, add a row with its reference. Test the changed behavior and update **Deviations** in the command’s Notes cell if the change introduces or resolves a difference.
 
+## Review a public interface change
+
+### Product decisions
+
+The [Shell development tenets](#development-tenets) govern what Shell offers and guarantees. If a proposal changes either, explain who needs the change and which product tenet supports it. That decision takes precedence over interface preferences. For example, use *Composability* to weigh adding a built-in command against combining existing commands in a pipeline.
+
+If API review uncovers an unresolved product choice that the interface depends on, raise it with maintainers before settling the interface. An independent product idea can go in a follow-up.
+
+### API design tenets
+
+If only the interface changes, apply the API tenets directly. One example is choosing how a script passes an option that a command already supports.
+
+When a PR changes a public command, configuration key, or library call, show what a caller would write. Name the API design tenet below that explains why you chose that interface. When suggesting a different design, identify the tenet and explain what improves for the caller.
+
+- **Start with the caller's task.** Show the command, library call, or `shell.toml` setting in a typical workflow. What can the caller do with existing commands, and where does that approach fall short? If the proposal covers only part of the workflow, explain how the caller handles the rest.
+- **Reuse familiar concepts.** If two interfaces offer the same option, use the naming conventions of each interface and give the option the same meaning in both.
+- **Make defaults predictable.** Explain why the default fits the caller's workflow and where they can override it. When both `shell.toml` and a constructor accept an option, show what the caller gets with neither set, with a file setting alone, and with an explicit override. Omitting the argument should preserve the file setting.
+- **Account for existing callers.** Show what an existing caller gets before and after the change. If the caller must update a command or configuration, explain why and show the replacement.
+- **Make failures actionable.** Tell the caller which argument failed and how to correct it. Verify when the caller receives the error, such as when creating a shell or running a command, and how each affected language reports it.
+
 ## Development Environment
 
 Strands Shell is a Rust core that compiles to several targets: a native binary, a Python extension module (via [PyO3](https://pyo3.rs/)/[maturin](https://www.maturin.rs/)), Node.js bindings (via [napi-rs](https://napi.rs/)), and a `wasm32-wasip2` WebAssembly module. All bindings build from the same crate, so the Rust toolchain is required for every workflow.
