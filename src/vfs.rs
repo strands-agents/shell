@@ -884,6 +884,7 @@ pub fn create_bin_links(vfs: &mut Vfs) -> io::Result<()> {
             "dirname",
             "du",
             "echo",
+            "egrep",
             "env",
             "false",
             "fold",
