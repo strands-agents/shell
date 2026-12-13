@@ -4257,6 +4257,11 @@ expect!(
     "dirname /usr/local/bin/foo",
     "/usr/local/bin"
 );
+expect!(
+    dirname_ignores_trailing_and_repeated_slashes,
+    "for p in a/ a/b/ a//b a/b//c// /a/ / // /// a /a/b ''; do dirname \"$p\"; done",
+    ".\na\na\na/b\n/\n/\n/\n/\n.\n/a\n."
+);
 
 // ── whoami ──────────────────────────────────────────────────────────
 
