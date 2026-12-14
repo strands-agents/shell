@@ -221,3 +221,78 @@ fn symlinks_inside_the_bind_still_work() {
         assert_eq!(read(&layout.path("ws/dir/sub/g")), "G\n");
     }));
 }
+
+#[test]
+fn writes_to_a_bound_device_or_fifo_succeed() {
+    let layout = Layout::new("special");
+    let fifo = layout.path("ws/fifo");
+    let spelled = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: spelled is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(spelled.as_ptr(), 0o600) }, 0);
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct("/dev/null", "/hn")
+            .bind_direct(layout.path("ws").to_str().unwrap(), "/t")
+            .build()
+            .unwrap();
+        for cmd in ["echo hi > /hn", "echo hi >> /hn"] {
+            let out = shell.run(cmd).await;
+            assert_eq!(out.status, 0, "{cmd}: {}", show(&out));
+        }
+        for cmd in ["echo hi > /t/fifo", "echo hi >> /t/fifo"] {
+            let path = fifo.clone();
+            let reader = std::thread::spawn(move || std::fs::read_to_string(path).unwrap());
+            let out = shell.run(cmd).await;
+            assert_eq!(out.status, 0, "{cmd}: {}", show(&out));
+            assert_eq!(reader.join().unwrap(), "hi\n", "{cmd}");
+        }
+    }));
+}
+
+#[test]
+fn a_bind_source_removed_and_made_again_says_to_build_a_new_shell() {
+    let layout = Layout::new("remade");
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = layout.shell();
+        std::fs::remove_dir_all(layout.path("ws")).unwrap();
+        std::fs::create_dir(layout.path("ws")).unwrap();
+        std::fs::write(layout.path("ws/new"), "NEW").unwrap();
+        // `ls` only learns that `stat` found nothing, so it reports the bind as missing.
+        let out = shell.run("ls /t").await;
+        assert_ne!(out.status, 0, "{}", show(&out));
+        for cmd in ["cat /t/new", "echo y > /t/z"] {
+            let out = shell.run(cmd).await;
+            assert_ne!(out.status, 0, "{cmd}: {}", show(&out));
+            assert!(
+                out.stderr.contains("bind source was removed on the host"),
+                "{cmd}: {}",
+                show(&out)
+            );
+        }
+        assert!(!layout.path("ws/z").exists());
+        let out = layout.shell().run("cat /t/new").await;
+        assert_eq!(out.stdout, "NEW", "{}", show(&out));
+    }));
+}
+
+#[test]
+fn a_link_that_leaves_the_bind_and_comes_back_is_refused() {
+    let layout = Layout::new("reenter");
+    std::fs::write(layout.path("ws/f"), "F").unwrap();
+    symlink("../ws/f", layout.path("ws/reenter")).unwrap();
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = layout.shell();
+        let out = shell.run("cat /t/reenter").await;
+        assert_ne!(out.status, 0, "{}", show(&out));
+        assert!(
+            out.stderr.contains("path escaped bind mount"),
+            "{}",
+            show(&out)
+        );
+        let out = shell.run("cat /t/f").await;
+        assert_eq!(out.stdout, "F", "{}", show(&out));
+    }));
+}

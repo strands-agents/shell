@@ -851,6 +851,12 @@ impl ShellBuilder {
     /// filesystem. No data is copied into the VFS. This is useful for
     /// large directories or when you want the agent to produce output
     /// files on the host.
+    ///
+    /// On unix, the bind holds the host object `source` names when the
+    /// shell is built. Renaming or replacing that path on the host later
+    /// does not change what the bind reaches, and if the source is removed,
+    /// accesses through the bind fail until a new shell is built. Symbolic
+    /// links below the bind are followed only while they stay inside it.
     pub fn bind_direct(
         mut self,
         source: impl Into<String>,

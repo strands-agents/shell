@@ -65,7 +65,21 @@ impl Pin {
 
     /// Find `rest`, the components below the bind, following a symbolic link at the last one
     /// only when `follow` is set.
+    ///
+    /// A bind whose host source was removed refuses every access, rather than showing the
+    /// removed directory's empty contents: a source removed and made again on the host is a
+    /// different object, which this bind does not grant.
     pub(crate) fn locate(&self, rest: &[String], follow: bool) -> io::Result<Target> {
+        let held = match self {
+            Pin::Dir { root, .. } => root,
+            Pin::File { parent, .. } => parent,
+        };
+        if stat(&Target::Dir(held.try_clone()?))?.st_nlink == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "bind source was removed on the host; build a new shell to bind what replaced it",
+            ));
+        }
         match self {
             Pin::File { parent, name } => {
                 if !rest.is_empty() {
@@ -175,20 +189,20 @@ pub(crate) fn open_read(target: &Target) -> io::Result<File> {
     }
 }
 
-/// Open the target for writing, creating it, without truncating it. `readable` also opens it
-/// for reading, so that an append can read what is already there.
-pub(crate) fn open_write(target: &Target, readable: bool) -> io::Result<File> {
-    let access = if readable {
-        libc::O_RDWR
+/// Open the target for writing, creating it, and either append to it or truncate it. A FIFO or
+/// device ignores the truncation, as with `>` in any shell.
+pub(crate) fn open_write(target: &Target, append: bool) -> io::Result<File> {
+    let position = if append {
+        libc::O_APPEND
     } else {
-        libc::O_WRONLY
+        libc::O_TRUNC
     };
     match target {
         Target::Dir(_) => Err(is_a_directory()),
         Target::Entry { parent, name } => open_at(
             parent.as_raw_fd(),
             name,
-            access | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_WRONLY | position | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o666,
         ),
     }
@@ -332,11 +346,16 @@ pub(crate) fn set_permissions(target: &Target, mode: u32) -> io::Result<()> {
     }
 }
 
-/// Linux has no `fchmodat` that refuses a symbolic link on every libc, so the entry is opened
-/// with `O_PATH | O_NOFOLLOW`, checked, and changed through its `/proc/self/fd` link, which names
-/// that exact inode.
+/// Linux `fchmodat` cannot refuse a symbolic link, so the entry is changed with `fchmodat2`
+/// and `AT_SYMLINK_NOFOLLOW` (Linux 6.6). On an older kernel, it is opened with
+/// `O_PATH | O_NOFOLLOW`, checked, and changed through its `/proc/self/fd` link, which names that
+/// exact inode; that needs `/proc` mounted, and the error says so when it is not.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn chmod_entry(parent: RawFd, name: &CString, mode: libc::mode_t) -> io::Result<()> {
+    match fchmodat2(parent, name, mode) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {}
+        result => return result,
+    }
     // SAFETY: parent is open and name is NUL-terminated. The descriptor is checked.
     let descriptor = unsafe {
         libc::openat(
@@ -354,9 +373,57 @@ fn chmod_entry(parent: RawFd, name: &CString, mode: libc::mode_t) -> io::Result<
     if is_symlink(&status) {
         return Err(io::Error::from_raw_os_error(libc::ELOOP));
     }
+    if !Path::new("/proc/self/fd").is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "chmod on a direct bind needs Linux 6.6 or a mounted /proc",
+        ));
+    }
     let link = c_name(OsStr::new(&format!("/proc/self/fd/{}", handle.as_raw_fd())))?;
     // SAFETY: link is NUL-terminated.
     check(unsafe { libc::chmod(link.as_ptr(), mode) })
+}
+
+/// `fchmodat2(parent, name, mode, AT_SYMLINK_NOFOLLOW)`, or `ENOSYS` where it does not exist.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn fchmodat2(parent: RawFd, name: &CString, mode: libc::mode_t) -> io::Result<()> {
+    // The number is 452 in the shared syscall table these architectures use.
+    #[cfg(any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+    ))]
+    {
+        // SAFETY: parent is open, name is NUL-terminated, and the call takes plain integers.
+        check(unsafe {
+            libc::syscall(
+                452,
+                parent,
+                name.as_ptr(),
+                mode as libc::c_uint,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } as libc::c_int)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+    )))]
+    {
+        let _ = (parent, name, mode);
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

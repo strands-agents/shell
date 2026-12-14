@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 #[cfg(unix)]
-use std::io::{Read as _, Seek as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -327,10 +327,10 @@ impl VfsKernel {
             )
     }
 
-    /// Open a host file reached by a walk from its pinned bind. A write goes through the
-    /// descriptor opened here, never through a path looked up again when the writer closes. A
-    /// write that cannot reach or open its file fails when the writer settles, as a failed host
-    /// write always has, and writes nothing.
+    /// Open a host file reached by a walk from its pinned bind. A write keeps the directory the
+    /// walk reached and opens its entry there when the writer closes, never by a path looked up
+    /// again. A write that cannot reach or open its file fails when the writer settles, as a
+    /// failed host write always has, and writes nothing.
     #[cfg(unix)]
     async fn open_host(
         &self,
@@ -352,7 +352,14 @@ impl VfsKernel {
             })
         } else if flags.write {
             let append = flags.append;
-            let mut file = target.and_then(|target| host_beneath::open_write(&target, append));
+            // The size an append starts from. Only a regular file has one.
+            let existing = match (&target, append) {
+                (Ok(target), true) => host_beneath::stat(target)
+                    .ok()
+                    .filter(|status| status.st_mode & libc::S_IFMT == libc::S_IFREG)
+                    .map_or(0, |status| status.st_size as usize),
+                _ => 0,
+            };
             let (tx, rx) = crate::os::pipe(8192);
             let writers = tx.downgrade();
             let size_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -364,20 +371,21 @@ impl VfsKernel {
             let drain = tokio::task::spawn_local(async move {
                 let mut rx = rx;
                 let mut buf = Vec::new();
-                if append && let Ok(file) = file.as_mut() {
-                    let _ = file.read_to_end(&mut buf);
-                }
                 while let Some(chunk) = rx.recv().await {
-                    if max_file_size > 0 && buf.len() + chunk.len() > max_file_size {
+                    if max_file_size > 0 && existing + buf.len() + chunk.len() > max_file_size {
                         size_error.store(true, std::sync::atomic::Ordering::Relaxed);
                         break;
                     }
                     buf.extend_from_slice(&chunk);
                 }
-                let mut file = file?;
-                file.set_len(0)?;
-                file.rewind()?;
-                file.write_all(&buf)
+                // The entry is opened now, in the directory the walk reached when the redirect
+                // was opened, so a later swap of that directory or of an ancestor cannot move
+                // the write. Opening a FIFO waits for a reader, so it runs off the shell's thread.
+                tokio::task::spawn_blocking(move || {
+                    host_beneath::open_write(&target?, append)?.write_all(&buf)
+                })
+                .await
+                .map_err(io::Error::other)?
             });
             proc.track_host_write(virtual_path.to_string(), writers, drain);
             Ok(fd)
