@@ -66,19 +66,23 @@ impl Pin {
     /// Find `rest`, the components below the bind, following a symbolic link at the last one
     /// only when `follow` is set.
     ///
-    /// A bind whose host source was removed refuses every access, rather than showing the
-    /// removed directory's empty contents: a source removed and made again on the host is a
-    /// different object, which this bind does not grant.
+    /// A source removed and made again on the host is a different object, which this bind does
+    /// not grant. On Linux, where a removed directory has no links, every access through such a
+    /// bind is refused with an error that says so. Elsewhere the bind keeps the removed, empty
+    /// directory.
     pub(crate) fn locate(&self, rest: &[String], follow: bool) -> io::Result<Target> {
-        let held = match self {
-            Pin::Dir { root, .. } => root,
-            Pin::File { parent, .. } => parent,
-        };
-        if stat(&Target::Dir(held.try_clone()?))?.st_nlink == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "bind source was removed on the host; build a new shell to bind what replaced it",
-            ));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let held = match self {
+                Pin::Dir { root, .. } => root,
+                Pin::File { parent, .. } => parent,
+            };
+            if stat(&Target::Dir(held.try_clone()?))?.st_nlink == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "bind source was removed on the host; build a new shell to bind what replaced it",
+                ));
+            }
         }
         match self {
             Pin::File { parent, name } => {

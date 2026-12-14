@@ -854,8 +854,9 @@ impl ShellBuilder {
     ///
     /// On unix, the bind holds the host object `source` names when the
     /// shell is built. Renaming or replacing that path on the host later
-    /// does not change what the bind reaches, and if the source is removed,
-    /// accesses through the bind fail until a new shell is built. Symbolic
+    /// does not change what the bind reaches. A source that is removed and
+    /// made again is not seen until a new shell is built; on Linux, accesses
+    /// through the bind fail with an error that says so. Symbolic
     /// links below the bind are followed only while they stay inside it.
     pub fn bind_direct(
         mut self,

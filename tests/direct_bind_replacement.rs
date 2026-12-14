@@ -251,7 +251,7 @@ fn writes_to_a_bound_device_or_fifo_succeed() {
 }
 
 #[test]
-fn a_bind_source_removed_and_made_again_says_to_build_a_new_shell() {
+fn a_bind_source_removed_and_made_again_is_not_seen_until_a_new_shell() {
     let layout = Layout::new("remade");
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
@@ -259,17 +259,24 @@ fn a_bind_source_removed_and_made_again_says_to_build_a_new_shell() {
         std::fs::remove_dir_all(layout.path("ws")).unwrap();
         std::fs::create_dir(layout.path("ws")).unwrap();
         std::fs::write(layout.path("ws/new"), "NEW").unwrap();
-        // `ls` only learns that `stat` found nothing, so it reports the bind as missing.
-        let out = shell.run("ls /t").await;
-        assert_ne!(out.status, 0, "{}", show(&out));
-        for cmd in ["cat /t/new", "echo y > /t/z"] {
+        for cmd in ["ls /t", "cat /t/new", "echo y > /t/z"] {
             let out = shell.run(cmd).await;
-            assert_ne!(out.status, 0, "{cmd}: {}", show(&out));
-            assert!(
-                out.stderr.contains("bind source was removed on the host"),
-                "{cmd}: {}",
-                show(&out)
-            );
+            assert!(!out.stdout.contains("new"), "{cmd}: {}", show(&out));
+            if cmd != "ls /t" {
+                assert_ne!(out.status, 0, "{cmd}: {}", show(&out));
+            }
+            // Only Linux can tell that the source was removed. `ls` only learns that `stat`
+            // found nothing, so it reports the bind as missing instead.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if cmd == "ls /t" {
+                assert_ne!(out.status, 0, "{cmd}: {}", show(&out));
+            } else {
+                assert!(
+                    out.stderr.contains("bind source was removed on the host"),
+                    "{cmd}: {}",
+                    show(&out)
+                );
+            }
         }
         assert!(!layout.path("ws/z").exists());
         let out = layout.shell().run("cat /t/new").await;
