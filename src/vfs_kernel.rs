@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 use std::io;
+#[cfg(unix)]
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
+#[cfg(unix)]
+use crate::host_beneath::{self, Pin, Target};
 use crate::os::*;
 use crate::vfs::{self, InodeData, LASH_GID, LASH_UID, Vfs};
 use crate::vfs_config::{CredKind, ResolvedCred, UrlAccess};
@@ -21,16 +25,165 @@ pub struct VfsKernel {
     pub allowed_url_prefixes: Vec<String>,
     /// What `curl` may reach beyond `allowed_url_prefixes`.
     pub default_url_access: UrlAccess,
+    /// The host object each direct bind granted, held open, by host source and whether it is a
+    /// directory.
+    #[cfg(unix)]
+    pins: std::sync::Mutex<HashMap<(String, bool), Arc<Pin>>>,
+}
+
+/// The direct bind a VFS path is at or below.
+struct HostBind {
+    source: String,
+    dir: bool,
+    readonly: bool,
+    /// The components below the bind point.
+    rest: Vec<String>,
 }
 
 impl VfsKernel {
+    /// Build a kernel over `vfs`. Each direct bind in it is pinned now, so that a later rename or
+    /// replacement of its host source does not change what the bind grants.
     pub fn new(vfs: Vfs, creds: Vec<ResolvedCred>) -> Self {
+        #[cfg(unix)]
+        let pins = std::sync::Mutex::new(Self::pin_binds(&vfs));
         Self {
             vfs: Arc::new(Mutex::new(vfs)),
             creds,
             allowed_url_prefixes: Vec::new(),
             default_url_access: UrlAccess::default(),
+            #[cfg(unix)]
+            pins,
         }
+    }
+
+    /// Pin every direct bind in `vfs` whose host source exists. Any other is pinned on first use.
+    #[cfg(unix)]
+    fn pin_binds(vfs: &Vfs) -> HashMap<(String, bool), Arc<Pin>> {
+        let mut pins = HashMap::new();
+        for inode in vfs.inodes.values() {
+            let (source, dir) = match &inode.data {
+                InodeData::HostDir(source, _) => (source, true),
+                InodeData::HostFile(source, _) => (source, false),
+                _ => continue,
+            };
+            let pinned = if dir {
+                Pin::dir(source)
+            } else {
+                Pin::file(source)
+            };
+            if let Ok(pin) = pinned {
+                pins.insert((source.clone(), dir), Arc::new(pin));
+            }
+        }
+        pins
+    }
+
+    /// The pin for a bind's host source, pinning it now if it is not pinned yet.
+    #[cfg(unix)]
+    fn pin(&self, source: &str, dir: bool) -> io::Result<Arc<Pin>> {
+        let mut pins = self
+            .pins
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let key = (source.to_string(), dir);
+        if let Some(pin) = pins.get(&key) {
+            return Ok(pin.clone());
+        }
+        let pin = Arc::new(if dir {
+            Pin::dir(source)?
+        } else {
+            Pin::file(source)?
+        });
+        pins.insert(key, pin.clone());
+        Ok(pin)
+    }
+
+    /// Walk to `bind` from its pinned host object.
+    #[cfg(unix)]
+    fn host_target(&self, bind: &HostBind, follow: bool) -> io::Result<Target> {
+        self.pin(&bind.source, bind.dir)?.locate(&bind.rest, follow)
+    }
+
+    /// The direct bind `abs_path` is, or the `HostDir` it is below. Only the VFS is consulted.
+    fn host_bind(vfs: &Vfs, abs_path: &str) -> Option<HostBind> {
+        if let Ok(ino) = vfs.resolve(abs_path, true)
+            && let Ok(inode) = vfs.get(ino)
+        {
+            match &inode.data {
+                InodeData::HostFile(source, readonly) | InodeData::HostDir(source, readonly) => {
+                    return Some(HostBind {
+                        source: source.clone(),
+                        dir: matches!(inode.data, InodeData::HostDir(..)),
+                        readonly: *readonly,
+                        rest: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let (source, readonly, rest) = Self::host_dir_ancestor(vfs, abs_path)?;
+        Some(HostBind {
+            source,
+            dir: true,
+            readonly,
+            rest,
+        })
+    }
+
+    /// The direct bind of `abs_path` with its last component kept as a name below its parent, so
+    /// that the effect acts on that entry rather than on what a symbolic link there names.
+    fn host_bind_leaf(vfs: &Vfs, abs_path: &str) -> Option<HostBind> {
+        let (parent, name) = Self::parent_and_leaf(abs_path)?;
+        let mut bind = Self::host_bind(vfs, parent)?;
+        bind.rest.push(name.to_string());
+        Some(bind)
+    }
+
+    /// The parent of `abs_path` and its last component, when that component is a plain name.
+    fn parent_and_leaf(abs_path: &str) -> Option<(&str, &str)> {
+        let (parent, name) = match abs_path.rfind('/') {
+            Some(i) if i + 1 < abs_path.len() => (&abs_path[..i.max(1)], &abs_path[i + 1..]),
+            _ => return None,
+        };
+        let mut components = Path::new(name).components();
+        let (Some(Component::Normal(leaf)), None) = (components.next(), components.next()) else {
+            return None;
+        };
+        if leaf != name {
+            return None;
+        }
+        Some((parent, name))
+    }
+
+    /// The longest `HostDir` ancestor of `abs_path`: its host source, its read-only flag, and the
+    /// components below it.
+    fn host_dir_ancestor(vfs: &Vfs, abs_path: &str) -> Option<(String, bool, Vec<String>)> {
+        // Nothing resolves past a HostDir, and a prefix of a normalized path resolves whenever a
+        // longer one does, so only the longest prefix that resolves can be the HostDir ancestor.
+        let normalized = vfs::normalize(abs_path);
+        let components: Vec<&str> = normalized.split('/').filter(|c| !c.is_empty()).collect();
+        let resolves = |length: usize| {
+            vfs.resolve(&format!("/{}", components[..length].join("/")), true)
+                .ok()
+        };
+        let (mut low, mut high) = (0, components.len());
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            if resolves(middle).is_some() {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        if low == 0 {
+            return None;
+        }
+        let inode = vfs.get(resolves(low)?).ok()?;
+        let InodeData::HostDir(host_base, readonly) = &inode.data else {
+            return None;
+        };
+        let rest = components[low..].iter().map(|c| (*c).to_string()).collect();
+        Some((host_base.clone(), *readonly, rest))
     }
 
     /// Whether a request to `url`, which already passed `check_url`, should
@@ -80,6 +233,9 @@ impl VfsKernel {
     /// to remain within the bind mount base to prevent symlink traversal escapes.
     /// Returns (host_path, readonly, canon_base) where canon_base is the
     /// canonicalized bind mount root (used by open_host for fd verification).
+    ///
+    /// On unix hosts every effect walks from the pinned bind instead (`host_target`).
+    #[cfg(not(unix))]
     fn resolve_host(vfs: &Vfs, abs_path: &str) -> Option<(PathBuf, bool, PathBuf)> {
         // First try exact match
         if let Ok(ino) = vfs.resolve(abs_path, true)
@@ -94,41 +250,19 @@ impl VfsKernel {
                 _ => {}
             }
         }
-        // Nothing resolves past a HostDir, and a prefix of a normalized path resolves whenever a
-        // longer one does, so only the longest prefix that resolves can be the HostDir ancestor.
-        let normalized = vfs::normalize(abs_path);
-        let components: Vec<&str> = normalized.split('/').filter(|c| !c.is_empty()).collect();
-        let resolves = |length: usize| {
-            vfs.resolve(&format!("/{}", components[..length].join("/")), true)
-                .ok()
-        };
-        let (mut low, mut high) = (0, components.len());
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            if resolves(middle).is_some() {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        if low > 0
-            && let Some(ino) = resolves(low)
-            && let Ok(inode) = vfs.get(ino)
-            && let InodeData::HostDir(host_base, ro) = &inode.data
-        {
-            let rest = &components[low..];
-            let mut host = PathBuf::from(host_base);
-            for c in rest {
+        if let Some((host_base, ro, rest)) = Self::host_dir_ancestor(vfs, abs_path) {
+            let mut host = PathBuf::from(&host_base);
+            for c in &rest {
                 host.push(c);
             }
             // Canonicalize and verify the path stays within the bind mount
             let canon_base =
-                std::fs::canonicalize(host_base).unwrap_or_else(|_| PathBuf::from(host_base));
+                std::fs::canonicalize(&host_base).unwrap_or_else(|_| PathBuf::from(&host_base));
             if let Ok(canon_host) = std::fs::canonicalize(&host) {
                 if !canon_host.starts_with(&canon_base) {
                     return None; // symlink escape — block access
                 }
-                return Some((canon_host, *ro, canon_base));
+                return Some((canon_host, ro, canon_base));
             }
             // canonicalize failed — check if path is a dangling symlink
             if host.symlink_metadata().is_ok() {
@@ -141,30 +275,22 @@ impl VfsKernel {
             {
                 return None;
             }
-            return Some((host, *ro, canon_base));
+            return Some((host, ro, canon_base));
         }
         None
     }
 
     /// Resolve the host path of `abs_path` without following its last component.
+    #[cfg(not(unix))]
     fn resolve_host_nofollow(vfs: &Vfs, abs_path: &str) -> Option<(PathBuf, bool)> {
-        let (parent, name) = match abs_path.rfind('/') {
-            Some(i) if i + 1 < abs_path.len() => (&abs_path[..i.max(1)], &abs_path[i + 1..]),
-            _ => return None,
-        };
-        let mut components = Path::new(name).components();
-        let (Some(Component::Normal(leaf)), None) = (components.next(), components.next()) else {
-            return None;
-        };
-        if leaf != name {
-            return None;
-        }
+        let (parent, leaf) = Self::parent_and_leaf(abs_path)?;
         let (host_parent, ro, _) = Self::resolve_host(vfs, parent)?;
         Some((host_parent.join(leaf), ro))
     }
 
     /// The host path and metadata of an existing `abs_path`, without following its last
     /// component. For anything but a symlink this is the path `resolve_host` gives.
+    #[cfg(not(unix))]
     fn resolve_host_leaf(vfs: &Vfs, abs_path: &str) -> Option<(PathBuf, bool, std::fs::Metadata)> {
         let (host_path, ro) = Self::resolve_host_nofollow(vfs, abs_path)?;
         let meta = std::fs::symlink_metadata(&host_path).ok()?;
@@ -172,13 +298,98 @@ impl VfsKernel {
     }
 
     /// The host path that removing `abs_path` acts on: a symlink itself, not its target.
+    #[cfg(not(unix))]
     fn resolve_host_unlink(vfs: &Vfs, abs_path: &str) -> Option<(PathBuf, bool)> {
         Self::resolve_host_leaf(vfs, abs_path)
             .map(|(host_path, ro, _)| (host_path, ro))
             .or_else(|| Self::resolve_host(vfs, abs_path).map(|(host_path, ro, _)| (host_path, ro)))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// What removing `abs_path` acts on: the entry itself, not what a symbolic link there names,
+    /// or the bind itself when `abs_path` is a bind point.
+    #[cfg(unix)]
+    fn host_target_unlink(&self, vfs: &Vfs, abs_path: &str) -> Option<(io::Result<Target>, bool)> {
+        if let Some(bind) = Self::host_bind_leaf(vfs, abs_path) {
+            return Some((self.host_target(&bind, false), bind.readonly));
+        }
+        let bind = Self::host_bind(vfs, abs_path)?;
+        Some((self.host_target(&bind, true), bind.readonly))
+    }
+
+    /// The `FileStat` of `bind`, or the default one when it cannot be reached.
+    #[cfg(unix)]
+    fn bind_stat(&self, bind: &HostBind, follow: bool) -> FileStat {
+        self.host_target(bind, follow)
+            .and_then(|target| host_beneath::stat(&target))
+            .map_or_else(
+                |_| FileStat::default(),
+                |status| host_beneath::file_stat(&status),
+            )
+    }
+
+    /// Open a host file reached by a walk from its pinned bind. A write goes through the
+    /// descriptor opened here, never through a path looked up again when the writer closes. A
+    /// write that cannot reach or open its file fails when the writer settles, as a failed host
+    /// write always has, and writes nothing.
+    #[cfg(unix)]
+    async fn open_host(
+        &self,
+        proc: &mut Process,
+        virtual_path: &str,
+        target: io::Result<Target>,
+        flags: &OpenFlags,
+    ) -> io::Result<Fd> {
+        if flags.read && !flags.write {
+            let mut file = host_beneath::open_read(&target?)?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)?;
+            let (tx, rx) = crate::os::pipe(data.len().max(64));
+            let _ = tx.send(bytes::Bytes::from(data)).await;
+            drop(tx);
+            proc.alloc_fd(FdKind::ChannelReader {
+                rx,
+                buf: bytes::Bytes::new(),
+            })
+        } else if flags.write {
+            let append = flags.append;
+            let mut file = target.and_then(|target| host_beneath::open_write(&target, append));
+            let (tx, rx) = crate::os::pipe(8192);
+            let writers = tx.downgrade();
+            let size_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fd = proc.alloc_fd(FdKind::ChannelWriter {
+                tx,
+                error_flag: Some(size_error.clone()),
+            })?;
+            let max_file_size = self.vfs.lock().await.max_file_size;
+            let drain = tokio::task::spawn_local(async move {
+                let mut rx = rx;
+                let mut buf = Vec::new();
+                if append && let Ok(file) = file.as_mut() {
+                    let _ = file.read_to_end(&mut buf);
+                }
+                while let Some(chunk) = rx.recv().await {
+                    if max_file_size > 0 && buf.len() + chunk.len() > max_file_size {
+                        size_error.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                let mut file = file?;
+                file.set_len(0)?;
+                file.rewind()?;
+                file.write_all(&buf)
+            });
+            proc.track_host_write(virtual_path.to_string(), writers, drain);
+            Ok(fd)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid open flags",
+            ))
+        }
+    }
+
+    #[cfg(all(not(unix), not(target_arch = "wasm32")))]
     async fn open_host(
         &self,
         proc: &mut Process,
@@ -335,6 +546,19 @@ impl Kernel for VfsKernel {
         // Check for host-backed path (bind_direct passthrough)
         {
             let vfs = self.vfs.lock().await;
+            #[cfg(unix)]
+            if let Some(bind) = Self::host_bind(&vfs, &abs) {
+                drop(vfs);
+                if bind.readonly && (flags.write || flags.create || flags.truncate) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "read-only bind mount",
+                    ));
+                }
+                let target = self.host_target(&bind, true);
+                return self.open_host(proc, path, target, &flags).await;
+            }
+            #[cfg(not(unix))]
             if let Some((host_path, ro, canon_base)) = Self::resolve_host(&vfs, &abs) {
                 drop(vfs);
                 if ro && (flags.write || flags.create || flags.truncate) {
@@ -490,6 +714,16 @@ impl Kernel for VfsKernel {
         let abs = vfs::absolute(&proc.cwd, path)?;
         let vfs = self.vfs.lock().await;
 
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind(&vfs, &abs) {
+            drop(vfs);
+            let entries = host_beneath::list(self.host_target(&bind, true)?)?;
+            return Ok(entries
+                .into_iter()
+                .map(|(name, is_dir)| DirEntry { name, is_dir })
+                .collect());
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, _ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             let mut entries = Vec::new();
@@ -522,6 +756,20 @@ impl Kernel for VfsKernel {
         let abs = vfs::absolute(&proc.cwd, path)?;
         let vfs = self.vfs.lock().await;
 
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind(&vfs, &abs) {
+            drop(vfs);
+            let status = host_beneath::stat(&self.host_target(&bind, true)?)?;
+            if !host_beneath::is_dir(&status) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "Not a directory",
+                ));
+            }
+            proc.cwd = PathBuf::from(&abs);
+            return Ok(());
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, _ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             let meta = std::fs::metadata(&host_path)?;
@@ -553,6 +801,12 @@ impl Kernel for VfsKernel {
         };
         let vfs = self.vfs.lock().await;
 
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind(&vfs, &abs) {
+            drop(vfs);
+            return self.bind_stat(&bind, true);
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, _ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             #[cfg(not(target_arch = "wasm32"))]
@@ -576,9 +830,25 @@ impl Kernel for VfsKernel {
         // `link/` and `link/.` name the directory a link points at, not the link.
         let names_leaf =
             !path.ends_with('/') && !matches!(path.rsplit('/').next(), Some("." | ".."));
+        #[cfg(unix)]
+        {
+            if names_leaf
+                && let Some(bind) = Self::host_bind_leaf(&vfs, &abs)
+                && let Ok(target) = self.host_target(&bind, false)
+                && let Ok(status) = host_beneath::stat(&target)
+            {
+                return host_beneath::file_stat(&status);
+            }
+            if let Some(bind) = Self::host_bind(&vfs, &abs) {
+                drop(vfs);
+                return self.bind_stat(&bind, true);
+            }
+        }
+        #[cfg(not(unix))]
         if names_leaf && let Some((_, _, meta)) = Self::resolve_host_leaf(&vfs, &abs) {
             return host_meta_stat(&meta);
         }
+        #[cfg(not(unix))]
         if let Some((host_path, _ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             #[cfg(not(target_arch = "wasm32"))]
@@ -599,6 +869,22 @@ impl Kernel for VfsKernel {
         };
         let vfs = self.vfs.lock().await;
 
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind(&vfs, &abs) {
+            drop(vfs);
+            if bind.readonly && mode & ACCESS_W != 0 {
+                return false;
+            }
+            let Ok(status) = self
+                .host_target(&bind, true)
+                .and_then(|target| host_beneath::stat(&target))
+            else {
+                return false;
+            };
+            #[allow(clippy::unnecessary_cast)]
+            return mode & ACCESS_W == 0 || status.st_mode as u32 & 0o222 != 0;
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             if mode == 0 {
@@ -644,6 +930,13 @@ impl Kernel for VfsKernel {
         };
         let vfs = self.vfs.lock().await;
 
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind(&vfs, &abs) {
+            drop(vfs);
+            let status = self.bind_stat(&bind, true);
+            return status.is_file && status.mode & 0o111 != 0;
+        }
+        #[cfg(not(unix))]
         if let Some((_host_path, _ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             #[cfg(unix)]
@@ -694,6 +987,18 @@ impl Kernel for VfsKernel {
     async fn remove_file(&self, proc: &Process, path: &str) -> io::Result<()> {
         let abs = vfs::absolute(&proc.cwd, path)?;
         let vfs = self.vfs.lock().await;
+        #[cfg(unix)]
+        if let Some((target, ro)) = self.host_target_unlink(&vfs, &abs) {
+            drop(vfs);
+            if ro {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only bind mount",
+                ));
+            }
+            return host_beneath::remove(&target?, false);
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, ro)) = Self::resolve_host_unlink(&vfs, &abs) {
             drop(vfs);
             if ro {
@@ -712,6 +1017,18 @@ impl Kernel for VfsKernel {
     async fn remove_dir(&self, proc: &Process, path: &str) -> io::Result<()> {
         let abs = vfs::absolute(&proc.cwd, path)?;
         let vfs = self.vfs.lock().await;
+        #[cfg(unix)]
+        if let Some((target, ro)) = self.host_target_unlink(&vfs, &abs) {
+            drop(vfs);
+            if ro {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only bind mount",
+                ));
+            }
+            return host_beneath::remove(&target?, true);
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, ro)) = Self::resolve_host_unlink(&vfs, &abs) {
             drop(vfs);
             if ro {
@@ -730,6 +1047,18 @@ impl Kernel for VfsKernel {
     async fn create_dir(&self, proc: &Process, path: &str) -> io::Result<()> {
         let abs = vfs::absolute(&proc.cwd, path)?;
         let vfs = self.vfs.lock().await;
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind(&vfs, &abs) {
+            drop(vfs);
+            if bind.readonly {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only bind mount",
+                ));
+            }
+            return host_beneath::create_dir(&self.host_target(&bind, false)?);
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             if ro {
@@ -753,24 +1082,53 @@ impl Kernel for VfsKernel {
         let abs_from = vfs::absolute(&proc.cwd, from)?;
         let abs_to = vfs::absolute(&proc.cwd, to)?;
         let vfs = self.vfs.lock().await;
-        let host_from = Self::resolve_host(&vfs, &abs_from);
-        let host_to = Self::resolve_host(&vfs, &abs_to);
-        if host_from.is_none() && host_to.is_none() {
-            Self::check_parent_write(&vfs, &abs_from)?;
-            Self::check_parent_write(&vfs, &abs_to)?;
+        #[cfg(unix)]
+        {
+            let host_from = Self::host_bind(&vfs, &abs_from);
+            let host_to = Self::host_bind(&vfs, &abs_to);
+            if host_from.is_none() && host_to.is_none() {
+                Self::check_parent_write(&vfs, &abs_from)?;
+                Self::check_parent_write(&vfs, &abs_to)?;
+            }
+            drop(vfs);
+            match (host_from, host_to) {
+                (Some(HostBind { readonly: true, .. }), _)
+                | (_, Some(HostBind { readonly: true, .. })) => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only bind mount",
+                )),
+                (Some(hf), Some(ht)) => host_beneath::rename(
+                    &self.host_target(&hf, false)?,
+                    &self.host_target(&ht, false)?,
+                ),
+                (None, None) => self.vfs.lock().await.rename(&abs_from, &abs_to),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot rename between host and virtual filesystem",
+                )),
+            }
         }
-        drop(vfs);
-        match (host_from, host_to) {
-            (Some((_, true, _)), _) | (_, Some((_, true, _))) => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "read-only bind mount",
-            )),
-            (Some((hf, _, _)), Some((ht, _, _))) => std::fs::rename(&hf, &ht),
-            (None, None) => self.vfs.lock().await.rename(&abs_from, &abs_to),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot rename between host and virtual filesystem",
-            )),
+        #[cfg(not(unix))]
+        {
+            let host_from = Self::resolve_host(&vfs, &abs_from);
+            let host_to = Self::resolve_host(&vfs, &abs_to);
+            if host_from.is_none() && host_to.is_none() {
+                Self::check_parent_write(&vfs, &abs_from)?;
+                Self::check_parent_write(&vfs, &abs_to)?;
+            }
+            drop(vfs);
+            match (host_from, host_to) {
+                (Some((_, true, _)), _) | (_, Some((_, true, _))) => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only bind mount",
+                )),
+                (Some((hf, _, _)), Some((ht, _, _))) => std::fs::rename(&hf, &ht),
+                (None, None) => self.vfs.lock().await.rename(&abs_from, &abs_to),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot rename between host and virtual filesystem",
+                )),
+            }
         }
     }
 
@@ -792,6 +1150,14 @@ impl Kernel for VfsKernel {
     async fn read_link(&self, proc: &Process, path: &str) -> io::Result<String> {
         let abs = vfs::absolute(&proc.cwd, path)?;
         let vfs = self.vfs.lock().await;
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind_leaf(&vfs, &abs) {
+            drop(vfs);
+            return Ok(host_beneath::read_link(&self.host_target(&bind, false)?)?
+                .to_string_lossy()
+                .into_owned());
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, _ro)) = Self::resolve_host_nofollow(&vfs, &abs) {
             drop(vfs);
             return Ok(std::fs::read_link(host_path)?
@@ -811,6 +1177,18 @@ impl Kernel for VfsKernel {
     async fn set_permissions(&self, proc: &Process, path: &str, mode: u32) -> io::Result<()> {
         let abs = vfs::absolute(&proc.cwd, path)?;
         let mut vfs = self.vfs.lock().await;
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind(&vfs, &abs) {
+            drop(vfs);
+            if bind.readonly {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only bind mount",
+                ));
+            }
+            return host_beneath::set_permissions(&self.host_target(&bind, true)?, mode);
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             if ro {
@@ -838,6 +1216,23 @@ impl Kernel for VfsKernel {
     async fn set_times(&self, proc: &Process, path: &str, times: FileTimes) -> io::Result<()> {
         let abs = vfs::absolute(&proc.cwd, path)?;
         let mut vfs = self.vfs.lock().await;
+        #[cfg(unix)]
+        if let Some(bind) = Self::host_bind(&vfs, &abs) {
+            drop(vfs);
+            if bind.readonly {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only bind mount",
+                ));
+            }
+            let specification = [
+                host_timespec(times.accessed)?,
+                host_timespec(times.modified)?,
+            ];
+            // As `touch` does, a symbolic link is followed and its target gets the times.
+            return host_beneath::set_times(&self.host_target(&bind, true)?, &specification);
+        }
+        #[cfg(not(unix))]
         if let Some((host_path, ro, _)) = Self::resolve_host(&vfs, &abs) {
             drop(vfs);
             if ro {
@@ -1217,27 +1612,6 @@ impl Kernel for VfsKernel {
     }
 }
 
-/// Set a host file's times with `utimensat`, following a symbolic link as `touch` does.
-#[cfg(unix)]
-fn host_set_times(path: &std::path::Path, times: FileTimes) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    let specification = [
-        host_timespec(times.accessed)?,
-        host_timespec(times.modified)?,
-    ];
-    // SAFETY: path is a valid NUL-terminated string, and specification holds the two timespec
-    // values utimensat reads.
-    let result =
-        unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), specification.as_ptr(), 0) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 #[cfg(not(unix))]
 fn host_set_times(_path: &std::path::Path, _times: FileTimes) -> io::Result<()> {
     Err(io::Error::new(
@@ -1281,12 +1655,6 @@ fn host_timespec(change: TimeChange) -> io::Result<libc::timespec> {
 
 // --- host stat helper ---
 
-#[cfg(unix)]
-fn host_set_permissions(path: &std::path::Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
-}
-
 #[cfg(not(unix))]
 fn host_set_permissions(_path: &std::path::Path, _mode: u32) -> io::Result<()> {
     Err(io::Error::new(
@@ -1296,6 +1664,7 @@ fn host_set_permissions(_path: &std::path::Path, _mode: u32) -> io::Result<()> {
 }
 
 /// The `FileStat` for host metadata.
+#[cfg(not(unix))]
 fn host_meta_stat(meta: &std::fs::Metadata) -> FileStat {
     FileStat {
         exists: true,
@@ -1331,7 +1700,7 @@ fn host_meta_stat(meta: &std::fs::Metadata) -> FileStat {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
 async fn host_stat(path: &std::path::Path) -> FileStat {
     match tokio::fs::metadata(path).await {
         Ok(meta) => host_meta_stat(&meta),
@@ -2265,12 +2634,17 @@ mod url_safety_tests {
 
 #[cfg(all(test, unix))]
 mod resolve_host_tests {
-    use std::path::PathBuf;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Path, PathBuf};
 
     use super::VfsKernel;
+    use crate::host_beneath::{self, Target};
     use crate::vfs::{InodeData, LASH_GID, LASH_UID, Vfs};
 
     struct Fixture {
+        kernel: VfsKernel,
         vfs: Vfs,
         workspace: PathBuf,
         canonical: PathBuf,
@@ -2288,90 +2662,149 @@ mod resolve_host_tests {
         std::os::unix::fs::symlink(base.join("absent"), workspace.join("dangle")).unwrap();
         std::os::unix::fs::symlink(&outside, workspace.join("escape")).unwrap();
 
-        let mut vfs = Vfs::new();
-        vfs.mkdir_p("/mnt/deep", 0o755, LASH_UID, LASH_GID).unwrap();
-        let source = workspace.to_str().unwrap().to_string();
-        vfs.mknod(
-            "/mnt/deep/ws",
-            InodeData::HostDir(source, false),
-            0o100644,
-            LASH_UID,
-            LASH_GID,
-        )
-        .unwrap();
-        vfs.symlink("/alias", "/mnt/deep/ws", LASH_UID, LASH_GID)
+        let build = || {
+            let mut vfs = Vfs::new();
+            vfs.mkdir_p("/mnt/deep", 0o755, LASH_UID, LASH_GID).unwrap();
+            let source = workspace.to_str().unwrap().to_string();
+            vfs.mknod(
+                "/mnt/deep/ws",
+                InodeData::HostDir(source, false),
+                0o100644,
+                LASH_UID,
+                LASH_GID,
+            )
             .unwrap();
-        vfs.symlink("/chain", "alias", LASH_UID, LASH_GID).unwrap();
+            vfs.symlink("/alias", "/mnt/deep/ws", LASH_UID, LASH_GID)
+                .unwrap();
+            vfs.symlink("/chain", "alias", LASH_UID, LASH_GID).unwrap();
+            vfs
+        };
         let canonical = std::fs::canonicalize(&workspace).unwrap();
         Fixture {
-            vfs,
+            kernel: VfsKernel::new(build(), Vec::new()),
+            vfs: build(),
             workspace,
             canonical,
         }
     }
 
-    fn host(fixture: &Fixture, path: &str) -> Option<PathBuf> {
-        VfsKernel::resolve_host(&fixture.vfs, path).map(|(host, _, _)| host)
+    /// Walk to `path` from its pinned bind, following a final symbolic link.
+    fn walk(fixture: &Fixture, path: &str) -> Option<io::Result<Target>> {
+        let bind = VfsKernel::host_bind(&fixture.vfs, path)?;
+        Some(fixture.kernel.host_target(&bind, true))
+    }
+
+    /// Whether the walk to `path` reached the host path `expected`, by device and inode.
+    #[allow(clippy::unnecessary_cast)]
+    fn reaches(fixture: &Fixture, path: &str, expected: &Path) -> bool {
+        let same = |status: &libc::stat, at: &Path| {
+            std::fs::metadata(at).is_ok_and(|meta| {
+                meta.ino() == status.st_ino as u64 && meta.dev() == status.st_dev as u64
+            })
+        };
+        match walk(fixture, path) {
+            Some(Ok(target @ Target::Dir(_))) => {
+                host_beneath::stat(&target).is_ok_and(|status| same(&status, expected))
+            }
+            Some(Ok(Target::Entry { parent, name })) => {
+                let parent = Target::Dir(parent);
+                expected.file_name().map(|leaf| leaf.as_bytes()) == Some(name.as_bytes())
+                    && host_beneath::stat(&parent)
+                        .is_ok_and(|status| same(&status, expected.parent().unwrap()))
+            }
+            _ => false,
+        }
+    }
+
+    fn refused(fixture: &Fixture, path: &str, kind: io::ErrorKind) -> bool {
+        matches!(walk(fixture, path), Some(Err(error)) if error.kind() == kind)
     }
 
     #[test]
     fn existing_and_missing_paths_under_a_bind() {
         let f = fixture("under");
-        assert_eq!(host(&f, "/mnt/deep/ws"), Some(f.workspace.clone()));
-        assert_eq!(
-            host(&f, "/mnt/deep/ws/real.txt"),
-            Some(f.canonical.join("real.txt"))
-        );
-        assert_eq!(
-            host(&f, "/mnt/deep/ws/a/b/c"),
-            Some(f.workspace.join("a/b/c"))
-        );
-        assert_eq!(
-            host(&f, "/mnt/deep/ws/sub/missing"),
-            Some(f.workspace.join("sub/missing"))
-        );
+        assert!(reaches(&f, "/mnt/deep/ws", &f.workspace));
+        assert!(reaches(
+            &f,
+            "/mnt/deep/ws/real.txt",
+            &f.canonical.join("real.txt")
+        ));
+        assert!(refused(&f, "/mnt/deep/ws/a/b/c", io::ErrorKind::NotFound));
+        assert!(reaches(
+            &f,
+            "/mnt/deep/ws/sub/missing",
+            &f.workspace.join("sub/missing")
+        ));
     }
 
     #[test]
     fn dot_dot_across_a_missing_component() {
         let f = fixture("dotdot");
-        assert_eq!(
-            host(&f, "/mnt/deep/ws/missing/../real.txt"),
-            Some(f.canonical.join("real.txt"))
-        );
-        assert_eq!(
-            host(&f, "/mnt/deep/absent/../ws/real.txt"),
-            Some(f.canonical.join("real.txt"))
-        );
-        assert_eq!(host(&f, "/mnt/deep/ws/missing/../../x"), None);
+        assert!(reaches(
+            &f,
+            "/mnt/deep/ws/missing/../real.txt",
+            &f.canonical.join("real.txt")
+        ));
+        assert!(reaches(
+            &f,
+            "/mnt/deep/absent/../ws/real.txt",
+            &f.canonical.join("real.txt")
+        ));
+        assert!(walk(&f, "/mnt/deep/ws/missing/../../x").is_none());
     }
 
     #[test]
     fn symlinks_before_a_missing_tail() {
         let f = fixture("symlinked");
-        assert_eq!(
-            host(&f, "/alias/real.txt"),
-            Some(f.canonical.join("real.txt"))
-        );
-        assert_eq!(host(&f, "/alias/sub/x"), Some(f.workspace.join("sub/x")));
-        assert_eq!(host(&f, "/chain/a/b"), Some(f.workspace.join("a/b")));
+        assert!(reaches(
+            &f,
+            "/alias/real.txt",
+            &f.canonical.join("real.txt")
+        ));
+        assert!(reaches(&f, "/alias/sub/x", &f.workspace.join("sub/x")));
+        assert!(refused(&f, "/chain/a/b", io::ErrorKind::NotFound));
     }
 
     #[test]
     fn host_symlinks_that_dangle_or_leave_the_bind_are_refused() {
         let f = fixture("refused");
-        assert_eq!(host(&f, "/mnt/deep/ws/dangle"), None);
-        assert_eq!(host(&f, "/mnt/deep/ws/escape"), None);
-        assert_eq!(host(&f, "/mnt/deep/ws/escape/f"), None);
+        assert!(refused(
+            &f,
+            "/mnt/deep/ws/dangle",
+            io::ErrorKind::PermissionDenied
+        ));
+        assert!(refused(
+            &f,
+            "/mnt/deep/ws/escape",
+            io::ErrorKind::PermissionDenied
+        ));
+        assert!(refused(
+            &f,
+            "/mnt/deep/ws/escape/f",
+            io::ErrorKind::PermissionDenied
+        ));
     }
 
     #[test]
     fn paths_without_a_bind_ancestor_have_no_host_path() {
         let f = fixture("virtual");
-        assert_eq!(host(&f, "/"), None);
-        assert_eq!(host(&f, "/mnt/deep"), None);
-        assert_eq!(host(&f, "/mnt/deep/x/y"), None);
-        assert_eq!(host(&f, "/absent/ws/real.txt"), None);
+        assert!(walk(&f, "/").is_none());
+        assert!(walk(&f, "/mnt/deep").is_none());
+        assert!(walk(&f, "/mnt/deep/x/y").is_none());
+        assert!(walk(&f, "/absent/ws/real.txt").is_none());
+    }
+
+    #[test]
+    fn a_renamed_bind_source_is_still_the_bind() {
+        let f = fixture("renamed");
+        let moved = f.workspace.with_file_name("ws.moved");
+        std::fs::rename(&f.workspace, &moved).unwrap();
+        std::os::unix::fs::symlink(f.workspace.with_file_name("outside"), &f.workspace).unwrap();
+        assert!(reaches(
+            &f,
+            "/mnt/deep/ws/real.txt",
+            &moved.join("real.txt")
+        ));
     }
 }
 

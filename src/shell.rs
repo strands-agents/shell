@@ -1229,12 +1229,10 @@ impl ShellBuilder {
         let mut vfs = build_vfs(&self.config)?;
         vfs.max_file_size = self.max_file_size;
         vfs.max_inodes = self.max_inodes;
-        let kernel: Arc<dyn Kernel> = Arc::new(VfsKernel {
-            vfs: std::sync::Arc::new(tokio::sync::Mutex::new(vfs)),
-            creds: resolved_creds,
-            allowed_url_prefixes: self.allowed_url_prefixes,
-            default_url_access: self.default_url_access,
-        });
+        let mut vfs_kernel = VfsKernel::new(vfs, resolved_creds);
+        vfs_kernel.allowed_url_prefixes = self.allowed_url_prefixes;
+        vfs_kernel.default_url_access = self.default_url_access;
+        let kernel: Arc<dyn Kernel> = Arc::new(vfs_kernel);
         let mut proc = kernel.new_process();
         let background_jobs = proc.own_background_jobs();
 
