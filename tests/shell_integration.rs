@@ -5050,6 +5050,14 @@ expect!(
     "echo data | tee /tmp/tee3a /tmp/tee3b; cat /tmp/tee3a; cat /tmp/tee3b",
     "data\ndata\ndata"
 );
+expect_output!(
+    tee_reports_each_failing_file_and_writes_the_rest,
+    "echo y | tee nodir/a nodir/b out; echo $?; cat out",
+    "y\n1\ny\n",
+    "strands-shell: tee: no such file or directory: /home/lash/nodir\n\
+     strands-shell: tee: no such file or directory: /home/lash/nodir\n",
+    0
+);
 
 // ── mktemp coverage ─────────────────────────────────────────────────
 
@@ -5396,6 +5404,15 @@ expect!(
     cp_multi_to_dir,
     "echo a > /tmp/cpm1; echo b > /tmp/cpm2; mkdir -p /tmp/cpd; cp /tmp/cpm1 /tmp/cpm2 /tmp/cpd; cat /tmp/cpd/cpm1; cat /tmp/cpd/cpm2",
     "a\nb"
+);
+expect_output!(
+    cp_reports_each_failing_source_and_copies_the_rest,
+    "mkdir d e; echo hi > f; cp e missing f nope d; echo $?; ls d",
+    "1\nf\n",
+    "cp: -r not specified; omitting directory 'e'\n\
+     strands-shell: cp: no such file or directory: /home/lash/missing\n\
+     strands-shell: cp: no such file or directory: /home/lash/nope\n",
+    0
 );
 
 // ── ls coverage ─────────────────────────────────────────────────────
@@ -13534,6 +13551,14 @@ expect!(
     "echo a > /tmp/wm1 && echo bb > /tmp/wm2 && wc -c /tmp/wm1 /tmp/wm2 | tail -n 1",
     "5 total"
 );
+expect_output!(
+    wc_reports_each_failing_file_and_counts_the_rest,
+    "echo hi > f; wc -l missing f nope",
+    "      1 f\n      1 total\n",
+    "strands-shell: wc: no such file or directory: /home/lash/missing\n\
+     strands-shell: wc: no such file or directory: /home/lash/nope\n",
+    1
+);
 expect!(
     wc_help,
     "wc --help | head -n 1",
@@ -13812,6 +13837,14 @@ expect!(
     chmod_dir_no_exec,
     "mkdir /tmp/cdne && chmod 666 /tmp/cdne && echo ok",
     "ok"
+);
+expect_output!(
+    chmod_reports_each_failing_operand_and_changes_the_rest,
+    "touch f; chmod 600 missing1 missing2 f; echo $?; ls -l f | cut -c1-10",
+    "1\n-rw-------\n",
+    "strands-shell: chmod: no such file or directory: /home/lash/missing1\n\
+     strands-shell: chmod: no such file or directory: /home/lash/missing2\n",
+    0
 );
 
 // ── rmdir coverage (vfs.rs rmdir) ───────────────────────────────────
@@ -14853,6 +14886,14 @@ expect!(
     "ok"
 );
 expect_status!(touch_no_args, "touch 2>&1", 1);
+expect_output!(
+    touch_reports_each_failing_operand_and_creates_the_rest,
+    "touch nodir/a nodir/b c; echo $?; ls",
+    "1\nc\n",
+    "touch: nodir/a: no such file or directory: /home/lash/nodir\n\
+     touch: nodir/b: no such file or directory: /home/lash/nodir\n",
+    0
+);
 
 // ── hash ────────────────────────────────────────────────────────────
 
@@ -15285,6 +15326,15 @@ expect!(
 );
 expect!(sed_empty_pattern, "echo 'abc' | sed 's/b//' ", "ac");
 expect!(sed_n_flag, "printf 'a\\nb\\nc\\n' | sed -n '2p'", "b");
+expect_output!(
+    sed_reports_each_unreadable_file_and_edits_the_rest,
+    "echo hi > f; sed -i s/h/H/ missing f nope; echo $?; cat f; sed s/H/J/ missing f",
+    "2\nHi\nJi\n",
+    "strands-shell: sed: no such file or directory: /home/lash/missing\n\
+     strands-shell: sed: no such file or directory: /home/lash/nope\n\
+     strands-shell: sed: no such file or directory: /home/lash/missing\n",
+    2
+);
 
 // ── ls -l format details ────────────────────────────────────────────
 
@@ -15328,6 +15378,14 @@ shell_test!(
     |_shell: &mut Shell, out: strands_shell::Output| {
         assert!(out.stdout.contains("->"), "expected -> in: {}", out.stdout);
     }
+);
+expect_output!(
+    ls_reports_each_missing_operand_and_lists_the_rest,
+    "echo a > f; ls nope1 nope2 f",
+    "f\n",
+    "ls: cannot access 'nope1': No such file or directory\n\
+     ls: cannot access 'nope2': No such file or directory\n",
+    2
 );
 
 // ── jq additional coverage ──────────────────────────────────────────
