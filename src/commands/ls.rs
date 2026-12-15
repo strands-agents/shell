@@ -311,13 +311,17 @@ async fn cmd_ls(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let now = os.now();
     let mut w = io::stdout()?;
     let mut code = 0;
+    let mut ew = None;
     let mut operands = Vec::with_capacity(paths.len());
     for path in paths {
         let mut lst = io::lstat(os, &path).await;
         if !lst.exists {
             let st = io::stat(os, &path).await;
             if !st.exists {
-                let mut e = io::stderr()?;
+                if ew.is_none() {
+                    ew = Some(io::stderr()?);
+                }
+                let e = ew.as_mut().expect("stderr was just taken");
                 wprintln!(e, "ls: cannot access '{}': No such file or directory", path)?;
                 code = 2;
                 continue;
@@ -350,7 +354,10 @@ async fn cmd_ls(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 wprintln!(w)?;
             }
             if let Err(err) = list_one(os, &mut w, &path, &path, &opts, multi, &now).await {
-                let mut e = io::stderr()?;
+                if ew.is_none() {
+                    ew = Some(io::stderr()?);
+                }
+                let e = ew.as_mut().expect("stderr was just taken");
                 wprintln!(e, "ls: {}: {}", path, err)?;
                 code = 2;
             }

@@ -29,9 +29,18 @@ async fn cmd_tee(os: &dyn Kernel, args: &[String]) -> CommandResult {
         OpenFlags::write()
     };
     let mut writers = Vec::new();
+    let mut ew = None;
     for path in &files {
-        let fd = io::open(os, path, flags).await?;
-        writers.push(io::take_writer(fd)?);
+        match io::open(os, path, flags).await {
+            Ok(fd) => writers.push(io::take_writer(fd)?),
+            Err(e) => {
+                if ew.is_none() {
+                    ew = Some(io::stderr()?);
+                }
+                let ew = ew.as_mut().expect("stderr was just taken");
+                wprintln!(ew, "strands-shell: tee: {}", e)?;
+            }
+        }
     }
     let mut r = io::stdin()?;
     let mut stdout = io::stdout()?;
@@ -46,5 +55,5 @@ async fn cmd_tee(os: &dyn Kernel, args: &[String]) -> CommandResult {
             w.write_all(&buf[..n]).await?;
         }
     }
-    Ok(0)
+    Ok(i32::from(ew.is_some()))
 }

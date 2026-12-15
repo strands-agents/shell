@@ -55,7 +55,11 @@ class Bind:
     """A bind-mount entry mapping a host path into the VFS.
 
     ``mode="direct"`` is host passthrough (host-side writes after construction
-    are visible, and VFS writes hit the host); ``mode="copy"`` snapshots the
+    are visible, and VFS writes hit the host). It keeps the host directory or
+    file the source named at construction: renaming or replacing that path on
+    the host does not move the bind, and a source removed and made again is
+    not seen until a new ``Shell`` is built (on Linux, accesses fail with an
+    error that says so). ``mode="copy"`` snapshots the
     host directory into the VFS at construction time. ``readonly=True`` rejects
     writes through the mount.
     """

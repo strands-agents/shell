@@ -92,14 +92,12 @@ pub fn builtin_read<'a>(
         let mut bytes: Vec<u8> = Vec::new();
         // Read byte-by-byte to avoid BufReader consuming extra data
         let mut byte = [0u8; 1];
-        let mut n = 0usize;
         let mut found_delim = false;
         loop {
             use tokio::io::AsyncReadExt;
             match reader.read(&mut byte).await {
                 Ok(0) => break,
                 Ok(_) => {
-                    n += 1;
                     if byte[0] == stop {
                         found_delim = true;
                         break;
@@ -120,9 +118,6 @@ pub fn builtin_read<'a>(
         }
         // Restore stdin so subsequent reads can use it
         io::with_process(|p| p.restore_fd(0, reader.into_fd_kind()));
-        if n == 0 {
-            return Ok(1); // EOF
-        }
         let mut line = String::from_utf8_lossy(&bytes).into_owned();
 
         // Strip a leftover CR from CRLF, but only for the default newline delimiter.
@@ -178,10 +173,6 @@ pub fn builtin_read<'a>(
             }
         }
         // EOF before the delimiter still assigns what was read, and returns 1.
-        if delim.is_some() && !found_delim {
-            Ok(1)
-        } else {
-            Ok(0)
-        }
+        if !found_delim { Ok(1) } else { Ok(0) }
     })
 }
