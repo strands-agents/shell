@@ -933,9 +933,9 @@ impl Process {
         self.err_tx.take()
     }
 
-    /// Whether a stderr channel is set.
-    pub(crate) fn has_err_tx(&self) -> bool {
-        self.err_tx.is_some()
+    /// The stderr channel, when one is set.
+    pub(crate) fn err_channel(&self) -> Option<mpsc::Sender<Bytes>> {
+        self.err_tx.clone()
     }
 
     /// The sender of the channel writer on `fd`, if `fd` holds one.

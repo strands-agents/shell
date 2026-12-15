@@ -16285,6 +16285,193 @@ fn cancelling_wait_stops_a_background_pipeline() {
     }));
 }
 
+expect_writers!(
+    function_dup_to_file_takes_both_streams_from_writers,
+    "f() { echo out; echo err >&2; }; f >&/tmp/c.txt; echo \"[$(cat /tmp/c.txt)]\"",
+    "[out\nerr]\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    eval_dup_to_file_takes_both_streams_from_writers,
+    "eval 'echo out; echo err >&2' >&/tmp/c.txt; echo \"[$(cat /tmp/c.txt)]\"",
+    "[out\nerr]\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    source_dup_to_file_takes_both_streams_from_writers,
+    "printf 'echo out; echo err >&2\\n' > /tmp/s.sh; . /tmp/s.sh >&/tmp/c.txt; echo \"[$(cat /tmp/c.txt)]\"",
+    "[out\nerr]\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    function_stderr_to_stdout_keeps_order_on_writer,
+    "f() { echo a; echo b >&2; echo c; }; f 2>&1",
+    "a\nb\nc\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    eval_stderr_to_stdout_keeps_order_on_writer,
+    "eval 'echo a; echo b >&2; echo c' 2>&1",
+    "a\nb\nc\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    function_redirect_gives_back_the_stderr_writer,
+    "f() { :; }; f 2>/dev/null; echo later >&2",
+    "",
+    |stderr: &str| assert_eq!(stderr, "later\n")
+);
+expect_writers!(
+    eval_redirect_gives_back_the_stdout_writer,
+    "eval : >/dev/null; echo later",
+    "later\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+
+#[test]
+fn writer_receives_bytes_that_are_not_utf8_through_a_redirected_function() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let (out_tx, mut out_rx) = strands_shell::os::pipe(16);
+        let (err_tx, _err_rx) = strands_shell::os::pipe(16);
+        shell
+            .proc
+            .set_channel_writer(strands_shell::os::STDOUT, out_tx);
+        shell
+            .proc
+            .set_channel_writer(strands_shell::os::STDERR, err_tx);
+        let output = shell.run("f() { printf 'a\\200b' >&2; }; f 2>&1").await;
+        let mut bytes = Vec::new();
+        while let Ok(chunk) = out_rx.try_recv() {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, [b'a', 0x80, b'b'], "status {}", output.status);
+    }));
+}
+
+#[test]
+fn redirected_function_output_on_writers_is_not_held_to_the_capture_limit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().max_output(1000).build().unwrap();
+        let script = "f() { i=0; while [ $i -lt 300 ]; do echo line; i=$((i+1)); done; }; \
+                      f >/dev/null; echo rc=$?; f >&2; echo rc=$?";
+        let (output, stdout, stderr) = run_with_writers(&mut shell, script).await;
+        assert_eq!(stdout, "rc=0\nrc=0\n", "stderr: {stderr:?}");
+        assert_eq!(stderr, "line\n".repeat(300));
+        assert_eq!(output.stderr, "");
+    }));
+}
+
+/// Run `cmd` with stdout and stderr writers that a slow reader drains, and return what each received.
+async fn run_with_slow_writers(
+    shell: &mut Shell,
+    cmd: &str,
+) -> (strands_shell::Output, String, String) {
+    use strands_shell::os::{STDERR, STDOUT, pipe};
+    fn slow_drain(
+        mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) -> tokio::task::JoinHandle<String> {
+        tokio::task::spawn_local(async move {
+            let mut text = String::new();
+            while let Some(chunk) = rx.recv().await {
+                text.push_str(&String::from_utf8_lossy(&chunk));
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            text
+        })
+    }
+    let (out_tx, out_rx) = pipe(64);
+    let (err_tx, err_rx) = pipe(64);
+    let (out, err) = (slow_drain(out_rx), slow_drain(err_rx));
+    shell.proc.set_channel_writer(STDOUT, out_tx);
+    shell.proc.set_channel_writer(STDERR, err_tx);
+    let output = shell.run(cmd).await;
+    shell.proc.close(STDOUT);
+    shell.proc.close(STDERR);
+    let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        (out.await.unwrap(), err.await.unwrap())
+    })
+    .await
+    .expect("a writer was never released");
+    (output, drained.0, drained.1)
+}
+
+#[test]
+fn a_slow_writer_receives_all_of_a_redirected_body() {
+    const LOOP: &str = "i=0; while [ $i -lt 300 ]; do echo \"line $i\"; i=$((i+1)); done";
+    let lines: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let to_stdout = [
+        format!("f() {{ {LOOP}; echo IMPORTANT >&2; }}; f 2>&1"),
+        format!("eval '{LOOP}; echo IMPORTANT >&2' 2>&1"),
+        format!("{{ {LOOP}; echo IMPORTANT >&2; }} 2>&1"),
+    ];
+    let to_stderr = [
+        format!("f() {{ {LOOP}; echo IMPORTANT; }}; f >&2"),
+        format!("{{ {LOOP}; echo IMPORTANT; }} >&2"),
+        format!(
+            "{}; {{ echo IMPORTANT; }} >&2",
+            LOOP.replace("\"line $i\"", "\"line $i\" >&2")
+        ),
+    ];
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (scripts, on_stdout) in [(&to_stdout[..], true), (&to_stderr[..], false)] {
+            for script in scripts {
+                let mut shell = Shell::builder().build().unwrap();
+                let (output, stdout, stderr) = run_with_slow_writers(&mut shell, script).await;
+                let (full, empty) = if on_stdout {
+                    (stdout, stderr)
+                } else {
+                    (stderr, stdout)
+                };
+                assert_eq!(full, format!("{lines}IMPORTANT\n"), "{script}");
+                assert_eq!(empty, "", "{script}");
+                assert_eq!(output.stdout, "", "{script}");
+                assert_eq!(output.stderr, "", "{script}");
+            }
+        }
+    }));
+}
+
+#[test]
+fn cancelling_a_redirected_body_gives_back_the_writers() {
+    use strands_shell::os::{STDERR, STDOUT, pipe};
+    let scripts = [
+        "f() { sleep 5; }; f >/dev/null 2>&1",
+        "eval 'sleep 5' >/dev/null 2>&1",
+        "printf 'sleep 5\\n' > /tmp/s.sh; . /tmp/s.sh >/dev/null 2>&1",
+        "{ sleep 5; } >/dev/null 2>&1",
+    ];
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for script in scripts {
+            let mut shell = Shell::builder().build().unwrap();
+            let (out_tx, mut out_rx) = pipe(1024);
+            let (err_tx, mut err_rx) = pipe(1024);
+            shell.proc.set_channel_writer(STDOUT, out_tx);
+            shell.proc.set_channel_writer(STDERR, err_tx);
+            let cancelled =
+                tokio::time::timeout(std::time::Duration::from_millis(100), shell.run(script))
+                    .await;
+            assert!(cancelled.is_err(), "{script} finished before cancellation");
+            let output = shell.run("echo ready; echo oops >&2").await;
+            let drain = |rx: &mut tokio::sync::mpsc::Receiver<bytes::Bytes>| {
+                let mut text = String::new();
+                while let Ok(chunk) = rx.try_recv() {
+                    text.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                text
+            };
+            assert_eq!(drain(&mut out_rx), "ready\n", "{script}");
+            assert_eq!(drain(&mut err_rx), "oops\n", "{script}");
+            assert_eq!(output.stdout, "", "{script}");
+            assert_eq!(output.stderr, "", "{script}");
+        }
+    }));
+}
+
 // ── Status of a redirected group ────────────────────────────────────
 
 expect!(
