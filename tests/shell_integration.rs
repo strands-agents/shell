@@ -7706,6 +7706,47 @@ fn timeout_interrupts_sleep_with_failure() {
     }));
 }
 
+// Reading an endless file such as `/dev/zero` fails at the deadline, like reading stdin, so a
+// command copying it stops rather than running until the caller gives up. `cat` stops there
+// without going on to its next file.
+#[test]
+fn reading_an_endless_file_stops_at_the_deadline() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let cat = "strands-shell: cat: execution timeout exceeded\n";
+        for (script, stderr) in [
+            ("cat /dev/zero >/dev/null", cat),
+            ("cat /dev/zero /dev/zero >/dev/null", cat),
+            ("cat </dev/zero >/dev/null", cat),
+            ("cat -n /dev/zero >/dev/null", cat),
+            ("f() { cat /dev/zero; }; f >/dev/null", cat),
+            ("eval 'cat /dev/zero' >/dev/null", cat),
+            (
+                "wc -c /dev/zero",
+                "strands-shell: wc: execution timeout exceeded\n",
+            ),
+            (
+                "f() { sed p /dev/zero; }; f >/dev/null",
+                "strands-shell: sed: execution timeout exceeded\n",
+            ),
+            (
+                "base64 /dev/zero >/dev/null",
+                "base64: execution timeout exceeded\n",
+            ),
+        ] {
+            let mut shell = Shell::builder()
+                .timeout(std::time::Duration::from_millis(200))
+                .build()
+                .unwrap();
+            let out = tokio::time::timeout(std::time::Duration::from_secs(10), shell.run(script))
+                .await
+                .unwrap_or_else(|_| panic!("{script}: ran past the deadline"));
+            assert_eq!(out.status, 1, "{script}: {}", out.stderr);
+            assert_eq!(out.stderr, stderr, "{script}");
+        }
+    }));
+}
+
 #[test]
 fn captured_timeout_stops_following_commands_before_host_writes() {
     let (rt, local) = rt();
