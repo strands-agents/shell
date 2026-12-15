@@ -933,6 +933,19 @@ impl Process {
         self.err_tx.take()
     }
 
+    /// Whether a stderr channel is set.
+    pub(crate) fn has_err_tx(&self) -> bool {
+        self.err_tx.is_some()
+    }
+
+    /// The sender of the channel writer on `fd`, if `fd` holds one.
+    pub(crate) fn channel_writer(&self, fd: Fd) -> Option<mpsc::Sender<Bytes>> {
+        match self.fds.get(&fd) {
+            Some(FdKind::ChannelWriter { tx, .. }) => Some(tx.clone()),
+            _ => None,
+        }
+    }
+
     /// Write a message to stdout (fd 1 channel if available, else real stdout).
     pub fn out_msg(&mut self, msg: &str) {
         if let Some(FdKind::ChannelWriter { tx, .. }) = self.fds.get(&STDOUT) {

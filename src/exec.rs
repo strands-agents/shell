@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::future::Future;
-use std::io::Write;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -3405,7 +3404,7 @@ where
     if let Err(msg) = apply_redirects(&os, &mut io_proc, &redirects).await {
         drop(io_proc);
         tokio::task::yield_now().await;
-        proc.err_msg(&format!("strands-shell: {msg}"));
+        write_caller_stderr(proc, format!("strands-shell: {msg}\n"));
         return None;
     }
 
@@ -3414,6 +3413,14 @@ where
     if stdin_redirected {
         proc.transfer_fd(STDIN, &mut saved_stdin);
         io_proc.transfer_fd(STDIN, proc);
+    }
+    // A redirected output stream is captured while the body runs, even when the caller
+    // installed a writer on it.
+    let mut outer_fds = Process::empty();
+    for fd in [STDOUT, STDERR] {
+        if redirects.iter().any(|(redir, _)| redirect_fd(redir) == fd) {
+            proc.transfer_fd(fd, &mut outer_fds);
+        }
     }
     let saved_capture = std::mem::replace(&mut proc.capture, true);
     let saved_output = std::mem::take(&mut proc.captured_output);
@@ -3427,6 +3434,12 @@ where
     proc.capture = saved_capture;
     if let Some(tx) = saved_err_tx {
         proc.set_err_tx(tx);
+    }
+    for fd in [STDOUT, STDERR] {
+        if outer_fds.has_fd(fd) {
+            proc.close(fd);
+            outer_fds.transfer_fd(fd, proc);
+        }
     }
     if stdin_redirected {
         proc.close(STDIN);
@@ -3452,8 +3465,9 @@ where
     while let Ok(bytes) = err_rx.try_recv() {
         to_stderr.push_str(&String::from_utf8_lossy(&bytes));
     }
+    // Output for the caller's stdout or stderr goes to a writer the caller installed.
     if !to_stdout.is_empty() {
-        if proc.capture {
+        if proc.capture && proc.channel_writer(STDOUT).is_none() {
             let remaining = if proc.max_output > 0 {
                 proc.max_output.saturating_sub(proc.captured_output.len())
             } else {
@@ -3470,15 +3484,38 @@ where
                 proc.captured_output.push_str(&to_stdout);
             }
         } else {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(to_stdout.as_bytes());
-            let _ = out.flush();
+            proc.write_stdout(&to_stdout);
         }
     }
     if !to_stderr.is_empty() {
-        proc.write_stderr(&to_stderr);
+        write_caller_stderr(proc, to_stderr);
     }
     Some(result)
+}
+
+/// Write `text` to the stderr channel when one is set, else to a writer the caller installed on
+/// fd 2, else as [`Process::write_stderr`] does.
+fn write_caller_stderr(proc: &mut Process, text: String) {
+    match proc.channel_writer(STDERR).filter(|_| !proc.has_err_tx()) {
+        Some(tx) => {
+            let _ = tx.try_send(Bytes::from(text));
+        }
+        None => proc.write_stderr(&text),
+    }
+}
+
+/// The file descriptor a redirection applies to.
+fn redirect_fd(redir: &Redirect) -> u32 {
+    match redir {
+        Redirect::Write(fd, _)
+        | Redirect::Append(fd, _)
+        | Redirect::Read(fd, _)
+        | Redirect::ReadWrite(fd, _)
+        | Redirect::Clobber(fd, _)
+        | Redirect::DupWrite(fd, _)
+        | Redirect::DupRead(fd, _)
+        | Redirect::HereDoc(fd, ..) => *fd,
+    }
 }
 
 /// Print xtrace for a command about to execute.

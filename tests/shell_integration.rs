@@ -16041,6 +16041,78 @@ expect_writers!(
     "out\n",
     |stderr: &str| assert!(stderr.contains("/nope"), "stderr: {stderr:?}")
 );
+expect_writers!(
+    eval_redirect_takes_output_away_from_writer,
+    "eval 'echo hidden' >/dev/null; echo done",
+    "done\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    eval_redirect_to_file_takes_output_away_from_writer,
+    "eval 'echo hidden' > /tmp/eval_out.txt; echo \"[$(cat /tmp/eval_out.txt)]\"",
+    "[hidden]\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    eval_stdout_to_stderr_reaches_stderr_writer,
+    "eval 'echo hidden' >&2; echo done",
+    "done\n",
+    |stderr: &str| assert_eq!(stderr, "hidden\n")
+);
+expect_writers!(
+    function_redirect_takes_output_away_from_writer,
+    "f() { echo hidden; }; f >/dev/null; echo done",
+    "done\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    function_redirect_leaves_unredirected_stderr_on_writer,
+    "f() { echo hidden; ls /nope; }; f >/dev/null; echo done",
+    "done\n",
+    |stderr: &str| assert!(stderr.contains("/nope"), "stderr: {stderr:?}")
+);
+expect_writers!(
+    function_stderr_redirect_leaves_stdout_on_writer,
+    "f() { echo out; ls /nope; }; f 2>/dev/null",
+    "out\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    function_stderr_to_stdout_reaches_stdout_writer,
+    "f() { ls /nope; }; f 2>&1",
+    "ls: cannot access '/nope': No such file or directory\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    writer_receives_failed_eval_redirect_reason,
+    "eval 'echo a' > /nope/f",
+    "",
+    |stderr: &str| assert!(stderr.contains("/nope/f"), "stderr: {stderr:?}")
+);
+expect_writers!(
+    writer_receives_failed_function_redirect_reason,
+    "f() { echo a; }; f > /nope/f",
+    "",
+    |stderr: &str| assert!(stderr.contains("/nope/f"), "stderr: {stderr:?}")
+);
+expect_writers!(
+    source_redirect_takes_output_away_from_writer,
+    "echo 'echo hidden' > /tmp/s.sh; . /tmp/s.sh >/dev/null; echo done",
+    "done\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    command_v_redirect_takes_output_away_from_writer,
+    "if command -v cd >/dev/null 2>&1; then echo have; fi",
+    "have\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
+expect_writers!(
+    command_v_redirect_hides_a_path_hit_from_writer,
+    "printf '#!/bin/sh\\n' > /tmp/tool; chmod +x /tmp/tool; PATH=/tmp:$PATH; command -v tool >/dev/null && echo have",
+    "have\n",
+    |stderr: &str| assert_eq!(stderr, "")
+);
 
 #[test]
 fn group_stderr_follows_stdout_writer_before_stdout_moves_to_file() {
