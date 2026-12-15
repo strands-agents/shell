@@ -577,6 +577,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      toolchain: ${{ steps.toolchain.outputs.version }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -584,6 +586,12 @@ jobs:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Record the toolchain
+        # crates-publish installs this exact version, so the crates it
+        # re-packages come from the same cargo as the inspected ones.
+        id: toolchain
+        run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
 
       - name: Require a clean checkout
         # --allow-dirty below would hide any other change; only the stamp may
@@ -950,10 +958,12 @@ jobs:
 
   # ── Publish to crates.io ──────────────────────────────────────────────────
   # Uses crates.io trusted publishing (OIDC); on a fork the token exchange
-  # fails, by design. Re-packages the SHA crates-package verified.
+  # fails, by design. cargo cannot upload a prebuilt .crate, so this job
+  # re-packages the pinned SHA with crates-package's toolchain and refuses to
+  # publish unless every crate is byte-identical to the inspected artifact.
   crates-publish:
     name: Publish to crates.io
-    needs: [scan-commits, crates-inspect, approve-release, create-gh-release]
+    needs: [scan-commits, crates-package, crates-inspect, approve-release, create-gh-release]
     if: inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -969,7 +979,9 @@ jobs:
           ref: ${{ needs.scan-commits.outputs.release_sha }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.crates-package.outputs.toolchain }}
 
       - name: Require a clean checkout
         run: |
@@ -984,6 +996,35 @@ jobs:
         uses: ./.github/actions/stamp-version
         with:
           version: ${{ inputs.version }}
+
+      - name: Download the inspected crates
+        uses: actions/download-artifact@v8
+        with:
+          name: rust-crates
+          path: dist-crates
+
+      - name: Require the re-packaged crates to match the inspected ones
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cargo package -p strands-shell-macros -p strands-shell --allow-dirty --no-verify
+          read -ra crates <<< "$RELEASE_CRATES"
+          errors=0
+          for name in "${crates[@]}"; do
+            file="$name-$VERSION.crate"
+            inspected=$(sha256sum "dist-crates/$file" | cut -d' ' -f1)
+            packaged=$(sha256sum "target/package/$file" | cut -d' ' -f1)
+            if [ "$inspected" != "$packaged" ]; then
+              echo "::error::$file: re-packaged sha256 $packaged differs from the inspected $inspected."
+              errors=$((errors + 1))
+            else
+              echo "$file matches the inspected crate ($inspected)."
+            fi
+          done
+          if [ "$errors" -gt 0 ]; then
+            exit 1
+          fi
 
       - name: Exchange the OIDC token for a crates.io token
         id: auth
@@ -1017,25 +1058,38 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Poll crates.io for the new versions
+      - name: Download the inspected crates
+        uses: actions/download-artifact@v8
+        with:
+          name: rust-crates
+          path: dist-crates
+
+      - name: Poll crates.io and compare the published checksums
+        # `cargo publish` packages once more before it uploads; this checks the
+        # bytes crates.io holds against the ones reviewers inspected.
         env:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           read -ra crates <<< "$RELEASE_CRATES"
           for name in "${crates[@]}"; do
-            live=false
+            published=""
             for i in $(seq 1 30); do
-              if curl -sf -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$name/$VERSION?t=$(date +%s)" >/dev/null; then
-                live=true
+              if published=$(curl -sf -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$name/$VERSION?t=$(date +%s)" | jq -r '.version.checksum'); then
                 break
               fi
+              published=""
               echo "$name attempt $i/30: not visible yet, retrying in 10s..."
               sleep 10
             done
-            if [ "$live" != true ]; then
+            if [ -z "$published" ]; then
               echo "::error::$name $VERSION not visible on crates.io after 5 minutes."
               exit 1
             fi
-            echo "$name $VERSION is live on crates.io."
+            inspected=$(sha256sum "dist-crates/$name-$VERSION.crate" | cut -d' ' -f1)
+            if [ "$published" != "$inspected" ]; then
+              echo "::error::$name $VERSION on crates.io has sha256 $published, but the inspected crate has $inspected."
+              exit 1
+            fi
+            echo "$name $VERSION is live on crates.io and matches the inspected crate."
           done

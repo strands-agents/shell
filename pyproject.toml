@@ -32,3 +32,23 @@ Issues = "https://github.com/strands-agents/shell/issues"
 features = ["python"]
 module-name = "strands_shell._native"
 python-source = "python"
+# Cargo.toml's `include` trims the crates.io package to what the Rust build
+# reads, and maturin builds the sdist from that same file list. These entries
+# keep the repository's tests, docs and tooling in the sdist.
+include = [
+    { path = "tests/**/*", format = "sdist" },
+    { path = "docs/**/*", format = "sdist" },
+    { path = "scripts/**/*", format = "sdist" },
+    { path = ".github/**/*", format = "sdist" },
+    { path = ".cargo/config.toml", format = "sdist" },
+    { path = ".gitattributes", format = "sdist" },
+    { path = ".gitignore", format = "sdist" },
+    { path = "AGENTS.md", format = "sdist" },
+    { path = "CODE_OF_CONDUCT.md", format = "sdist" },
+    { path = "CONTRIBUTING.md", format = "sdist" },
+    { path = "SECURITY.md", format = "sdist" },
+    { path = "index.d.ts", format = "sdist" },
+    { path = "index.js", format = "sdist" },
+    { path = "package.json", format = "sdist" },
+    { path = "tsconfig.json", format = "sdist" },
+]
