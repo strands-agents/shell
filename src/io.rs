@@ -55,7 +55,7 @@ pub fn stderr() -> std::io::Result<FdWriter> {
     CURRENT_PROCESS.with(|p| p.borrow_mut().take_writer(STDERR))
 }
 
-/// Take a reader for an arbitrary fd from the current process, failing at its deadline like stdin.
+/// Take a reader for an arbitrary fd from the current process, stopped at its deadline like stdin.
 pub fn take_reader(fd: Fd) -> std::io::Result<FdReader> {
     CURRENT_PROCESS.with(|p| {
         let mut p = p.borrow_mut();

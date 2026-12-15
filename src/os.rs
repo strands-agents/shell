@@ -1332,7 +1332,7 @@ impl FdReader {
         }
     }
 
-    /// Make a channel read fail with a timeout once `deadline` passes.
+    /// Make a channel read fail with a timeout once `deadline` passes, unless every sender is gone.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn until(mut self, deadline: Option<tokio::time::Instant>) -> Self {
         self.deadline =
@@ -1358,8 +1358,12 @@ impl AsyncRead for FdReader {
         }
         match &mut this.kind {
             FdKind::ChannelReader { rx, buf: remainder } => {
+                // A source that has sent everything it will, such as an opened file, reads to its
+                // end; the deadline stops only one that may send more, such as a pipe or
+                // `/dev/zero`.
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(deadline) = &mut this.deadline
+                if !rx.is_closed()
+                    && let Some(deadline) = &mut this.deadline
                     && deadline.as_mut().poll(cx).is_ready()
                 {
                     return Poll::Ready(Err(io::Error::new(

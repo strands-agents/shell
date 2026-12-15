@@ -7747,6 +7747,44 @@ fn reading_an_endless_file_stops_at_the_deadline() {
     }));
 }
 
+// A finite file, as an operand or as stdin, is read to its end even when the deadline passes
+// mid-copy, so `cp` or `cat` into a host file leaves it either untouched or complete.
+#[test]
+fn a_copy_cut_off_by_the_deadline_leaves_no_partial_host_file() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let src = TestDir::new("deadline_copy_src");
+        let big = vec![b'x'; 8_000_000];
+        std::fs::write(src.join("big"), &big).unwrap();
+        for script in [
+            "cp /in/big /out/important",
+            "cat /in/big > /out/important",
+            "cat < /in/big > /out/important",
+            "f() { cat /in/big; }; f > /out/important",
+        ] {
+            for ms in 1..=4 {
+                let dst = TestDir::new("deadline_copy_dst");
+                std::fs::write(dst.join("important"), b"orig").unwrap();
+                let mut shell = Shell::builder()
+                    .bind_direct(src.to_str().unwrap(), "/in")
+                    .bind_direct(dst.to_str().unwrap(), "/out")
+                    .timeout(std::time::Duration::from_millis(ms))
+                    .build()
+                    .unwrap();
+                let out = shell.run(script).await;
+                let left = std::fs::read(dst.join("important")).unwrap();
+                assert!(
+                    left == b"orig" || left == big,
+                    "{script} at {ms} ms: left {} bytes, status {}, {:?}",
+                    left.len(),
+                    out.status,
+                    out.stderr
+                );
+            }
+        }
+    }));
+}
+
 #[test]
 fn captured_timeout_stops_following_commands_before_host_writes() {
     let (rt, local) = rt();
