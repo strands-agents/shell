@@ -1649,6 +1649,23 @@ expect!(
 // Read returns 1 on EOF
 expect_status!(read_eof, "read X < /dev/null", 1);
 
+// At end of input, read clears its variables; a last line without a newline is assigned and returns 1.
+expect!(
+    read_eof_clears_the_variable,
+    "x=old; read x < /dev/null; echo \"$? [$x]\"",
+    "1 []"
+);
+expect!(
+    read_last_line_without_newline_returns_1,
+    "printf a > /tmp/r; read x < /tmp/r; echo \"$? [$x]\"",
+    "1 [a]"
+);
+expect!(
+    while_read_or_test_reads_a_last_line_without_newline_once,
+    "printf 'a\\nb' > /tmp/r; while read -r x || [ -n \"$x\" ]; do echo \"[$x]\"; done < /tmp/r",
+    "[a]\n[b]"
+);
+
 // Read with custom IFS
 expect!(
     read_custom_ifs,

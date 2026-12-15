@@ -172,7 +172,7 @@ fn a_subscript_on_a_scalar_reads_as_bash_does() {
 fn a_pipeline_can_feed_a_compound_command() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
-        let out = run("printf '1\\n2\\n' | while read l; do printf '[%s]' \"$l\"; done; printf '|'; printf 'x' | if read l; then printf \"got $l\"; fi | tr x y; printf '|%s' \"$(printf 'a\\nb\\n' | while read l; do printf '<%s>' \"$l\"; done)\"").await;
+        let out = run("printf '1\\n2\\n' | while read l; do printf '[%s]' \"$l\"; done; printf '|'; printf 'x\\n' | if read l; then printf \"got $l\"; fi | tr x y; printf '|%s' \"$(printf 'a\\nb\\n' | while read l; do printf '<%s>' \"$l\"; done)\"").await;
         assert_eq!(out.stderr, "");
         assert_eq!(out.stdout, "[1][2]|got y|<a><b>");
     }));
