@@ -2287,7 +2287,7 @@ async fn run_capturing_status(
                     let mut sub = proc.fork();
                     if !stdin_redir.is_empty() {
                         if let Err(msg) = apply_redirects(&os, &mut sub, &stdin_redir).await {
-                            proc.err_msg(&format!("strands-shell: {msg}"));
+                            write_caller_stderr(proc, format!("strands-shell: {msg}\n"));
                             (1, String::new())
                         } else {
                             let inner_cl = vec![(*item.clone(), None)];
@@ -2597,7 +2597,7 @@ async fn execute_item(
                 proc.transfer_fd(STDIN, &mut saved_stdin);
                 if let Err(msg) = apply_redirects(&os, proc, &stdin_expanded).await {
                     saved_stdin.transfer_fd(STDIN, proc);
-                    proc.err_msg(&format!("strands-shell: {msg}"));
+                    write_caller_stderr(proc, format!("strands-shell: {msg}\n"));
                     return Ok(1);
                 }
             }
@@ -2629,7 +2629,10 @@ async fn execute_item(
                             proc.close(STDIN);
                             saved_stdin.transfer_fd(STDIN, proc);
                         }
-                        proc.err_msg(&format!("strands-shell: {target}: ambiguous redirect"));
+                        write_caller_stderr(
+                            proc,
+                            format!("strands-shell: {target}: ambiguous redirect\n"),
+                        );
                         return Ok(1);
                     }
                     if matches!(redir, Redirect::DupWrite(..)) && !dup_to_file {
@@ -2659,7 +2662,7 @@ async fn execute_item(
                                 proc.close(STDIN);
                                 saved_stdin.transfer_fd(STDIN, proc);
                             }
-                            proc.err_msg(&format!("strands-shell: {target}: {e}"));
+                            write_caller_stderr(proc, format!("strands-shell: {target}: {e}\n"));
                             return Ok(1);
                         }
                     }
@@ -2693,13 +2696,13 @@ async fn execute_item(
                 for (sink, text) in [(sinks[0], &captured), (sinks[1], &stderr_text)] {
                     match sink {
                         GroupSink::Stdout => proc.write_stdout(text),
-                        GroupSink::Stderr => proc.write_stderr(text),
+                        GroupSink::Stderr => write_caller_stderr(proc, text.clone()),
                         GroupSink::File(index) => writers[index].2.push_str(text),
                     }
                 }
                 for (target, mut w, text) in writers {
                     if let Err(e) = w.write_all(text.as_bytes()).await {
-                        proc.err_msg(&format!("strands-shell: {target}: {e}"));
+                        write_caller_stderr(proc, format!("strands-shell: {target}: {e}\n"));
                         proc.last_exit = 1;
                     }
                 }
@@ -3496,6 +3499,9 @@ where
 /// Write `text` to the stderr channel when one is set, else to a writer the caller installed on
 /// fd 2, else as [`Process::write_stderr`] does.
 fn write_caller_stderr(proc: &mut Process, text: String) {
+    if text.is_empty() {
+        return;
+    }
     match proc.channel_writer(STDERR).filter(|_| !proc.has_err_tx()) {
         Some(tx) => {
             let _ = tx.try_send(Bytes::from(text));

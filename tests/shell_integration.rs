@@ -16036,6 +16036,18 @@ expect_writers!(
     |stderr: &str| assert_eq!(stderr, "")
 );
 expect_writers!(
+    group_stdout_to_stderr_reaches_stderr_writer,
+    "{ echo a; } >&2",
+    "",
+    |stderr: &str| assert_eq!(stderr, "a\n")
+);
+expect_writers!(
+    writer_receives_failed_group_redirect_reason,
+    "{ echo a; } > /nope/f",
+    "",
+    |stderr: &str| assert!(stderr.contains("/nope/f"), "stderr: {stderr:?}")
+);
+expect_writers!(
     unredirected_group_streams_to_writers,
     "{ echo out; ls /nope; }",
     "out\n",
