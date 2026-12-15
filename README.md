@@ -100,6 +100,26 @@ const out = await shell.run('grep -rn TODO /workspace')
 console.log(out.stdout)
 ```
 
+### Rust
+
+```bash
+cargo add strands-shell
+```
+
+```rust
+use strands_shell::Shell;
+
+let mut shell = Shell::builder()
+    .bind("/my/project", "/workspace")
+    .build()?;
+
+let out = shell.run("grep -rn TODO /workspace").await;
+println!("{}", out.stdout);
+```
+
+The shell runs pipeline stages with `tokio::task::spawn_local`, so call it inside a
+`tokio::task::LocalSet`. See the [crate docs](https://docs.rs/strands-shell) for the full API.
+
 ## How It Works
 
 ```mermaid

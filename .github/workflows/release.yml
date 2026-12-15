@@ -1,14 +1,23 @@
 name: Release
 
-# Manual release of `strands-shell` (PyPI) + `@strands-agents/shell` (npm).
+# Manual release of `strands-shell` (PyPI) + `@strands-agents/shell` (npm) +
+# `strands-shell-macros` and `strands-shell` (crates.io), all at one version.
 #
-# Shape: scan → ci + build (wheels/sdist/node addons) → inspect → notes →
-#        approve → tag + release → publish.
+# Shape: scan → ci + build (wheels/sdist/node addons/crates) → inspect →
+#        notes → approve → tag + release → publish.
 #
 # Publish is the last step. Everything before it — the full CI matrix, the
 # multi-platform builds, and the artifact inspection — runs on a fork too;
-# only the OIDC upload to PyPI/npm fails there, because the fork is not the
-# registered trusted publisher.
+# only the OIDC upload to PyPI/npm/crates.io fails there, because the fork is
+# not the registered trusted publisher.
+#
+# One-time crates.io setup before the first non-dry run:
+#   - A GitHub environment `crates-io` (deployment branch `main`).
+#   - On crates.io, for each of `strands-shell-macros` and `strands-shell`:
+#     Settings → Trusted Publishing → add a GitHub publisher with owner
+#     `strands-agents`, repository `shell`, workflow `release.yml` and
+#     environment `crates-io`. Trusted Publishing needs the crate to exist,
+#     so an owner publishes a 0.0.0 placeholder of any new crate first.
 #
 # The reviewer approves against green checks AND a downloadable, version-
 # verified artifact bundle. `dry_run` skips only approval + tag + publish;
@@ -40,6 +49,12 @@ on:
 concurrency:
   group: release
   cancel-in-progress: false
+
+env:
+  # crates.io publish order: each crate depends on the ones before it.
+  RELEASE_CRATES: strands-shell-macros strands-shell
+  # crates.io rejects API requests without a User-Agent.
+  CRATES_IO_USER_AGENT: strands-agents/shell release workflow (https://github.com/strands-agents/shell)
 
 jobs:
   # ── Resolve SHA and validate version (single gatekeeper) ─────────────────
@@ -551,6 +566,127 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # ── Package the crates for crates.io ─────────────────────────────────────
+  # `cargo package` resolves `strands-shell-macros` for `strands-shell`
+  # through a local registry overlay and builds each packaged crate, so a file
+  # missing from `include` or a dependency that only resolves in-repo fails
+  # here rather than at publish.
+  crates-package:
+    name: Package crates
+    needs: scan-commits
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.scan-commits.outputs.release_sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Require a clean checkout
+        # --allow-dirty below would hide any other change; only the stamp may
+        # differ from the pinned SHA.
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo "::error::checkout is not clean."
+            exit 1
+          fi
+
+      - name: Stamp version
+        uses: ./.github/actions/stamp-version
+        with:
+          version: ${{ inputs.version }}
+
+      - name: Package
+        # The stamp is uncommitted; --allow-dirty lets it into the packages.
+        run: cargo package -p strands-shell-macros -p strands-shell --allow-dirty
+
+      - name: Upload crates
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-crates
+          path: target/package/*.crate
+          if-no-files-found: error
+          retention-days: 30
+
+  # ── Inspect the packaged crates ──────────────────────────────────────────
+  # Lists each .crate and asserts it is stamped with the typed version.
+  # crates-publish re-packages the same SHA, since cargo cannot upload a
+  # prebuilt .crate.
+  crates-inspect:
+    name: Inspect crates
+    needs: crates-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download crates
+        uses: actions/download-artifact@v8
+        with:
+          name: rust-crates
+          path: dist-crates
+
+      - name: List crate contents + Cargo.toml
+        run: |
+          set -euo pipefail
+          for crate in dist-crates/*.crate; do
+            base=$(basename "$crate" .crate)
+            echo "::group::$crate contents"; tar tzf "$crate"; echo "::endgroup::"
+            echo "::group::$crate Cargo.toml"; tar -xOzf "$crate" "$base/Cargo.toml"; echo "::endgroup::"
+          done
+
+      - name: Assert the crates are stamped with the typed version
+        env:
+          EXPECTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          crates=(dist-crates/*.crate)
+          read -ra expected <<< "$RELEASE_CRATES"
+          if [ "${#crates[@]}" -ne "${#expected[@]}" ]; then
+            echo "::error::Expected ${#expected[@]} crates under dist-crates/, found ${#crates[@]}."
+            ls -la dist-crates/ || true
+            exit 1
+          fi
+          errors=0
+          for name in "${expected[@]}"; do
+            base="$name-$EXPECTED"
+            crate="dist-crates/$base.crate"
+            if [ ! -f "$crate" ]; then
+              echo "::error::$crate not found."
+              errors=$((errors + 1))
+              continue
+            fi
+            manifest=$(tar -xOzf "$crate" "$base/Cargo.toml")
+            version=$(awk -F'"' '/^version = /{print $2; exit}' <<< "$manifest")
+            if [ "$version" != "$EXPECTED" ]; then
+              echo "::error::$crate: Cargo.toml version is '$version', expected '$EXPECTED'."
+              errors=$((errors + 1))
+            fi
+          done
+          if [ "$errors" -gt 0 ]; then
+            exit 1
+          fi
+          echo "All ${#expected[@]} crates stamped with version $EXPECTED"
+
+      - name: Assert strands-shell requires the macros crate of this release
+        env:
+          EXPECTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          base="strands-shell-$EXPECTED"
+          requirement=$(tar -xOzf "dist-crates/$base.crate" "$base/Cargo.toml" \
+            | awk '/^\[dependencies\.strands-shell-macros\]/{found=1; next} found && /^version = /{print; exit}')
+          if [ "$requirement" != "version = \"=$EXPECTED\"" ]; then
+            echo "::error::strands-shell requires strands-shell-macros as '$requirement', expected 'version = \"=$EXPECTED\"'."
+            exit 1
+          fi
+          echo "strands-shell requires strands-shell-macros =$EXPECTED"
+
   # ── Draft notes grouped by commit type ───────────────────────────────────
   # Gated on CI + both build/inspect legs succeeding, so notes (and the
   # approval that follows) only render once the release is known-buildable and
@@ -562,12 +698,14 @@ jobs:
       - ci
       - python-inspect
       - node-pack
+      - crates-inspect
     if: |
       always() &&
       needs.scan-commits.result == 'success' &&
       needs.ci.result == 'success' &&
       needs.python-inspect.result == 'success' &&
-      needs.node-pack.result == 'success'
+      needs.node-pack.result == 'success' &&
+      needs.crates-inspect.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -609,13 +747,13 @@ jobs:
             echo ""
             echo "| | |"
             echo "|---|---|"
-            echo "| Package | \`strands-shell\` (PyPI) + \`@strands-agents/shell\` (npm) |"
+            echo "| Package | \`strands-shell\` (PyPI) + \`@strands-agents/shell\` (npm) + \`${RELEASE_CRATES// /\`, \`}\` (crates.io) |"
             echo "| Proposed tag | \`$NEW_TAG\` |"
             echo "| Pinned SHA | \`$RELEASE_SHA\` |"
             echo "| Dry run | \`$DRY_RUN\` |"
             echo "| Running on fork | \`$IS_FORK\` |"
             echo ""
-            echo "> Reviewers: the verified artifacts are uploaded as \`pypi-dist-bundle\` and \`npm-packages\` on this run's page. Download and install in a fresh venv / tmpdir to sanity-check before approving."
+            echo "> Reviewers: the verified artifacts are uploaded as \`pypi-dist-bundle\`, \`npm-packages\` and \`rust-crates\` on this run's page. Download and install in a fresh venv / tmpdir (or \`tar xzf <name>.crate\`) to sanity-check before approving."
             echo ""
             echo "### Drafted notes"
             echo ""
@@ -809,3 +947,95 @@ jobs:
 
       - name: Publish @strands-agents/shell
         run: npm publish "./dist-npm/strands-agents-shell-${V}.tgz" --access public
+
+  # ── Publish to crates.io ──────────────────────────────────────────────────
+  # Uses crates.io trusted publishing (OIDC); on a fork the token exchange
+  # fails, by design. Re-packages the SHA crates-package verified.
+  crates-publish:
+    name: Publish to crates.io
+    needs: [scan-commits, crates-inspect, approve-release, create-gh-release]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/strands-shell
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.scan-commits.outputs.release_sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Require a clean checkout
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo "::error::checkout is not clean."
+            exit 1
+          fi
+
+      - name: Stamp version
+        uses: ./.github/actions/stamp-version
+        with:
+          version: ${{ inputs.version }}
+
+      - name: Exchange the OIDC token for a crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          read -ra crates <<< "$RELEASE_CRATES"
+          for name in "${crates[@]}"; do
+            # Skip crates a partial earlier run already published, so re-running
+            # this job finishes the set.
+            if curl -sf -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$name/$VERSION" >/dev/null; then
+              echo "$name $VERSION is already on crates.io; skipping."
+              continue
+            fi
+            # crates-package verified these exact sources; --no-verify keeps the
+            # uploads inside the short-lived token's validity. cargo waits for
+            # each crate to reach the index before the next one resolves it.
+            cargo publish -p "$name" --allow-dirty --no-verify
+          done
+
+  # ── Post-publish smoke check ──────────────────────────────────────────────
+  crates-verify:
+    name: Verify versions on crates.io
+    needs: [crates-publish]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Poll crates.io for the new versions
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          read -ra crates <<< "$RELEASE_CRATES"
+          for name in "${crates[@]}"; do
+            live=false
+            for i in $(seq 1 30); do
+              if curl -sf -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$name/$VERSION?t=$(date +%s)" >/dev/null; then
+                live=true
+                break
+              fi
+              echo "$name attempt $i/30: not visible yet, retrying in 10s..."
+              sleep 10
+            done
+            if [ "$live" != true ]; then
+              echo "::error::$name $VERSION not visible on crates.io after 5 minutes."
+              exit 1
+            fi
+            echo "$name $VERSION is live on crates.io."
+          done
