@@ -88,15 +88,17 @@ async fn cmd_touch(os: &dyn Kernel, args: &[String]) -> CommandResult {
             TimeChange::Keep
         },
     };
-    let mut code = 0;
+    let mut ew = None;
     for path in &files {
         if let Err(error) = touch_one(os, path, times, explicit, no_create).await {
-            let mut ew = io::stderr()?;
+            if ew.is_none() {
+                ew = Some(io::stderr()?);
+            }
+            let ew = ew.as_mut().expect("stderr was just taken");
             wprintln!(ew, "touch: {}: {}", path, error)?;
-            code = 1;
         }
     }
-    Ok(code)
+    Ok(i32::from(ew.is_some()))
 }
 
 /// Create `path` when it is missing, then set its times.

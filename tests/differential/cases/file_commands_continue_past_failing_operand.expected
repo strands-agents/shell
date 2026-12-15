@@ -1,0 +1,23 @@
+status: 0
+stderr: non-empty
+--- stdout
+y
+rc=1
+y
+x
+rc=0
+rc=1
+-rw-------
+rc=1
+f
+Hi
+rc=2
+rc=2
+Hi
+1 f
+1 total
+rc=1
+rc=1
+c
+f
+rc=2
