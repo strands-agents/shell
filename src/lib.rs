@@ -145,6 +145,8 @@ pub mod cli;
 mod command_fallback;
 pub mod commands;
 pub mod exec;
+#[cfg(unix)]
+mod host_beneath;
 mod http_credentials;
 pub mod io;
 #[cfg(not(target_arch = "wasm32"))]

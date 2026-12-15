@@ -146,6 +146,8 @@ shell = strands_shell.Shell(
 ```
 
 > ⚠️ **`mode: "direct"` mounts are live.** The agent can read and modify host files in real time. Use only for designated output directories. Never direct-bind directories containing secrets, credentials, or configuration you don't want the agent to modify.
+>
+> A direct bind grants the host directory or file it named when the shell was built. Changes inside it show up live, but the bind keeps that object even if its path is later renamed or replaced on the host. If the source is removed and made again, the bind does not see the new one until you build a new shell. On Linux, every access through it fails with "bind source was removed on the host"; on other systems it shows the removed, empty directory. A symbolic link under the bind is followed only while it stays inside it: a link whose `..` climbs above the bind root is refused even if it comes back in, and an absolute link must spell the bind source as configured or by its canonical path. `rmdir` and `mv` of the bind point itself fail with `EBUSY`, and `mv` of a symbolic link renames the link, not its target.
 
 ### Network access
 
