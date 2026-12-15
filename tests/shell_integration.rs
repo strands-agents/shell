@@ -16499,18 +16499,28 @@ fn an_unbounded_redirected_body_stops_at_the_output_limit() {
                 tokio::time::timeout(std::time::Duration::from_secs(10), shell.run(script))
                     .await
                     .unwrap_or_else(|_| panic!("{script} ran past the output limit"));
-            assert_ne!(output.status, 0, "{script}");
-            assert!(
-                output.stderr.ends_with("output size limit exceeded\n"),
-                "{script}: {:?}",
-                &output.stderr[output.stderr.len().saturating_sub(80)..]
-            );
-            let limit_message = "strands-shell: output size limit exceeded\n".len();
+            assert_eq!(output.status, 1, "{script}");
             assert!(output.stdout.len() <= max_output, "{script}");
-            assert!(
-                output.stderr.len() <= max_output + limit_message,
-                "{script}"
-            );
+            assert!(output.stderr.len() <= max_output, "{script}");
+        }
+    }));
+}
+
+#[test]
+fn a_redirected_body_passes_on_finite_stderr_above_the_output_limit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        const LOOP: &str = "i=0; while [ $i -lt 3000 ]; do echo line$i >&2; i=$((i+1)); done";
+        let lines: String = (0..3000).map(|i| format!("line{i}\n")).collect();
+        for script in [
+            format!("f() {{ {LOOP}; }}; f >/dev/null; echo st=$?"),
+            format!("eval '{LOOP}' >/dev/null; echo st=$?"),
+            format!("set -e; f() {{ {LOOP}; }}; f >/dev/null; echo st=$?"),
+        ] {
+            let mut shell = Shell::builder().max_output(1000).build().unwrap();
+            let output = shell.run(&script).await;
+            assert_eq!(output.stdout, "st=0\n", "{script}");
+            assert_eq!(output.stderr, lines, "{script}");
         }
     }));
 }
