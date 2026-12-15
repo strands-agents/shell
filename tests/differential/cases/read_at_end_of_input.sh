@@ -6,3 +6,4 @@ printf 'a\nb' > f
 while read -r x || [ -n "$x" ]; do echo "[$x]"; done < f
 printf 'a\nb\n' > g
 while read -r x || [ -n "$x" ]; do echo "[$x]"; done < g
+REPLY=old; read < /dev/null; echo "rc=$? [$REPLY]"
