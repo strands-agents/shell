@@ -351,13 +351,16 @@ pub(crate) fn set_permissions(target: &Target, mode: u32) -> io::Result<()> {
 }
 
 /// Linux `fchmodat` cannot refuse a symbolic link, so the entry is changed with `fchmodat2`
-/// and `AT_SYMLINK_NOFOLLOW` (Linux 6.6). On an older kernel, it is opened with
+/// and `AT_SYMLINK_NOFOLLOW` (Linux 6.6). On an older kernel, or where a sandbox refuses that
+/// call, it is opened with
 /// `O_PATH | O_NOFOLLOW`, checked, and changed through its `/proc/self/fd` link, which names that
 /// exact inode; that needs `/proc` mounted, and the error says so when it is not.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn chmod_entry(parent: RawFd, name: &CString, mode: libc::mode_t) -> io::Result<()> {
     match fchmodat2(parent, name, mode) {
-        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {}
+        // A seccomp filter that does not list `fchmodat2` can answer `EPERM`. The fallback still
+        // refuses a symbolic link, and a real permission failure gets `EPERM` from `chmod` again.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {}
         result => return result,
     }
     // SAFETY: parent is open and name is NUL-terminated. The descriptor is checked.
