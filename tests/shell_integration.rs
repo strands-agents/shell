@@ -16472,6 +16472,71 @@ fn cancelling_a_redirected_body_gives_back_the_writers() {
     }));
 }
 
+const UNBOUNDED_REDIRECTED_BODIES: [&str; 6] = [
+    "f() { yes >&2; }; f >/dev/null",
+    "f() { yes; }; f 2>/dev/null",
+    "eval 'yes >&2' >/dev/null",
+    "eval yes 2>/dev/null",
+    "printf 'yes >&2\\n' > /tmp/y.sh; . /tmp/y.sh >/dev/null",
+    "f() { cat /dev/zero; }; f 2>/dev/null",
+];
+
+#[test]
+fn an_unbounded_redirected_body_stops_at_the_output_limit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (script, max_output) in UNBOUNDED_REDIRECTED_BODIES
+            .iter()
+            .map(|script| (*script, 1000))
+            .chain([(UNBOUNDED_REDIRECTED_BODIES[0], 1024 * 1024)])
+        {
+            let mut shell = Shell::builder()
+                .max_output(max_output)
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap();
+            let output =
+                tokio::time::timeout(std::time::Duration::from_secs(10), shell.run(script))
+                    .await
+                    .unwrap_or_else(|_| panic!("{script} ran past the output limit"));
+            assert_ne!(output.status, 0, "{script}");
+            assert!(
+                output.stderr.ends_with("output size limit exceeded\n"),
+                "{script}: {:?}",
+                &output.stderr[output.stderr.len().saturating_sub(80)..]
+            );
+            let limit_message = "strands-shell: output size limit exceeded\n".len();
+            assert!(output.stdout.len() <= max_output, "{script}");
+            assert!(
+                output.stderr.len() <= max_output + limit_message,
+                "{script}"
+            );
+        }
+    }));
+}
+
+#[test]
+fn an_unbounded_redirected_body_stops_at_the_output_limit_without_capture() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for script in [
+            UNBOUNDED_REDIRECTED_BODIES[0],
+            UNBOUNDED_REDIRECTED_BODIES[2],
+        ] {
+            let mut shell = Shell::builder()
+                .max_output(1000)
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap();
+            let status =
+                tokio::time::timeout(std::time::Duration::from_secs(10), shell.execute(script))
+                    .await
+                    .unwrap_or_else(|_| panic!("{script} ran past the output limit"));
+            assert_ne!(status, 0, "{script}");
+        }
+    }));
+}
+
 // ── Status of a redirected group ────────────────────────────────────
 
 expect!(

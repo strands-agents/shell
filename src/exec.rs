@@ -3389,8 +3389,8 @@ where
     // The caller's writers stand for its stdout and stderr, so the redirections apply in order
     // and output streams to where it ends. Channels stand in for a stream the caller captures.
     let mut io_proc = proc.fork();
-    let (out_tx, mut out_rx) = os::pipe(64);
-    let (err_tx, mut err_rx) = os::pipe(64);
+    let (out_tx, out_rx) = os::pipe(64);
+    let (err_tx, err_rx) = os::pipe(64);
     for (fd, tx) in [(STDOUT, out_tx), (STDERR, err_tx)] {
         if !proc.inherit_channel_writer(fd, &mut io_proc) {
             io_proc.set_channel_writer(fd, tx);
@@ -3408,11 +3408,19 @@ where
         return None;
     }
     // Only output bound for the captured stdout is held to its limit.
-    let limit = if proc.capture && proc.channel_writer(STDOUT).is_none() {
-        proc.max_output
-    } else {
-        0
-    };
+    // Output that ends at a stand-in is held to the output limit, and a stand-in that fills
+    // closes, so the body's writes to it fail and an unbounded producer stops.
+    let bound = (proc.max_output > 0).then_some(proc.max_output);
+    let to_capture = proc.capture && proc.channel_writer(STDOUT).is_none();
+    let out_room = bound.map(|max| {
+        if to_capture {
+            max.saturating_sub(proc.captured_output.len())
+        } else {
+            max
+        }
+    });
+    let mut out = StandIn::new(out_rx, out_room);
+    let mut err = StandIn::new(err_rx, bound);
 
     let mut aside = SetAside::new(proc);
     if io_proc.has_fd(STDIN) {
@@ -3430,22 +3438,20 @@ where
     if let Some(tx) = aside.proc.channel_writer(STDERR) {
         aside.proc.set_err_tx(tx);
     }
-    let mut out_bytes = Vec::new();
-    let mut err_bytes = Vec::new();
     let mut result = {
         let mut body = body(&mut *aside.proc);
         loop {
             tokio::select! {
                 result = &mut body => break result,
-                Some(chunk) = out_rx.recv() => keep(&mut out_bytes, &chunk, limit),
-                Some(chunk) = err_rx.recv() => keep(&mut err_bytes, &chunk, 0),
+                Some(chunk) = out.rx.recv() => out.keep(&chunk),
+                Some(chunk) = err.rx.recv() => err.keep(&chunk),
             }
         }
     };
     let (stdout, stderr) = aside.finish();
 
-    drain(&mut out_rx, &mut out_bytes, limit);
-    drain(&mut err_rx, &mut err_bytes, 0);
+    out.drain();
+    err.drain();
     for (fd, text) in [(STDOUT, &stdout), (STDERR, &stderr)] {
         if !text.is_empty()
             && let Ok(mut writer) = io_proc.take_writer(fd)
@@ -3456,52 +3462,69 @@ where
     drop(io_proc);
     // Closing redirected writers lets the VFS finish any pending writes.
     tokio::task::yield_now().await;
-    drain(&mut out_rx, &mut out_bytes, limit);
-    drain(&mut err_rx, &mut err_bytes, 0);
+    out.drain();
+    err.drain();
 
     // A stream that ended at a stand-in goes to the caller's own stdout or stderr.
-    let to_stdout = String::from_utf8_lossy(&out_bytes).into_owned();
-    if !to_stdout.is_empty() {
-        if proc.capture && proc.channel_writer(STDOUT).is_none() {
-            let remaining = if proc.max_output > 0 {
-                proc.max_output.saturating_sub(proc.captured_output.len())
-            } else {
-                usize::MAX
-            };
-            if to_stdout.len() > remaining {
-                let end = os::floor_char_boundary(&to_stdout, remaining);
-                proc.captured_output.push_str(&to_stdout[..end]);
-                proc.err_msg("strands-shell: output size limit exceeded");
-                if result.is_ok() {
-                    result = Ok(1);
-                }
-            } else {
-                proc.captured_output.push_str(&to_stdout);
-            }
-        } else {
-            Box::pin(write_caller(proc, STDOUT, to_stdout)).await;
+    let to_stdout = String::from_utf8_lossy(&out.bytes).into_owned();
+    if to_capture {
+        proc.captured_output.push_str(&to_stdout);
+    } else {
+        Box::pin(write_caller(proc, STDOUT, to_stdout)).await;
+    }
+    let to_stderr = String::from_utf8_lossy(&err.bytes).into_owned();
+    Box::pin(write_caller(proc, STDERR, to_stderr)).await;
+    if out.full || err.full {
+        let msg = "strands-shell: output size limit exceeded\n".to_string();
+        Box::pin(write_caller(proc, STDERR, msg)).await;
+        if result.is_ok() {
+            result = Ok(1);
         }
     }
-    let to_stderr = String::from_utf8_lossy(&err_bytes).into_owned();
-    Box::pin(write_caller(proc, STDERR, to_stderr)).await;
     Some(result)
 }
 
-/// Move what `rx` holds now into `bytes`, as [`keep`] does.
-fn drain(rx: &mut tokio::sync::mpsc::Receiver<Bytes>, bytes: &mut Vec<u8>, limit: usize) {
-    while let Ok(chunk) = rx.try_recv() {
-        keep(bytes, &chunk, limit);
-    }
+/// Output read from a stand-in channel, up to an optional limit.
+struct StandIn {
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    bytes: Vec<u8>,
+    room: Option<usize>,
+    full: bool,
 }
 
-/// Append `chunk` to `bytes`, keeping no more than one byte past a nonzero `limit`.
-fn keep(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) {
-    let room = if limit > 0 {
-        (limit + 1).saturating_sub(bytes.len())
-    } else {
-        usize::MAX
-    };
-    bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+impl StandIn {
+    fn new(rx: tokio::sync::mpsc::Receiver<Bytes>, room: Option<usize>) -> Self {
+        Self {
+            rx,
+            bytes: Vec::new(),
+            room,
+            full: false,
+        }
+    }
+
+    /// Keep `chunk`, or as much of it as fits, closing the channel once the limit is passed.
+    fn keep(&mut self, chunk: &[u8]) {
+        if self.full {
+            return;
+        }
+        let room = self
+            .room
+            .map_or(usize::MAX, |room| room.saturating_sub(self.bytes.len()));
+        if chunk.len() > room {
+            self.bytes.extend_from_slice(&chunk[..room]);
+            self.full = true;
+            self.rx.close();
+        } else {
+            self.bytes.extend_from_slice(chunk);
+        }
+    }
+
+    /// Keep what the channel holds now.
+    fn drain(&mut self) {
+        while let Ok(chunk) = self.rx.try_recv() {
+            self.keep(&chunk);
+        }
+    }
 }
 
 /// A process's stdin, stdout, stderr, stderr channel and capture state, set aside while a
