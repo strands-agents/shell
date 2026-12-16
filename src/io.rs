@@ -55,9 +55,15 @@ pub fn stderr() -> std::io::Result<FdWriter> {
     CURRENT_PROCESS.with(|p| p.borrow_mut().take_writer(STDERR))
 }
 
-/// Take a reader for an arbitrary fd from the current process.
+/// Take a reader for an arbitrary fd from the current process, stopped at its deadline like stdin.
 pub fn take_reader(fd: Fd) -> std::io::Result<FdReader> {
-    CURRENT_PROCESS.with(|p| p.borrow_mut().take_reader(fd))
+    CURRENT_PROCESS.with(|p| {
+        let mut p = p.borrow_mut();
+        let reader = p.take_reader(fd)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let reader = reader.until(p.deadline);
+        Ok(reader)
+    })
 }
 
 /// Take a writer for an arbitrary fd from the current process.

@@ -72,8 +72,9 @@ async fn cmd_cat(os: &dyn Kernel, args: &[String]) -> CommandResult {
         return Ok(0);
     }
     // Like GNU, report each file that can't be opened or read and go on
-    // with the rest, but stop at the first failed write to stdout. Stderr is
-    // taken once, on the first failure.
+    // with the rest, but stop at the first failed write to stdout, or at the
+    // deadline, which fails every later read. Stderr is taken once, on the
+    // first failure.
     let mut ew = None;
     for path in &files {
         let result = match io::open(os, path, OpenFlags::read()).await {
@@ -85,7 +86,10 @@ async fn cmd_cat(os: &dyn Kernel, args: &[String]) -> CommandResult {
         };
         let (e, stop) = match result {
             Ok(()) => continue,
-            Err(Failure::Read(e)) => (e, false),
+            Err(Failure::Read(e)) => {
+                let stop = io::with_process(|p| p.check_limits().is_some());
+                (e, stop)
+            }
             Err(Failure::Write(e)) => (e, true),
         };
         if ew.is_none() {
