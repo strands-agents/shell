@@ -1,0 +1,9 @@
+status: 0
+stderr: non-empty
+--- stdout
+eval failed
+source failed
+exec failed
+command failed
+break failed
+done

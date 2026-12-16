@@ -3346,12 +3346,12 @@ async fn run_special_redirected(
         proc.err_msg(msg);
         return Err(ControlFlow::Exit(1));
     }
-    if redirects.is_empty() {
-        return run_special(os, proc, special, args).await;
-    }
     if proc.nounset_error {
         proc.nounset_error = false;
         return Err(ControlFlow::Exit(2));
+    }
+    if redirects.is_empty() {
+        return run_special(os, proc, special, args).await;
     }
     let body_os = os.clone();
     run_redirected(os, proc, &redirects, move |proc| {
@@ -3593,6 +3593,22 @@ fn runs_in_executor(name: &str) -> bool {
 
 /// Execute a pipeline, checking for break/continue/exit builtins.
 async fn execute_pipeline_checked(
+    os: Arc<dyn Kernel>,
+    proc: &mut Process,
+    pipeline: &[parser::Command],
+) -> Result<i32, ControlFlow> {
+    let result = run_pipeline_checked(os, proc, pipeline).await;
+    // An expansion error is fatal. Clear it here too, since the builtin arms return early.
+    if std::mem::take(&mut proc.nounset_error) {
+        return Err(match result {
+            Err(ControlFlow::Exit(n)) => ControlFlow::Exit(n),
+            _ => ControlFlow::Exit(2),
+        });
+    }
+    result
+}
+
+async fn run_pipeline_checked(
     os: Arc<dyn Kernel>,
     proc: &mut Process,
     pipeline: &[parser::Command],
