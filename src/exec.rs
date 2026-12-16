@@ -1608,8 +1608,9 @@ fn expand_part<'a>(
                         match substring(proc, s, &spec) {
                             Some(sub) => out.push_str(&sub),
                             None => {
+                                let length = spec.split_once(':').map_or(spec.as_str(), |(_, l)| l);
                                 proc.err_msg(&format!(
-                                    "strands-shell: {spec}: substring expression < 0"
+                                    "strands-shell: {length}: substring expression < 0"
                                 ));
                                 proc.nounset_error = true;
                             }
@@ -1737,13 +1738,20 @@ fn replace_pattern(s: &str, pat: &str, with: &str, op: &str) -> String {
         _ => {
             let mut out = String::new();
             let mut i = 0;
+            let star = pat.contains(&b'*');
             let starts_match = [pat, b"*"].concat();
             while i < b.len() {
-                // The longest non-empty match starting at `i`, if any.
-                if let Some(j) = glob_match(&starts_match, &b[i..])
-                    .then(|| (i + 1..=b.len()).rev().find(|&j| matches(i, j)))
-                    .flatten()
-                {
+                // The longest non-empty match starting at `i`. Without a `*`, each pattern
+                // byte matches at most one char, so a match is at most 4 bytes per pattern byte.
+                let found = if star {
+                    glob_match(&starts_match, &b[i..])
+                        .then(|| (i + 1..=b.len()).rev().find(|&j| matches(i, j)))
+                        .flatten()
+                } else {
+                    let max = (i + 4 * pat.len()).min(b.len());
+                    (i + 1..=max).rev().find(|&j| matches(i, j))
+                };
+                if let Some(j) = found {
                     out.push_str(with);
                     i = j;
                     if op == "/" {

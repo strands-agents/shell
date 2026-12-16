@@ -202,6 +202,21 @@ shell_test!(
         assert_eq!((out.stdout.as_str(), out.status), ("", 2));
     }
 );
+#[test]
+fn var_replace_every_match_is_linear() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let start = std::time::Instant::now();
+        let out = shell
+            .run(r#"x=$(seq 1 20000); y=${x//[0-9]/d}; echo "${#y} ${y:0:3}""#)
+            .await;
+        assert_eq!(out.stdout, "108893 d\nd\n", "{}", out.stderr);
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    }));
+}
+
 // Each of these fails the run instead of expanding to a wrong value.
 #[test]
 fn var_operator_errors_stop_the_run() {

@@ -608,7 +608,7 @@ fn collect_var(
                 Ok(Some(WordPart::VarOp(name, op, word, false)))
             }
             // `${10}`: only one digit is read as the name, so keep the old behaviour here.
-            Some(ch) if ch.is_ascii_alphanumeric() => {
+            Some(ch) if ch.is_ascii_digit() && name.bytes().all(|b| b.is_ascii_digit()) => {
                 while chars.next().is_some_and(|ch| ch != '}') {}
                 Ok(Some(WordPart::Var(name)))
             }
