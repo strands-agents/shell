@@ -2861,6 +2861,16 @@ expect!(arith_sub_assign, "X=10; echo $((X -= 3))", "7");
 expect!(arith_mul_assign, "X=4; echo $((X *= 3))", "12");
 expect!(arith_div_assign, "X=10; echo $((X /= 3))", "3");
 expect!(arith_mod_assign, "X=10; echo $((X %= 3))", "1");
+expect!(
+    arith_min_div_minus_one,
+    "m=-9223372036854775807; m=$((m - 1)); echo $((m / -1)) $((m % -1))",
+    "-9223372036854775808 0"
+);
+expect!(
+    arith_min_div_assign_minus_one,
+    "m=-9223372036854775807; m=$((m - 1)); x=$m; : $((x /= -1)); y=$m; : $((y %= -1)); echo $x $y",
+    "-9223372036854775808 0"
+);
 
 // ── Arithmetic: bitwise and logical operators ───────────────────────
 
