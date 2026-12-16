@@ -1449,12 +1449,17 @@ fn resolve_var(proc: &Process, name: &str) -> Option<String> {
         }
         "0" => Some(proc.arg0.clone()),
         "@" | "*" => Some(proc.args.join(" ")),
-        n if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => {
-            let idx = (n.as_bytes()[0] - b'0') as usize;
-            if idx > 0 {
-                proc.args.get(idx - 1).cloned()
-            } else {
-                None
+        n if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            // Like bash, a number too large for i64 falls back to its first digit.
+            let idx = n
+                .parse::<i64>()
+                .unwrap_or(i64::from(n.as_bytes()[0] - b'0'));
+            match idx {
+                0 => Some(proc.arg0.clone()),
+                idx => usize::try_from(idx - 1)
+                    .ok()
+                    .and_then(|i| proc.args.get(i))
+                    .cloned(),
             }
         }
         _ => match split_subscript(name) {

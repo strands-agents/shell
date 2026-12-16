@@ -9698,6 +9698,16 @@ expect!(
 // ── set builtin: additional coverage ──────────────────────────────
 expect!(set_positional, "set -- a b c; echo $1 $2 $3", "a b c");
 expect!(set_positional_count, "set -- x y; echo $#", "2");
+expect!(
+    positional_two_digit_braced,
+    "set -- a b c d e f g h i jjjj k; echo \"${10} ${11} ${12:-none} [${12:+set}] ${#10} $10\"",
+    "jjjj k none [] 4 a0"
+);
+expect!(
+    positional_two_digit_in_function,
+    "f() { echo \"${10}\"; }; f 1 2 3 4 5 6 7 8 9 TEN",
+    "TEN"
+);
 expect!(set_dash_reset, "set -e; set +e; false; echo ok", "ok");
 
 // ── cd: additional coverage ───────────────────────────────────────

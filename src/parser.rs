@@ -627,8 +627,12 @@ fn collect_var_name(chars: &mut std::iter::Peekable<std::str::Chars>) -> String 
             return ch.to_string();
         }
         if ch.is_ascii_digit() {
-            chars.next();
-            return ch.to_string();
+            let mut digits = String::new();
+            while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                digits.push(d);
+                chars.next();
+            }
+            return digits;
         }
     }
     let mut name = String::new();
