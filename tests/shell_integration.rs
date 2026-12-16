@@ -180,6 +180,16 @@ expect!(
     r#"x=hello; echo "${x:1} ${x:1:3} ${x: -2} ${x:1:-1} [${x:9}]""#,
     "ello ell lo ell []"
 );
+expect!(
+    var_substring_huge_length,
+    r#"x=hello; echo "${x:1:9223372036854775807}""#,
+    "ello"
+);
+expect!(
+    var_case_conversion_non_ascii,
+    r#"x=héllo; echo "${x^^}""#,
+    "HÉLLO"
+);
 shell_test!(
     var_unknown_operator_is_bad_substitution,
     r#"x=hi; echo "${x@Z}"; echo after"#,
@@ -192,6 +202,25 @@ shell_test!(
         assert_eq!((out.stdout.as_str(), out.status), ("", 2));
     }
 );
+// Each of these fails the run instead of expanding to a wrong value.
+#[test]
+fn var_operator_errors_stop_the_run() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (cmd, msg) in [
+            (r#"set -- a b; echo "${@:2}""#, "not supported"),
+            (r#"x=hello; echo "${x:1:-5}""#, "substring expression < 0"),
+            (r#"set -u; echo "${u/a/b}""#, "u: parameter not set"),
+            (r#"set -u; echo "${u^^}""#, "u: parameter not set"),
+            (r#"set -u; echo "${u:1}""#, "u: parameter not set"),
+        ] {
+            let mut shell = Shell::builder().build().unwrap();
+            let out = shell.run(&format!("{cmd}; echo after")).await;
+            assert!(out.stderr.contains(msg), "{cmd}: {}", out.stderr);
+            assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{cmd}");
+        }
+    }));
+}
 
 // ── Special variables ───────────────────────────────────────────────
 

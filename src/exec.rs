@@ -1564,6 +1564,16 @@ fn expand_part<'a>(
                         let pat = expand_word(os, proc, word).await;
                         out.push_str(&trim_pattern(s, &pat, op));
                     }
+                    "/" | "//" | "/#" | "/%" | "^" | "^^" | "," | ",," | ":"
+                        if matches!(name.as_str(), "@" | "*") =>
+                    {
+                        proc.err_msg(&format!(
+                            "strands-shell: ${{{name}{op}...}}: not supported for $@ and $*"
+                        ));
+                        proc.nounset_error = true;
+                    }
+                    "/" | "//" | "/#" | "/%" | "^" | "^^" | "," | ",," | ":"
+                        if check_nounset(proc, name) => {}
                     "/" | "//" | "/#" | "/%" => {
                         let s = val.as_deref().unwrap_or("");
                         let pat = expand_word(os.clone(), proc, &word[..1].to_vec()).await;
@@ -1571,16 +1581,16 @@ fn expand_part<'a>(
                         out.push_str(&replace_pattern(s, &pat, &with, op));
                     }
                     "^" | "^^" | "," | ",," => {
-                        let pat = if word.is_empty() {
-                            "?".to_string()
-                        } else {
-                            expand_word(os, proc, word).await
-                        };
+                        let pat = expand_word(os, proc, word).await;
                         let all = op.len() == 2;
                         let mut buf = [0; 4];
                         for (i, c) in val.as_deref().unwrap_or("").chars().enumerate() {
                             if (all || i == 0)
-                                && glob_match(pat.as_bytes(), c.encode_utf8(&mut buf).as_bytes())
+                                && (pat.is_empty()
+                                    || glob_match(
+                                        pat.as_bytes(),
+                                        c.encode_utf8(&mut buf).as_bytes(),
+                                    ))
                             {
                                 if op.starts_with('^') {
                                     out.extend(c.to_uppercase());
@@ -1595,7 +1605,15 @@ fn expand_part<'a>(
                     ":" if !word.is_empty() => {
                         let spec = expand_word(os, proc, word).await;
                         let s = val.as_deref().unwrap_or("");
-                        out.push_str(&substring(proc, s, &spec));
+                        match substring(proc, s, &spec) {
+                            Some(sub) => out.push_str(&sub),
+                            None => {
+                                proc.err_msg(&format!(
+                                    "strands-shell: {spec}: substring expression < 0"
+                                ));
+                                proc.nounset_error = true;
+                            }
+                        }
                     }
                     _ => {
                         let op = if op == "bad" { "" } else { op };
@@ -1719,9 +1737,13 @@ fn replace_pattern(s: &str, pat: &str, with: &str, op: &str) -> String {
         _ => {
             let mut out = String::new();
             let mut i = 0;
+            let starts_match = [pat, b"*"].concat();
             while i < b.len() {
                 // The longest non-empty match starting at `i`, if any.
-                if let Some(j) = (i + 1..=b.len()).rev().find(|&j| matches(i, j)) {
+                if let Some(j) = glob_match(&starts_match, &b[i..])
+                    .then(|| (i + 1..=b.len()).rev().find(|&j| matches(i, j)))
+                    .flatten()
+                {
                     out.push_str(with);
                     i = j;
                     if op == "/" {
@@ -1740,7 +1762,8 @@ fn replace_pattern(s: &str, pat: &str, with: &str, op: &str) -> String {
 }
 
 /// `${var:offset}` and `${var:offset:length}`; a negative value counts from the end.
-fn substring(proc: &mut Process, s: &str, spec: &str) -> String {
+/// `None` when a negative length ends before the offset.
+fn substring(proc: &mut Process, s: &str, spec: &str) -> Option<String> {
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len() as i64;
     let (offset, length) = match spec.split_once(':') {
@@ -1749,20 +1772,20 @@ fn substring(proc: &mut Process, s: &str, spec: &str) -> String {
     };
     let mut start = eval_arith(proc, offset);
     if start < 0 {
-        start += n;
+        start = start.saturating_add(n);
     }
     if !(0..=n).contains(&start) {
-        return String::new();
+        return Some(String::new());
     }
     let end = match length.map(|l| eval_arith(proc, l)) {
         None => n,
-        Some(l) if l < 0 => n + l,
-        Some(l) => (start + l).min(n),
+        Some(l) if l < 0 => n.saturating_add(l),
+        Some(l) => start.saturating_add(l).min(n),
     };
-    if end <= start {
-        return String::new();
+    if end < start {
+        return None;
     }
-    chars[start as usize..end as usize].iter().collect()
+    Some(chars[start as usize..end as usize].iter().collect())
 }
 
 /// Expand a here-doc body (like double-quoted context: expand $VAR, $(cmd), `cmd`).

@@ -607,6 +607,11 @@ fn collect_var(
                 let word = collect_brace_word(chars)?;
                 Ok(Some(WordPart::VarOp(name, op, word, false)))
             }
+            // `${10}`: only one digit is read as the name, so keep the old behaviour here.
+            Some(ch) if ch.is_ascii_alphanumeric() => {
+                while chars.next().is_some_and(|ch| ch != '}') {}
+                Ok(Some(WordPart::Var(name)))
+            }
             _ => {
                 let mut rest = String::new();
                 for ch in chars.by_ref() {
