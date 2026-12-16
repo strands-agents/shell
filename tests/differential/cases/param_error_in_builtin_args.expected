@@ -5,5 +5,8 @@ eval failed
 source failed
 exec failed
 command failed
+exit failed
+return failed
 break failed
+continue failed
 done

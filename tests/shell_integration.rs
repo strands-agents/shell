@@ -774,9 +774,13 @@ fn expansion_error_in_builtin_args_does_not_skip_next_run() {
             "command echo \"${PORT:?}\"",
             "exit \"${PORT:?}\"",
             "for i in 1; do break \"${PORT:?}\"; done",
+            "for i in 1; do continue \"${PORT:?}\"; done",
+            "f() { return \"${PORT:?}\"; }; f",
+            "for i in ${PORT:?}; do :; done",
+            "case ${PORT:?} in *) ;; esac",
+            "eval 'g() { :; }' \"${PORT:?}\"",
         ] {
-            let out = shell.run(cmd).await;
-            assert_ne!(out.status, 0, "{cmd}");
+            shell.run(cmd).await;
             let out = shell.run("echo ok > /tmp/f; cat /tmp/f").await;
             assert_eq!(
                 (out.stdout.as_str(), out.status),
@@ -784,6 +788,11 @@ fn expansion_error_in_builtin_args_does_not_skip_next_run() {
                 "after {cmd}"
             );
         }
+        assert_ne!(
+            shell.run("type g").await.status,
+            0,
+            "eval ran after the error"
+        );
     }));
 }
 

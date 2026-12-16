@@ -315,6 +315,10 @@ async fn run_sourced(
 pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i32, bool) {
     proc.pending_exit = false;
     proc.refused_array = false;
+    if proc.depth == 0 {
+        // An expansion error that a `for` or `case` word left behind must not skip this run.
+        proc.nounset_error = false;
+    }
     let result = if proc.max_input > 0 && input.len() > proc.max_input {
         proc.err_msg("strands-shell: input too large");
         (1, false)
@@ -3600,10 +3604,7 @@ async fn execute_pipeline_checked(
     let result = run_pipeline_checked(os, proc, pipeline).await;
     // An expansion error is fatal. Clear it here too, since the builtin arms return early.
     if std::mem::take(&mut proc.nounset_error) {
-        return Err(match result {
-            Err(ControlFlow::Exit(n)) => ControlFlow::Exit(n),
-            _ => ControlFlow::Exit(2),
-        });
+        return Err(ControlFlow::Exit(2));
     }
     result
 }
