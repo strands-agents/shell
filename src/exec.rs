@@ -1592,10 +1592,15 @@ fn expand_part<'a>(
                                         c.encode_utf8(&mut buf).as_bytes(),
                                     ))
                             {
+                                // bash maps one char to one char (towupper/towlower).
+                                // The only multi-char lowercase is İ -> i + U+0307, so take
+                                // the first; a multi-char uppercase (ß, ligatures) has no
+                                // single-char form, so keep c.
                                 if op.starts_with('^') {
-                                    out.extend(c.to_uppercase());
+                                    let mut m = c.to_uppercase();
+                                    out.push(if m.len() == 1 { m.next().unwrap() } else { c });
                                 } else {
-                                    out.extend(c.to_lowercase());
+                                    out.extend(c.to_lowercase().next());
                                 }
                             } else {
                                 out.push(c);

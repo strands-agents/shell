@@ -190,6 +190,11 @@ expect!(
     r#"x=héllo; echo "${x^^}""#,
     "HÉLLO"
 );
+expect!(
+    var_case_conversion_keeps_multi_char_mappings,
+    r#"s=straße; f=ﬁx; i=İX; echo "${s^^}" "${f^^}" "${i,,}""#,
+    "STRAßE ﬁX ix"
+);
 shell_test!(
     var_unknown_operator_is_bad_substitution,
     r#"x=hi; echo "${x@Z}"; echo after"#,
