@@ -9793,6 +9793,41 @@ fn printf_repeat() {
 expect!(printf_octal_value, "printf '%o' 255", "377");
 expect!(printf_empty_string, "printf '%s' ''", "");
 expect!(printf_negative, "printf '%d' -5", "-5");
+expect!(
+    printf_int_args_like_c_constants,
+    "printf '%d %d %d %d %d %x %o\\n' \"'A\" 0x10 010 ' 42' -0x10 0xff \"'A\"",
+    "65 16 8 42 -16 ff 101"
+);
+expect!(
+    printf_int_args_beyond_i64,
+    "printf '%d %d %u %x\\n' 99999999999999999999 -9223372036854775808 18446744073709551615 -1 2>/dev/null",
+    "9223372036854775807 -9223372036854775808 18446744073709551615 ffffffffffffffff"
+);
+shell_test!(
+    printf_int_arg_invalid_number,
+    "printf '%d|' abc 3abc 3.5 '42 ' 08 ''",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "0|3|3|42|0|0|");
+        assert_eq!(out.status, 1);
+        assert!(
+            out.stderr.contains("abc: invalid number"),
+            "stderr: {}",
+            out.stderr
+        );
+    }
+);
+expect!(
+    printf_backslash_c_after_invalid_number_exits_0,
+    "printf '%d%b' x '\\c' 2>/dev/null; echo \" $?\"",
+    "0 0"
+);
+shell_test!(
+    printf_reports_every_invalid_number,
+    "printf '%d' $(seq 1 100 | sed 's/$/x/') 2>&1 >/dev/null | wc -l",
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout.trim(), "100");
+    }
+);
 
 // ── shell builder resource limits ──────────────────────────────────
 
