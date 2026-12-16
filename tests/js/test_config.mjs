@@ -23,6 +23,7 @@ test('default shell reports default config', async () => {
   assert.deepEqual(cfg.binds, [])
   assert.deepEqual(cfg.credentials, [])
   assert.deepEqual(cfg.allowedUrls, [])
+  assert.deepEqual(cfg.network, { access: 'public', allowedUrls: [] })
   assert.deepEqual(cfg.env, {})
   assert.equal(cfg.umask, 0o022)
   // The builder defaults to a 30s per-command timeout; the snapshot reports
@@ -132,4 +133,89 @@ test('config is a snapshot, not a live view', async () => {
   const cfg = await shell.config()
   await shell.setEnv('A', '2')
   assert.equal(cfg.env.A, '1')
+})
+
+test('config reports network', async () => {
+  const shell = await Shell.create({
+    network: { access: 'deny', allowedUrls: ['https://api.example.com/'] },
+  })
+  const cfg = await shell.config()
+  assert.deepEqual(cfg.network, { access: 'deny', allowedUrls: ['https://api.example.com/'] })
+  assert.deepEqual(cfg.allowedUrls, ['https://api.example.com/'])
+  assert.ok(Object.isFrozen(cfg.network) && Object.isFrozen(cfg.network.allowedUrls))
+})
+
+test('config network can build another shell', async () => {
+  const first = await (await Shell.create({ network: { access: 'deny', allowedUrls: ['https://api.example.com/'] } })).config()
+  const second = await (await Shell.create({ network: first.network })).config()
+  assert.deepEqual(second.network, first.network)
+})
+
+test('allowedUrls option is public plus the list', async () => {
+  const cfg = await (await Shell.create({ allowedUrls: ['https://api.example.com/'] })).config()
+  assert.deepEqual(cfg.network, { access: 'public', allowedUrls: ['https://api.example.com/'] })
+})
+
+test('network rejects unknown access', async () => {
+  await assert.rejects(Shell.create({ network: { access: 'open' } }), /network.access must be/)
+})
+
+test("network access 'all' rejects allowedUrls", async () => {
+  await assert.rejects(
+    Shell.create({ network: { access: 'all', allowedUrls: ['https://api.example.com/'] } }),
+    /remove allowedUrls/,
+  )
+})
+
+test('network and allowedUrls together are rejected', async () => {
+  await assert.rejects(
+    Shell.create({ network: { access: 'deny' }, allowedUrls: ['https://api.example.com/'] }),
+    /not as a separate option/,
+  )
+})
+
+test('network wins over configFile', async () => {
+  const hostDir = await makeHostDir()
+  try {
+    const configPath = path.join(hostDir, 'shell.toml')
+    await fs.writeFile(configPath, '[network]\naccess = "deny"\n')
+    assert.equal((await (await Shell.create({ configFile: configPath })).config()).network.access, 'deny')
+    const shell = await Shell.create({ configFile: configPath, network: { access: 'all' } })
+    assert.equal((await shell.config()).network.access, 'all')
+  } finally {
+    await fs.rm(hostDir, { recursive: true, force: true })
+  }
+})
+
+test("network access 'deny' refuses curl", async () => {
+  const shell = await Shell.create({ network: { access: 'deny' } })
+  const out = await shell.run('curl -sS https://example.com/')
+  assert.equal(out.status, 1)
+  assert.match(out.stderr, /network access is disabled/)
+})
+
+test('network without access keeps the configFile level', async () => {
+  const hostDir = await makeHostDir()
+  try {
+    const configPath = path.join(hostDir, 'shell.toml')
+    await fs.writeFile(configPath, '[network]\naccess = "deny"\nallowed_urls = ["https://a.example/"]\n')
+    const shell = await Shell.create({ configFile: configPath, network: { allowedUrls: ['https://b.example/'] } })
+    assert.deepEqual((await shell.config()).network, {
+      access: 'deny',
+      allowedUrls: ['https://a.example/', 'https://b.example/'],
+    })
+    const out = await shell.run('curl -sS https://example.com/')
+    assert.equal(out.status, 1)
+    assert.match(out.stderr, /is not in allowed_urls/)
+    const empty = await Shell.create({ configFile: configPath, network: {} })
+    assert.equal((await empty.config()).network.access, 'deny')
+  } finally {
+    await fs.rm(hostDir, { recursive: true, force: true })
+  }
+})
+
+test('malformed network values are rejected', async () => {
+  for (const network of [false, null, 'deny', ['deny'], { acess: 'deny' }, { mode: 'deny' }, { allowedUrls: 'https://x/' }, { access: null }, { access: 'open' }]) {
+    await assert.rejects(Shell.create({ network }), TypeError, JSON.stringify(network))
+  }
 })

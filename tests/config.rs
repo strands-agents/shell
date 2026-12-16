@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use strands_shell::{CredKind, Shell};
+use strands_shell::{CredKind, Shell, UrlAccess};
 
 #[test]
 fn default_shell_reports_default_config() {
@@ -18,6 +18,7 @@ fn default_shell_reports_default_config() {
     assert!(cfg.binds.is_empty());
     assert!(cfg.credentials.is_empty());
     assert!(cfg.allowed_urls.is_empty());
+    assert_eq!(cfg.default_url_access, UrlAccess::Public);
     assert!(cfg.env.is_empty());
     assert_eq!(cfg.umask, 0o022);
     // Builder default is a 30s per-command timeout; the snapshot reports the
@@ -72,6 +73,17 @@ fn config_reports_allowed_urls_env_umask_timeout() {
     assert_eq!(cfg.env, vec![("PROJECT".to_string(), "demo".to_string())]);
     assert_eq!(cfg.umask, 0o027);
     assert_eq!(cfg.timeout_secs, Some(12.5));
+}
+
+#[test]
+fn config_reports_default_url_access() {
+    let shell = Shell::builder()
+        .default_url_access(UrlAccess::Deny)
+        .allow_url("https://api.example.com/")
+        .build()
+        .unwrap();
+    assert_eq!(shell.config().default_url_access, UrlAccess::Deny);
+    assert_eq!(UrlAccess::Deny.as_str(), "deny");
 }
 
 #[test]

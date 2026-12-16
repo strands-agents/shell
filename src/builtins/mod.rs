@@ -7,9 +7,11 @@ mod export;
 mod find;
 mod getopts;
 mod hash;
+mod help;
 mod local;
 pub mod lua;
-mod printf;
+mod lua_pattern;
+pub(crate) mod printf;
 mod pwd;
 mod read;
 mod set;
@@ -21,10 +23,13 @@ mod type_cmd;
 mod umask;
 mod unset;
 mod wait;
+mod which;
 mod xargs;
 
 use crate::commands::CommandResult;
 use crate::os::{Kernel, Process};
+
+pub(crate) use find::glob_match;
 
 /// Builtin function signature: operates directly on the shell process.
 pub type BuiltinFn =
@@ -33,6 +38,13 @@ pub type BuiltinFn =
         &'a mut Process,
         &'a [String],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CommandResult> + 'a>>;
+
+/// Whether `word` is a unary or binary operator of `test`.
+pub(crate) fn is_test_operator(word: &str) -> bool {
+    test::is_unary_op(word) || test::is_binary_op(word)
+}
+
+pub(crate) use test::{eval_binary, eval_unary, is_binary_op, is_unary_op};
 
 /// Look up a builtin by name.
 pub fn lookup(name: &str) -> Option<BuiltinFn> {
@@ -47,6 +59,7 @@ pub fn lookup(name: &str) -> Option<BuiltinFn> {
         "find" => Some(find::builtin_find),
         "getopts" => Some(getopts::builtin_getopts),
         "hash" => Some(hash::builtin_hash),
+        "help" => Some(help::builtin_help),
         "local" => Some(local::builtin_local),
         "lua" => Some(lua::builtin_lua),
         "printf" => Some(printf::builtin_printf),
@@ -56,13 +69,15 @@ pub fn lookup(name: &str) -> Option<BuiltinFn> {
         "set" => Some(set::builtin_set),
         "shift" => Some(shift::builtin_shift),
         "shopt" => Some(shopt::builtin_shopt),
-        "test" | "[" => Some(test::builtin_test),
+        "test" => Some(test::builtin_test),
+        "[" => Some(test::builtin_bracket),
         "trap" => Some(trap::builtin_trap),
         "type" => Some(type_cmd::builtin_type),
         "umask" => Some(umask::builtin_umask),
         "unalias" => Some(alias::builtin_unalias),
         "unset" => Some(unset::builtin_unset),
         "wait" => Some(wait::builtin_wait),
+        "which" => Some(which::builtin_which),
         "xargs" => Some(xargs::builtin_xargs),
         _ => None,
     }

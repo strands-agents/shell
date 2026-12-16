@@ -69,6 +69,38 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    run_platform(args)
+}
+
+/// On Windows the main thread only gets a 1 MiB stack, which the executor can
+/// overflow for nested constructs (#406). Spawn a worker thread with 8 MiB.
+///
+/// On Unix we run directly on the main thread: the default stack is already
+/// large (typically 8 MiB), `ulimit -s` works, and — critically — keeping the
+/// shell on the main thread lets the kernel deliver process-directed signals
+/// (SIGINT, SIGWINCH, SIGTSTP) to the thread blocked in the tty read, which
+/// rustyline needs for Ctrl-C, terminal resize, and job control.
+#[cfg(windows)]
+fn run_platform(args: Vec<std::ffi::OsString>) -> i32 {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    let worker = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(STACK_SIZE)
+        .spawn(move || run_on_current_thread(args))
+        .expect("failed to spawn the shell thread");
+    match worker.join() {
+        Ok(code) => code,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(not(windows))]
+fn run_platform(args: Vec<std::ffi::OsString>) -> i32 {
+    run_on_current_thread(args)
+}
+
+fn run_on_current_thread(args: Vec<std::ffi::OsString>) -> i32 {
     let cli = Cli::parse_from(args);
 
     if let Some(subcmd) = &cli.subcmd {

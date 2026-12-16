@@ -504,6 +504,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
         }
     };
 
+    let mut ew = None;
     if files.is_empty() && in_place.is_none() {
         let r = io::stdin()?;
         let mut w = io::stdout()?;
@@ -513,7 +514,17 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
     } else if let Some(suffix) = in_place.as_ref() {
         for file in &files {
             // Read entire file
-            let fd = io::open(os, file, OpenFlags::read()).await?;
+            let fd = match io::open(os, file, OpenFlags::read()).await {
+                Ok(fd) => fd,
+                Err(e) => {
+                    if ew.is_none() {
+                        ew = Some(io::stderr()?);
+                    }
+                    let ew = ew.as_mut().expect("stderr was just taken");
+                    wprintln!(ew, "strands-shell: sed: {}", e)?;
+                    continue;
+                }
+            };
             let mut r = io::take_reader(fd)?;
             let max_output = io::with_process(|p| p.max_output);
             let content_str = crate::os::read_to_string_limited(&mut r, max_output).await?;
@@ -540,13 +551,23 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
     } else {
         let mut w = io::stdout()?;
         for file in &files {
-            let fd = io::open(os, file, OpenFlags::read()).await?;
+            let fd = match io::open(os, file, OpenFlags::read()).await {
+                Ok(fd) => fd,
+                Err(e) => {
+                    if ew.is_none() {
+                        ew = Some(io::stderr()?);
+                    }
+                    let ew = ew.as_mut().expect("stderr was just taken");
+                    wprintln!(ew, "strands-shell: sed: {}", e)?;
+                    continue;
+                }
+            };
             let r = io::take_reader(fd)?;
             process_stream(r, &mut w, &cmds, suppress).await?;
         }
     }
 
-    Ok(0)
+    Ok(if ew.is_some() { 2 } else { 0 })
 }
 
 async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(

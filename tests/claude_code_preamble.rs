@@ -172,7 +172,7 @@ fn a_subscript_on_a_scalar_reads_as_bash_does() {
 fn a_pipeline_can_feed_a_compound_command() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
-        let out = run("printf '1\\n2\\n' | while read l; do printf '[%s]' \"$l\"; done; printf '|'; printf 'x' | if read l; then printf \"got $l\"; fi | tr x y; printf '|%s' \"$(printf 'a\\nb\\n' | while read l; do printf '<%s>' \"$l\"; done)\"").await;
+        let out = run("printf '1\\n2\\n' | while read l; do printf '[%s]' \"$l\"; done; printf '|'; printf 'x\\n' | if read l; then printf \"got $l\"; fi | tr x y; printf '|%s' \"$(printf 'a\\nb\\n' | while read l; do printf '<%s>' \"$l\"; done)\"").await;
         assert_eq!(out.stderr, "");
         assert_eq!(out.stdout, "[1][2]|got y|<a><b>");
     }));
@@ -275,5 +275,31 @@ fn return_and_exit_stop_only_the_piped_compound() {
         let out = run("f(){ echo x | { return 3; }; echo \"after $?\"; }; f; echo x | { exit 4; }; echo \"after $?\"").await;
         assert_eq!(out.stderr, "");
         assert_eq!(out.stdout, "after 3\nafter 4\n");
+    }));
+}
+
+#[test]
+fn a_command_runs_through_its_sourced_wrapper_function() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = shell_with_bashrc().await;
+        let created = shell.run(&snapshot_script()).await;
+        assert_eq!(created.status, 0, "stderr: {}", created.stderr);
+        let written = shell.run("printf 'one\\ntwo\\n' > /home/lash/notes").await;
+        assert_eq!(written.status, 0, "stderr: {}", written.stderr);
+
+        let grep = shell
+            .run(&wrapper(Some(SNAPSHOT_FILE), "grep two /home/lash/notes"))
+            .await;
+        assert_eq!(grep.stderr, "");
+        assert_eq!(grep.stdout, "two\n");
+        assert_eq!(grep.status, 0);
+
+        let find = shell
+            .run(&wrapper(Some(SNAPSHOT_FILE), "find /home/lash -name notes"))
+            .await;
+        assert_eq!(find.stderr, "");
+        assert_eq!(find.stdout, "/home/lash/notes\n");
+        assert_eq!(find.status, 0);
     }));
 }
