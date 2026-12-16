@@ -130,9 +130,9 @@ fn shell_tool_description() -> String {
     let commands = crate::commands::names().join(", ");
     format!(
         "Runs a command in Strands Shell, an in-process virtual shell. \
-         The dialect is POSIX sh, not bash: there is no `[[ ]]`, arrays, \
+         The dialect is POSIX sh, not bash: there are no arrays, \
          process substitution `<(...)`, brace expansion `{{a,b}}`, here-strings `<<<`, \
-         `(( ))`, `$'...'`, `PIPESTATUS`, or `$RANDOM`; use `[ ]`, `$(( ))`, `case`, and \
+         `(( ))`, `$'...'`, or `PIPESTATUS`; use `[ ]` or `[[ ]]`, `$(( ))`, `case`, and \
          `set -o pipefail` instead. \
          Commands: {commands}; also find, xargs, and lua; plus the usual sh builtins \
          (cd, export, set, read, printf, test, ...) but no `kill` or job control. \

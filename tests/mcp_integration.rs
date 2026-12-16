@@ -114,16 +114,62 @@ fn mcp_shell_description_names_dialect_commands_and_state() {
     let desc = shell["description"].as_str().unwrap();
 
     assert!(desc.contains("POSIX sh, not bash"), "{desc}");
-    for bashism in ["`[[ ]]`", "arrays", "`<(...)`", "`{a,b}`", "`<<<`"] {
-        assert!(desc.contains(bashism), "missing {bashism}: {desc}");
+    let (unsupported, rest) = desc
+        .split_once("; use ")
+        .and_then(|(head, rest)| Some((head.split_once("not bash:")?.1, rest)))
+        .unwrap_or_else(|| panic!("no \"not bash: ...; use ...\" in {desc}"));
+    let alternatives = rest.split_once(" instead").expect("instead").0;
+    for bashism in [
+        "arrays",
+        "`<(...)`",
+        "`{a,b}`",
+        "`<<<`",
+        "`(( ))`",
+        "`$'...'`",
+        "`PIPESTATUS`",
+    ] {
+        assert!(unsupported.contains(bashism), "missing {bashism}: {desc}");
     }
     // If one of these starts working, the description is stale.
-    for cmd in ["[[ a == a ]]", "arr=(a b)", "cat <(echo x)", "cat <<< x"] {
+    for cmd in ["arr=(a b)", "cat <(echo x)", "cat <<< x", "(( x = 1 ))"] {
         let r = mcp_tool("shell", json!({"command": cmd}));
         assert_ne!(
             r["result"]["metadata"]["exit_code"], 0,
             "{cmd} now works; update the description"
         );
+    }
+    // These fail silently, so pin their output instead.
+    for (cmd, stdout) in [
+        ("echo {a,b}", "{a,b}\n"),
+        ("printf '%s' $'x'", "$x"),
+        ("false | true; echo \"[${PIPESTATUS[0]}]\"", "[]\n"),
+    ] {
+        let r = mcp_tool("shell", json!({"command": cmd}));
+        assert_eq!(
+            r["result"]["content"][0]["text"], stdout,
+            "{cmd} now works; update the description"
+        );
+    }
+    // The alternatives the description names must work.
+    for alt in [
+        "`[ ]`",
+        "`[[ ]]`",
+        "`$(( ))`",
+        "`case`",
+        "`set -o pipefail`",
+    ] {
+        assert!(alternatives.contains(alt), "missing {alt}: {desc}");
+        assert!(!unsupported.contains(alt), "{alt} works: {desc}");
+    }
+    for (cmd, code) in [
+        ("[ a = a ]", 0),
+        ("[[ ab == a* ]]", 0),
+        ("[ $((1 + 1)) -eq 2 ]", 0),
+        ("case ab in a*) true ;; *) false ;; esac", 0),
+        ("set -o pipefail; false | true", 1),
+    ] {
+        let r = mcp_tool("shell", json!({"command": cmd}));
+        assert_eq!(r["result"]["metadata"]["exit_code"], code, "{cmd}");
     }
     let commands = strands_shell::commands::names();
     assert!(!commands.is_empty());
