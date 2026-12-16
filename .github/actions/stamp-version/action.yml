@@ -3,9 +3,10 @@ description: >-
   Write the release version (derived from the git tag) into the package
   manifests. The git tag is the single source of truth for the version; the
   committed manifests carry a 0.0.0 placeholder and never hold a real version.
-  This action stamps the tag's version into Cargo.toml, pyproject.toml, and
-  package.json right after checkout, before the build tools (maturin / napi)
-  read them. Run it in every job that builds, packs, or publishes.
+  This action stamps the tag's version into Cargo.toml (strands-shell and
+  strands-shell-macros), pyproject.toml, and package.json right after checkout,
+  before the build tools (cargo / maturin / napi) read them. Run it in every job
+  that builds, packs, or publishes.
 
 # ── Why stamp at all (vs. committing the version) ───────────────────────────
 # Committing a concrete version in three manifests means three things to bump
@@ -18,14 +19,14 @@ description: >-
 # - Cargo has no built-in "version from git tag". The official option is
 #   `cargo set-version` from the `cargo-edit` crate, but that means a
 #   `cargo install cargo-edit` step (network + ~30-60s) in every build job just
-#   to rewrite one line. The crate is not published to crates.io (we release to
-#   PyPI + npm only), so Cargo.toml's version exists solely to feed maturin's
-#   wheel metadata — not worth an extra toolchain dependency.
+#   to rewrite a few lines — not worth an extra toolchain dependency.
 # - The perl one-liner rewrites ONLY the first top-level `version = "..."` line
-#   (the [package] / [project] version). Dependency and path-dep versions
-#   (e.g. napi = { version = "3" }, the strands-shell-macros path dep) appear
-#   later and are left untouched. perl -i ships on both Linux and macOS GitHub
-#   runners, so it works across the whole build matrix.
+#   (the [package] / [project] version). Dependency versions (e.g.
+#   napi = { version = "3" }) appear later and are left untouched. The one
+#   exception is the exact `=` requirement on the strands-shell-macros path dep,
+#   rewritten by its own anchored edit so the two crates publish in lockstep.
+#   perl -i ships on both Linux and macOS GitHub runners, so it works across the
+#   whole build matrix.
 # - package.json uses npm's own `npm version` command (the official mechanism,
 #   matching the strands-agents golden path), not a regex.
 
@@ -45,9 +46,19 @@ runs:
         set -euo pipefail
         # Rewrite the first `version = "..."` in each TOML (the package version).
         perl -i -pe 'if (!$done && /^version\s*=\s*"/) { s/"[^"]*"/"$ENV{V}"/; $done=1 }' Cargo.toml
+        perl -i -pe 'if (!$done && /^version\s*=\s*"/) { s/"[^"]*"/"$ENV{V}"/; $done=1 }' strands-shell-macros/Cargo.toml
         perl -i -pe 'if (!$done && /^version\s*=\s*"/) { s/"[^"]*"/"$ENV{V}"/; $done=1 }' pyproject.toml
+        # Pin strands-shell to the macros crate of the same release.
+        perl -i -pe 's/^(strands-shell-macros = \{ path = "strands-shell-macros", version = )"=[^"]*"/$1"=$ENV{V}"/' Cargo.toml
+        dep=$(grep -m1 '^strands-shell-macros = ' Cargo.toml)
+        if [[ "$dep" != *"version = \"=$V\""* ]]; then
+          echo "::error::Cargo.toml: strands-shell-macros requirement not stamped to =$V: $dep"
+          exit 1
+        fi
         echo "Stamped version $V:"
         echo "  Cargo.toml=$(grep -m1 '^version' Cargo.toml)"
+        echo "  strands-shell-macros/Cargo.toml=$(grep -m1 '^version' strands-shell-macros/Cargo.toml)"
+        echo "  Cargo.toml macros requirement: $dep"
         echo "  pyproject.toml=$(grep -m1 '^version' pyproject.toml)"
         # package.json via npm's official version command. This is only needed by
         # the Node jobs; the Python build jobs (python-wheels/sdist) set up Python
