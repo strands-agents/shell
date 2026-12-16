@@ -136,6 +136,18 @@ fn mcp_shell_result_has_the_block_count_the_description_states() {
         .find(|t| t["name"] == "shell")
         .expect("shell tool");
     let description = shell["description"].as_str().unwrap();
+    // Clients hand the model the text blocks unlabeled and drop
+    // metadata, so the description names what the model sees.
+    for unseen in ["content[", ".text", "metadata"] {
+        assert!(
+            !description.contains(unseen),
+            "the description names {unseen:?}, which the model never sees: {description:?}"
+        );
+    }
+    assert!(
+        description.contains("stdout, stderr, then `exit code: N`"),
+        "the description does not give the blocks in order: {description:?}"
+    );
     let blocks = described_block_count(description);
     for command in [
         "true",
@@ -155,17 +167,11 @@ fn mcp_shell_result_has_the_block_count_the_description_states() {
             "{command}: {content:?}"
         );
         let expected = if command.contains("exit 3") { 3 } else { 0 };
-        if description.contains("metadata.exit_code") {
-            assert_eq!(r["result"]["metadata"]["exit_code"], expected, "{command}");
-        } else if description.contains("`exit code: N`") {
-            assert_eq!(
-                content[2]["text"],
-                format!("exit code: {expected}"),
-                "{command}"
-            );
-        } else {
-            panic!("the description names no exit-code channel: {description:?}");
-        }
+        assert_eq!(
+            content[2]["text"],
+            format!("exit code: {expected}"),
+            "{command}"
+        );
     }
 }
 
