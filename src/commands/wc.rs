@@ -93,10 +93,23 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
         return Ok(0);
     }
 
+    let mut ew = None;
     for path in &files {
-        let fd = io::open(os, path, OpenFlags::read()).await?;
-        let mut r = io::take_reader(fd)?;
-        let c = count_stream(&mut r).await?;
+        let c = match io::open(os, path, OpenFlags::read()).await {
+            Ok(fd) => count_stream(&mut io::take_reader(fd)?).await,
+            Err(e) => Err(e),
+        };
+        let c = match c {
+            Ok(c) => c,
+            Err(e) => {
+                if ew.is_none() {
+                    ew = Some(io::stderr()?);
+                }
+                let ew = ew.as_mut().expect("stderr was just taken");
+                wprintln!(ew, "strands-shell: wc: {}", e)?;
+                continue;
+            }
+        };
         total.lines += c.lines;
         total.words += c.words;
         total.bytes += c.bytes;
@@ -123,5 +136,5 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
         }
         wprintln!(w, " total")?;
     }
-    Ok(0)
+    Ok(i32::from(ew.is_some()))
 }

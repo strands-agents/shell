@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::io::Write;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -12,7 +13,7 @@ use crate::io::{CURRENT_KERNEL, CURRENT_PROCESS};
 use crate::os::{
     self, CommandRequest, FdReader, Kernel, OpenFlags, Process, STDERR, STDIN, STDOUT, TakenFd,
 };
-use crate::parser::{self, Connector, Item, Redirect, Word, WordPart};
+use crate::parser::{self, CondTerm, Connector, Item, Redirect, Word, WordPart};
 
 /// Foreground tasks that abort on drop when the kernel has a command fallback or the
 /// process is a background job.
@@ -91,7 +92,23 @@ fn is_special(name: &str) -> bool {
 }
 
 async fn find_in_path(os: &dyn Kernel, proc: &Process, name: &str) -> Option<String> {
-    let path_var = proc.env.get("PATH")?;
+    find_all_in_path(os, proc, name, false)
+        .await
+        .into_iter()
+        .next()
+}
+
+/// Every executable named `name` in PATH order, stopping at the first unless `all`.
+pub(crate) async fn find_all_in_path(
+    os: &dyn Kernel,
+    proc: &Process,
+    name: &str,
+    all: bool,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    let Some(path_var) = proc.env.get("PATH") else {
+        return found;
+    };
     for dir in path_var.split(':') {
         let full = if dir.is_empty() {
             format!("./{name}")
@@ -99,10 +116,56 @@ async fn find_in_path(os: &dyn Kernel, proc: &Process, name: &str) -> Option<Str
             format!("{dir}/{name}")
         };
         if os.is_executable(proc, &full).await {
-            return Some(full);
+            found.push(full);
+            if !all {
+                break;
+            }
         }
     }
-    None
+    found
+}
+
+/// What `command -v` finds for a name.
+pub(crate) enum CommandLookup {
+    /// A builtin, a registered command, or a name the command fallback serves.
+    Builtin,
+    /// A shell function.
+    Function,
+    /// An executable file, from the hash table or a PATH search.
+    Path(String),
+}
+
+/// Resolve `name` as `command -v` does: builtins and registered commands, then
+/// functions, then the hash table, then PATH. With `functions` false, shell
+/// functions are not consulted, as for `which`, which locates commands only.
+/// A name containing `/` is a path and is found only when it is executable.
+pub(crate) async fn lookup_command(
+    os: &dyn Kernel,
+    proc: &Process,
+    name: &str,
+    functions: bool,
+) -> Option<CommandLookup> {
+    if name.contains('/') {
+        return os
+            .is_executable(proc, name)
+            .await
+            .then(|| CommandLookup::Path(name.to_string()));
+    }
+    let function = functions && proc.get_function(name).is_some();
+    if is_special(name)
+        || crate::builtins::lookup(name).is_some()
+        || crate::commands::lookup(name).is_some()
+        || (!function && command_fallback::serves(os, name))
+    {
+        return Some(CommandLookup::Builtin);
+    }
+    if function {
+        return Some(CommandLookup::Function);
+    }
+    if let Some(path) = proc.hash_table.get(name) {
+        return Some(CommandLookup::Path(path.clone()));
+    }
+    find_in_path(os, proc, name).await.map(CommandLookup::Path)
 }
 
 /// Resolve an executable path to either a multicall command name or a shebang interpreter + script.
@@ -180,6 +243,20 @@ async fn run_script(
             None => (proc.arg0.clone(), rest),
         };
         return run_sourced(os, proc, command, "-c", arg0, args).await;
+    }
+    // A single `--` ends the options, as in `sh -- script`; what follows is a
+    // path even when it starts with `-`.
+    let (script_path, args, after_dashdash) = match (script_path, args.split_first()) {
+        ("--", Some((path, rest))) => (path.as_str(), rest, true),
+        _ => (script_path, args, false),
+    };
+    if !after_dashdash && script_path.starts_with('-') {
+        // An option is not a script path, so `sh --help` is not looked up as a file.
+        proc.err_msg(&format!(
+            "{}: {script_path}: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside",
+            proc.arg0
+        ));
+        return 2;
     }
     let fd = match os.open(proc, script_path, OpenFlags::read()).await {
         Ok(fd) => fd,
@@ -555,7 +632,8 @@ fn expand_part_split<'a>(
                     // A quoted expansion is one field even when it comes out empty.
                     segments.last_mut().unwrap().push("", false, false);
                 }
-                if uses_alternate_word(proc, name, op, *colon) {
+                let val = resolve_var(proc, name);
+                if uses_alternate_word(val.as_deref(), op, *colon) {
                     for p in word {
                         if !quoted && let WordPart::Literal(s) = p {
                             // Unquoted, the word's own text is split like an expansion.
@@ -565,7 +643,7 @@ fn expand_part_split<'a>(
                         }
                     }
                 } else if op == "-"
-                    && let Some(v) = resolve_var(proc, name)
+                    && let Some(v) = val
                 {
                     segments.last_mut().unwrap().push(&v, !quoted, false);
                 }
@@ -585,6 +663,14 @@ fn expand_part_split<'a>(
                 segments.last_mut().unwrap().push(&tmp, false, false);
             }
             WordPart::DoubleQuoted(parts) => {
+                // A quoted part makes a field even when it comes out empty, except
+                // when it holds "$@", which makes no field when there are no args.
+                if !parts
+                    .iter()
+                    .any(|p| matches!(p, WordPart::Var(n) if n == "@"))
+                {
+                    segments.last_mut().unwrap().push("", false, false);
+                }
                 for p in parts {
                     expand_part_split(os.clone(), proc, p, segments, ifs, true).await;
                 }
@@ -594,8 +680,8 @@ fn expand_part_split<'a>(
 }
 
 /// Whether `${name-word}` or `${name+word}` expands to `word` rather than to the value.
-fn uses_alternate_word(proc: &Process, name: &str, op: &str, colon: bool) -> bool {
-    let is_unset_or_null = match resolve_var(proc, name) {
+fn uses_alternate_word(val: Option<&str>, op: &str, colon: bool) -> bool {
+    let is_unset_or_null = match val {
         None => true,
         Some(v) => colon && v.is_empty(),
     };
@@ -903,10 +989,13 @@ impl<'a> ArithParser<'a> {
 
     /// Resolve a variable name to its integer value.
     fn var_val(&self, name: &str) -> i64 {
-        self.proc
-            .env
-            .get(name)
-            .and_then(|v| v.parse().ok())
+        resolve_var(self.proc, name)
+            // Like bash, accept blanks and newlines around the number.
+            .and_then(|v| {
+                v.trim_matches(|c| matches!(c, ' ' | '\t' | '\n'))
+                    .parse()
+                    .ok()
+            })
             .unwrap_or(0)
     }
 
@@ -1344,6 +1433,7 @@ fn resolve_var(proc: &Process, name: &str) -> Option<String> {
         "$" => Some(proc.pid.to_string()),
         "!" => proc.last_bg_pid.map(|p| p.to_string()),
         "#" => Some(proc.args.len().to_string()),
+        "RANDOM" => Some(proc.next_random().to_string()),
         "-" => {
             let mut flags = String::new();
             if proc.opt_errexit {
@@ -1390,7 +1480,7 @@ fn check_nounset(proc: &mut Process, name: &str) -> bool {
     }
     // Special variables never trigger nounset
     match name {
-        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" => return false,
+        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" | "RANDOM" => return false,
         n if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => return false,
         _ => {}
     }
@@ -1679,6 +1769,22 @@ async fn apply_redirects(
                     .map_err(|e| format!("{target}: {e}"))?;
                 let _ = proc.dup2(opened, *fd);
             }
+            Redirect::DupWrite(STDOUT, word)
+                if names_file(target) && splits(proc, word, target) =>
+            {
+                return Err(format!("{target}: ambiguous redirect"));
+            }
+            // `>&word` with a word that isn't an fd number or `-` is `>word 2>&1`.
+            Redirect::DupWrite(STDOUT, _) if names_file(target) => {
+                let opened = os
+                    .open(proc, target, OpenFlags::write())
+                    .await
+                    .map_err(|e| format!("{target}: {e}"))?;
+                let _ = proc.dup2(opened, STDOUT);
+                proc.dup_fd(STDOUT, STDERR)
+                    .await
+                    .map_err(|e| format!("{target}: {e}"))?;
+            }
             Redirect::DupWrite(fd, _) | Redirect::DupRead(fd, _) => {
                 if target == "-" {
                     proc.close(*fd);
@@ -1741,10 +1847,10 @@ async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> S
     };
     let mut sub = proc.fork();
     sub.depth += 1;
-    if sub.check_limits().is_some() {
-        proc.captured_stderr
-            .push_str("strands-shell: maximum recursion depth exceeded\n");
-        proc.err_msg("strands-shell: maximum recursion depth exceeded");
+    if let Some(msg) = sub.check_limits() {
+        proc.captured_stderr.push_str(msg);
+        proc.captured_stderr.push('\n');
+        proc.err_msg(msg);
         proc.last_exit = 1;
         proc.last_subst_status = Some(1);
         return String::new();
@@ -1878,6 +1984,12 @@ async fn run_capturing_status(
                 proc.err_msg(msg);
                 return (output, Err(ControlFlow::Exit(1)));
             }
+            // A left side of && or || ignores errexit throughout its body.
+            let ignored = u32::from(matches!(
+                connector,
+                Some(Connector::And) | Some(Connector::Or)
+            ));
+            proc.errexit_ignored += ignored;
             let (exit, out) = match item {
                 Item::Pipeline(pipeline, negated) if is_control_flow(pipeline) => {
                     match execute_captured_control_flow(os.clone(), proc, pipeline).await {
@@ -2030,6 +2142,10 @@ async fn run_capturing_status(
                     }
                     (exit, s)
                 }
+                Item::Conditional(terms) => (
+                    Box::pin(execute_conditional(os.clone(), proc, terms)).await,
+                    String::new(),
+                ),
                 Item::Case { word, arms } => {
                     let value = expand_word(os.clone(), proc, word).await;
                     let mut s = String::new();
@@ -2037,7 +2153,7 @@ async fn run_capturing_status(
                     for arm in arms {
                         let mut matched = false;
                         for pat in &arm.patterns {
-                            let p = expand_word(os.clone(), proc, pat).await;
+                            let p = expand_pattern(os.clone(), proc, pat).await;
                             if case_match(&p, &value) {
                                 matched = true;
                                 break;
@@ -2100,13 +2216,25 @@ async fn run_capturing_status(
                     tasks.own(&handle);
                     let saved_stdin = take_stdin(proc);
                     proc.set_channel_reader(STDIN, rx);
-                    let (mut exit, out) = execute_pipeline_capture(os.clone(), proc, tail).await;
+                    // Capture the tail like `capture_pipeline_checked`, so a function call
+                    // there can't write past the enclosing `$( )`, redirect or pipe.
+                    let saved_capture = std::mem::replace(&mut proc.capture, true);
+                    let saved_output = std::mem::take(&mut proc.captured_output);
+                    let mut saved_stdout = Process::empty();
+                    proc.transfer_fd(STDOUT, &mut saved_stdout);
+                    let (mut exit, mut out) =
+                        Box::pin(execute_pipeline_capture(os.clone(), proc, tail)).await;
+                    proc.capture = saved_capture;
+                    proc.close(STDOUT);
+                    saved_stdout.transfer_fd(STDOUT, proc);
+                    out.push_str(&std::mem::replace(&mut proc.captured_output, saved_output));
                     // The tail is a pipeline stage, so `exit` in it ends only that stage.
                     proc.pending_exit = false;
                     let _ = handle.await;
                     proc.close(STDIN);
                     give_stdin(proc, saved_stdin);
                     if let Err(flow) = stop_at_deadline(proc) {
+                        proc.errexit_ignored -= ignored;
                         output.push_str(&out);
                         return (output, Err(flow));
                     }
@@ -2138,6 +2266,7 @@ async fn run_capturing_status(
                         expanded.push((redir.clone(), target));
                     }
                     if let Some(msg) = proc.check_limits() {
+                        proc.errexit_ignored -= ignored;
                         proc.err_msg(msg);
                         return (output, Err(ControlFlow::Exit(1)));
                     }
@@ -2158,7 +2287,12 @@ async fn run_capturing_status(
                     let mut sub = proc.fork();
                     if !stdin_redir.is_empty() {
                         if let Err(msg) = apply_redirects(&os, &mut sub, &stdin_redir).await {
-                            proc.err_msg(&format!("strands-shell: {msg}"));
+                            Box::pin(write_caller(
+                                proc,
+                                STDERR,
+                                format!("strands-shell: {msg}\n"),
+                            ))
+                            .await;
                             (1, String::new())
                         } else {
                             let inner_cl = vec![(*item.clone(), None)];
@@ -2199,6 +2333,7 @@ async fn run_capturing_status(
                     }
                 }
             };
+            proc.errexit_ignored -= ignored;
             last_exit = exit;
             proc.last_exit = exit;
             output.push_str(&out);
@@ -2268,13 +2403,20 @@ async fn execute_command_line_inner(
 
             // Determine if this item is in a "tested" context (suppresses errexit).
             // Tested = followed by && or ||, or inverted by `!`.
-            let tested = matches!(connector, Some(Connector::And) | Some(Connector::Or))
+            let and_or = matches!(connector, Some(Connector::And) | Some(Connector::Or));
+            let tested = and_or
                 || matches!(
                     item,
                     Item::Pipeline(_, true) | Item::CompoundPipeline { negated: true, .. }
                 );
 
-            last_exit = execute_item(os.clone(), proc, item).await?;
+            // Like `!`, a left side of && or || ignores errexit throughout its
+            // body, including function, group and eval bodies it runs.
+            let ignored = u32::from(and_or);
+            proc.errexit_ignored += ignored;
+            let result = execute_item(os.clone(), proc, item).await;
+            proc.errexit_ignored -= ignored;
+            last_exit = result?;
             proc.last_exit = last_exit;
             if last_exit == 0
                 && let Some(msg) = proc.check_limits()
@@ -2358,6 +2500,7 @@ async fn execute_item(
         }
         Item::For { var, words, body } => Box::pin(execute_for(os, proc, var, words, body)).await,
         Item::Case { word, arms } => Box::pin(execute_case(os, proc, word, arms)).await,
+        Item::Conditional(terms) => Ok(Box::pin(execute_conditional(os, proc, terms)).await),
         Item::Function { name, body } => {
             proc.set_function(name, body.clone());
             Ok(0)
@@ -2454,12 +2597,13 @@ async fn execute_item(
                 }
             }
             // Apply stdin redirects to proc
-            let mut saved_stdin = Process::empty();
+            let mut aside = SetAside::new(proc);
             if !stdin_expanded.is_empty() {
-                proc.transfer_fd(STDIN, &mut saved_stdin);
-                if let Err(msg) = apply_redirects(&os, proc, &stdin_expanded).await {
-                    saved_stdin.transfer_fd(STDIN, proc);
-                    proc.err_msg(&format!("strands-shell: {msg}"));
+                aside.fd(STDIN);
+                if let Err(msg) = apply_redirects(&os, aside.proc, &stdin_expanded).await {
+                    drop(aside);
+                    let msg = format!("strands-shell: {msg}\n");
+                    Box::pin(write_caller(proc, STDERR, msg)).await;
                     return Ok(1);
                 }
             }
@@ -2469,6 +2613,7 @@ async fn execute_item(
                 // decided by the redirects in order.
                 let mut sinks = [GroupSink::Stdout, GroupSink::Stderr];
                 let mut writers = Vec::new();
+                let mut failure = None;
                 for (redir, target) in &stdout_expanded {
                     let index = match redir {
                         Redirect::Write(fd, _)
@@ -2481,7 +2626,16 @@ async fn execute_item(
                         },
                         _ => continue,
                     };
-                    if let Redirect::DupWrite(..) = redir {
+                    let dup_to_file =
+                        matches!(redir, Redirect::DupWrite(STDOUT, _)) && names_file(target);
+                    if let Redirect::DupWrite(_, word) = redir
+                        && dup_to_file
+                        && splits(aside.proc, word, target)
+                    {
+                        failure = Some(format!("strands-shell: {target}: ambiguous redirect\n"));
+                        break;
+                    }
+                    if matches!(redir, Redirect::DupWrite(..)) && !dup_to_file {
                         sinks[index] = match target.as_str() {
                             "1" => sinks[0],
                             "2" => sinks[1],
@@ -2493,59 +2647,53 @@ async fn execute_item(
                         Redirect::Append(..) => OpenFlags::append(),
                         _ => OpenFlags::write(),
                     };
-                    match os.open(proc, target, flags).await {
+                    match os.open(aside.proc, target, flags).await {
                         Ok(fd) => {
-                            if let Ok(w) = proc.take_writer(fd) {
+                            if let Ok(w) = aside.proc.take_writer(fd) {
                                 sinks[index] = GroupSink::File(writers.len());
+                                if dup_to_file {
+                                    sinks[1] = sinks[0];
+                                }
                                 writers.push((target, w, String::new()));
                             }
                         }
                         Err(e) => {
-                            if !stdin_expanded.is_empty() {
-                                proc.close(STDIN);
-                                saved_stdin.transfer_fd(STDIN, proc);
-                            }
-                            proc.err_msg(&format!("strands-shell: {target}: {e}"));
-                            return Ok(1);
+                            failure = Some(format!("strands-shell: {target}: {e}\n"));
+                            break;
                         }
                     }
                 }
+                if let Some(msg) = failure {
+                    drop(aside);
+                    Box::pin(write_caller(proc, STDERR, msg)).await;
+                    return Ok(1);
+                }
                 // A redirected stream is captured while the body runs, even when the caller
                 // installed a writer on it.
-                let mut outer_fds = Process::empty();
                 let unredirected = [GroupSink::Stdout, GroupSink::Stderr];
                 for ((fd, sink), default) in
                     [STDOUT, STDERR].into_iter().zip(sinks).zip(unredirected)
                 {
                     if sink != default {
-                        proc.transfer_fd(fd, &mut outer_fds);
+                        aside.fd(fd);
                     }
                 }
-                let outer_stderr = std::mem::take(&mut proc.captured_stderr);
+                aside.capture();
                 let inner_cl = vec![(*item.clone(), None)];
                 let (captured, result) =
-                    Box::pin(run_capturing_status(os.clone(), proc, &inner_cl)).await;
-                let stderr_text = std::mem::replace(&mut proc.captured_stderr, outer_stderr);
-                for fd in [STDOUT, STDERR] {
-                    if outer_fds.has_fd(fd) {
-                        proc.close(fd);
-                        outer_fds.transfer_fd(fd, proc);
-                    }
-                }
-                if !stdin_expanded.is_empty() {
-                    proc.close(STDIN);
-                    saved_stdin.transfer_fd(STDIN, proc);
-                }
-                for (sink, text) in [(sinks[0], &captured), (sinks[1], &stderr_text)] {
+                    Box::pin(run_capturing_status(os.clone(), aside.proc, &inner_cl)).await;
+                let (_, stderr_text) = aside.finish();
+                for (sink, text) in [(sinks[0], captured), (sinks[1], stderr_text)] {
                     match sink {
-                        GroupSink::Stdout => proc.write_stdout(text),
-                        GroupSink::Stderr => proc.write_stderr(text),
-                        GroupSink::File(index) => writers[index].2.push_str(text),
+                        GroupSink::Stdout => Box::pin(write_caller(proc, STDOUT, text)).await,
+                        GroupSink::Stderr => Box::pin(write_caller(proc, STDERR, text)).await,
+                        GroupSink::File(index) => writers[index].2.push_str(&text),
                     }
                 }
                 for (target, mut w, text) in writers {
                     if let Err(e) = w.write_all(text.as_bytes()).await {
-                        proc.err_msg(&format!("strands-shell: {target}: {e}"));
+                        let msg = format!("strands-shell: {target}: {e}\n");
+                        Box::pin(write_caller(proc, STDERR, msg)).await;
                         proc.last_exit = 1;
                     }
                 }
@@ -2554,11 +2702,8 @@ async fn execute_item(
                 let exit = settle_host_writes(proc, proc.last_exit).await;
                 result.map(|_| exit)
             } else {
-                let result = Box::pin(execute_item(os, proc, item)).await;
-                if !stdin_expanded.is_empty() {
-                    proc.close(STDIN);
-                    saved_stdin.transfer_fd(STDIN, proc);
-                }
+                let result = Box::pin(execute_item(os, aside.proc, item)).await;
+                drop(aside);
                 result
             }
         }
@@ -2673,7 +2818,7 @@ async fn execute_case(
     for arm in arms {
         let mut matched = false;
         for pat in &arm.patterns {
-            let pattern = expand_word(os.clone(), proc, pat).await;
+            let pattern = expand_pattern(os.clone(), proc, pat).await;
             if case_match(&pattern, &value) {
                 matched = true;
                 break;
@@ -2686,18 +2831,304 @@ async fn execute_case(
     Ok(0)
 }
 
-/// Simple glob-style pattern matching for case statements.
+/// A syntax error in `[[ ... ]]`, reported with status 2.
+struct ConditionalSyntax(String);
+
+type ConditionalResult<'a> = Pin<Box<dyn Future<Output = Result<bool, ConditionalSyntax>> + 'a>>;
+
+/// Evaluate `[[ ... ]]`, expanding each operand only when the evaluation reaches it.
+async fn execute_conditional(os: Arc<dyn Kernel>, proc: &mut Process, terms: &[CondTerm]) -> i32 {
+    if terms.iter().any(|term| is_cond_operator(Some(term), "=~")) {
+        proc.err_msg("strands-shell: [[: `=~` is not supported");
+        return 2;
+    }
+    let mut pos = 0;
+    match conditional_or(os, proc, terms, &mut pos).await {
+        Ok(_) if pos < terms.len() => {
+            proc.err_msg(&format!(
+                "strands-shell: [[: unexpected `{}`",
+                cond_term_text(&terms[pos])
+            ));
+            2
+        }
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(ConditionalSyntax(message)) => {
+            proc.err_msg(&format!("strands-shell: [[: {message}"));
+            2
+        }
+    }
+}
+
+fn cond_term_text(term: &CondTerm) -> String {
+    match term {
+        CondTerm::Operator(op) => op.clone(),
+        CondTerm::Operand(word) => parser::word_to_str(word).unwrap_or_default(),
+    }
+}
+
+fn is_cond_operator(term: Option<&CondTerm>, operator: &str) -> bool {
+    matches!(term, Some(CondTerm::Operator(op)) if op == operator)
+}
+
+/// The text of an operand, or of an operator word read in operand position.
+async fn cond_operand(os: Arc<dyn Kernel>, proc: &mut Process, term: &CondTerm) -> String {
+    match term {
+        CondTerm::Operator(op) => op.clone(),
+        CondTerm::Operand(word) => expand_word(os, proc, word).await,
+    }
+}
+
+/// The right side of `==` or `!=` as a pattern, with its quoted parts escaped.
+async fn cond_pattern(os: Arc<dyn Kernel>, proc: &mut Process, term: &CondTerm) -> String {
+    let CondTerm::Operand(word) = term else {
+        return cond_operand(os, proc, term).await;
+    };
+    expand_pattern(os, proc, word).await
+}
+
+/// Expand a pattern word, backslash-escaping glob characters that came from quotes
+/// so they match literally under [`escaped_glob_match`].
+async fn expand_pattern(os: Arc<dyn Kernel>, proc: &mut Process, word: &Word) -> String {
+    let mut pattern = String::new();
+    if parser::is_array_literal(word) {
+        refuse_array(proc);
+        return pattern;
+    }
+    for part in word {
+        let mut text = String::new();
+        expand_part(os.clone(), proc, part, &mut text).await;
+        if matches!(
+            part,
+            WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_) | WordPart::Tilde(_)
+        ) {
+            for ch in text.chars() {
+                if matches!(ch, '\\' | '*' | '?' | '[') {
+                    pattern.push('\\');
+                }
+                pattern.push(ch);
+            }
+        } else if matches!(part, WordPart::Literal(_)) {
+            // The parser already consumed escapes here, so any backslash left is literal.
+            pattern.push_str(&text.replace('\\', "\\\\"));
+        } else {
+            pattern.push_str(&text);
+        }
+    }
+    pattern
+}
+
+fn conditional_or<'a>(
+    os: Arc<dyn Kernel>,
+    proc: &'a mut Process,
+    terms: &'a [CondTerm],
+    pos: &'a mut usize,
+) -> ConditionalResult<'a> {
+    Box::pin(async move {
+        let mut result = conditional_and(os.clone(), proc, terms, pos).await?;
+        while is_cond_operator(terms.get(*pos), "||") {
+            *pos += 1;
+            if result {
+                skip_conditional_and(terms, pos)?;
+            } else {
+                result = conditional_and(os.clone(), proc, terms, pos).await?;
+            }
+        }
+        Ok(result)
+    })
+}
+
+fn conditional_and<'a>(
+    os: Arc<dyn Kernel>,
+    proc: &'a mut Process,
+    terms: &'a [CondTerm],
+    pos: &'a mut usize,
+) -> ConditionalResult<'a> {
+    Box::pin(async move {
+        let mut result = conditional_not(os.clone(), proc, terms, pos).await?;
+        while is_cond_operator(terms.get(*pos), "&&") {
+            *pos += 1;
+            if result {
+                result = conditional_not(os.clone(), proc, terms, pos).await?;
+            } else {
+                skip_conditional_not(terms, pos)?;
+            }
+        }
+        Ok(result)
+    })
+}
+
+fn conditional_not<'a>(
+    os: Arc<dyn Kernel>,
+    proc: &'a mut Process,
+    terms: &'a [CondTerm],
+    pos: &'a mut usize,
+) -> ConditionalResult<'a> {
+    Box::pin(async move {
+        if is_cond_operator(terms.get(*pos), "!") {
+            *pos += 1;
+            return Ok(!conditional_not(os, proc, terms, pos).await?);
+        }
+        conditional_primary(os, proc, terms, pos).await
+    })
+}
+
+/// The binary operator at `pos + 1`, when a primary there is binary.
+fn cond_binary_operator(terms: &[CondTerm], pos: usize) -> Option<&str> {
+    match terms.get(pos + 1) {
+        Some(CondTerm::Operator(op))
+            if terms.get(pos + 2).is_some()
+                && (matches!(op.as_str(), "==" | "=" | "!=" | "=~")
+                    || crate::builtins::is_binary_op(op)) =>
+        {
+            Some(op)
+        }
+        _ => None,
+    }
+}
+
+/// The unary operator at `pos`, when a primary there is unary.
+fn cond_unary_operator(terms: &[CondTerm], pos: usize) -> Option<&str> {
+    match terms.get(pos) {
+        Some(CondTerm::Operator(op))
+            if terms.get(pos + 1).is_some() && (op == "-v" || crate::builtins::is_unary_op(op)) =>
+        {
+            Some(op)
+        }
+        _ => None,
+    }
+}
+
+fn conditional_primary<'a>(
+    os: Arc<dyn Kernel>,
+    proc: &'a mut Process,
+    terms: &'a [CondTerm],
+    pos: &'a mut usize,
+) -> ConditionalResult<'a> {
+    Box::pin(async move {
+        let Some(first) = terms.get(*pos) else {
+            return Err(ConditionalSyntax("expected an operand".into()));
+        };
+        if is_cond_operator(Some(first), "(") {
+            *pos += 1;
+            let result = conditional_or(os, proc, terms, pos).await?;
+            if !is_cond_operator(terms.get(*pos), ")") {
+                return Err(ConditionalSyntax("expected `)`".into()));
+            }
+            *pos += 1;
+            return Ok(result);
+        }
+        if let Some(op) = cond_binary_operator(terms, *pos) {
+            let right = &terms[*pos + 2];
+            *pos += 3;
+            let left = cond_operand(os.clone(), proc, first).await;
+            if matches!(op, "==" | "=" | "!=") {
+                let pattern = cond_pattern(os.clone(), proc, right).await;
+                return Ok(escaped_glob_match(&pattern, &left) == (op != "!="));
+            }
+            let right = cond_operand(os.clone(), proc, right).await;
+            return Ok(match op {
+                "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                    let (a, b) = (eval_arith(proc, &left), eval_arith(proc, &right));
+                    crate::builtins::eval_binary(
+                        &a.to_string(),
+                        op,
+                        &b.to_string(),
+                        os.as_ref(),
+                        proc,
+                    )
+                    .await
+                }
+                _ => crate::builtins::eval_binary(&left, op, &right, os.as_ref(), proc).await,
+            });
+        }
+        if let Some(op) = cond_unary_operator(terms, *pos) {
+            let operand = cond_operand(os.clone(), proc, &terms[*pos + 1]).await;
+            *pos += 2;
+            return Ok(if op == "-v" {
+                proc.get_env(&operand).is_some()
+            } else {
+                crate::builtins::eval_unary(op, &operand, os.as_ref(), proc).await
+            });
+        }
+        *pos += 1;
+        Ok(!cond_operand(os, proc, first).await.is_empty())
+    })
+}
+
+/// Step past an `||` operand that the evaluation skips, expanding nothing.
+fn skip_conditional_and(terms: &[CondTerm], pos: &mut usize) -> Result<(), ConditionalSyntax> {
+    skip_conditional_not(terms, pos)?;
+    while is_cond_operator(terms.get(*pos), "&&") {
+        *pos += 1;
+        skip_conditional_not(terms, pos)?;
+    }
+    Ok(())
+}
+
+/// Step past an `&&` operand that the evaluation skips, expanding nothing.
+fn skip_conditional_not(terms: &[CondTerm], pos: &mut usize) -> Result<(), ConditionalSyntax> {
+    while is_cond_operator(terms.get(*pos), "!") {
+        *pos += 1;
+    }
+    if is_cond_operator(terms.get(*pos), "(") {
+        *pos += 1;
+        skip_conditional_and(terms, pos)?;
+        while is_cond_operator(terms.get(*pos), "||") {
+            *pos += 1;
+            skip_conditional_and(terms, pos)?;
+        }
+        if !is_cond_operator(terms.get(*pos), ")") {
+            return Err(ConditionalSyntax("expected `)`".into()));
+        }
+        *pos += 1;
+        return Ok(());
+    }
+    if terms.get(*pos).is_none() {
+        return Err(ConditionalSyntax("expected an operand".into()));
+    }
+    *pos += if cond_binary_operator(terms, *pos).is_some() {
+        3
+    } else if cond_unary_operator(terms, *pos).is_some() {
+        2
+    } else {
+        1
+    };
+    Ok(())
+}
+
+/// Match a case pattern built by [`expand_pattern`].
 fn case_match(pattern: &str, value: &str) -> bool {
-    glob_match(pattern.as_bytes(), value.as_bytes())
+    escaped_glob_match(pattern, value)
+}
+
+/// Glob matching where a backslash makes the next pattern byte literal.
+fn escaped_glob_match(pattern: &str, value: &str) -> bool {
+    glob_match_with(pattern.as_bytes(), value.as_bytes(), true)
 }
 
 fn glob_match(pat: &[u8], val: &[u8]) -> bool {
+    glob_match_with(pat, val, false)
+}
+
+fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool) -> bool {
     let (mut pi, mut vi) = (0, 0);
     let (mut star_p, mut star_v) = (usize::MAX, 0);
     while vi < val.len() {
-        if pi < pat.len() && pat[pi] == b'[' {
+        if escapes && pi + 1 < pat.len() && pat[pi] == b'\\' {
+            if pat[pi + 1] == val[vi] {
+                pi += 2;
+                vi += 1;
+            } else if star_p != usize::MAX {
+                pi = star_p + 1;
+                star_v += 1;
+                vi = star_v;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && pat[pi] == b'[' {
             // Character class
-            if let Some((matched, end)) = glob_bracket(pat, pi, val[vi]) {
+            if let Some((matched, end)) = glob_bracket(pat, pi, val[vi], escapes) {
                 if matched {
                     pi = end;
                     vi += 1;
@@ -2745,12 +3176,20 @@ fn glob_match(pat: &[u8], val: &[u8]) -> bool {
 /// Parse a bracket expression `[...]` starting at `pat[start]`.
 /// Returns `Some((matched, end_index))` where `end_index` is past the `]`,
 /// or `None` if the bracket is malformed (no closing `]`).
-fn glob_bracket(pat: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
+fn glob_bracket(pat: &[u8], start: usize, ch: u8, escapes: bool) -> Option<(bool, usize)> {
     let mut i = start + 1;
     let negate = i < pat.len() && (pat[i] == b'!' || pat[i] == b'^');
     if negate {
         i += 1;
     }
+    // One set member at `i` and the index after it; `\x` is `x` when escapes are on.
+    let member = |i: usize| {
+        if escapes && pat[i] == b'\\' && i + 1 < pat.len() {
+            (pat[i + 1], i + 2)
+        } else {
+            (pat[i], i + 1)
+        }
+    };
     // First char after `[` (or `[!`) can be `]` as a literal
     let mut matched = false;
     let mut first = true;
@@ -2759,29 +3198,29 @@ fn glob_bracket(pat: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
             return Some((matched ^ negate, i + 1));
         }
         first = false;
+        let (lo, next) = member(i);
         // Range: a-z
-        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
-            let lo = pat[i];
-            let hi = pat[i + 2];
-            if ch >= lo && ch <= hi {
-                matched = true;
-            }
-            i += 3;
+        if next + 1 < pat.len() && pat[next] == b'-' && pat[next + 1] != b']' {
+            let (hi, end) = member(next + 1);
+            matched |= ch >= lo && ch <= hi;
+            i = end;
         } else {
-            if pat[i] == ch {
-                matched = true;
-            }
-            i += 1;
+            matched |= lo == ch;
+            i = next;
         }
     }
     None // no closing ]
 }
 
-/// A builtin that runs shell code in the current shell.
+/// A builtin that runs in the current shell, handled before normal dispatch.
 #[derive(Clone, Copy)]
 enum Special {
     Eval,
     Source,
+    /// `command -v` (`verbose: false`) or `command -V` (`verbose: true`).
+    CommandLookup {
+        verbose: bool,
+    },
 }
 
 async fn run_special(
@@ -2791,6 +3230,35 @@ async fn run_special(
     args: Vec<String>,
 ) -> Result<i32, ControlFlow> {
     match special {
+        Special::CommandLookup { verbose } => {
+            let mut status = 0;
+            for name in &args {
+                match lookup_command(&*os, proc, name, true).await {
+                    Some(CommandLookup::Builtin) => {
+                        if verbose {
+                            let label = if is_special(name) {
+                                "a special shell builtin"
+                            } else {
+                                "a shell builtin"
+                            };
+                            proc.out_msg(&format!("{name} is {label}"));
+                        } else {
+                            proc.out_msg(name);
+                        }
+                    }
+                    Some(CommandLookup::Function) => {
+                        if verbose {
+                            proc.out_msg(&format!("{name} is a shell function"));
+                        } else {
+                            proc.out_msg(name);
+                        }
+                    }
+                    Some(CommandLookup::Path(path)) => proc.out_msg(&path),
+                    None => status = 1,
+                }
+            }
+            Ok(status)
+        }
         Special::Eval => {
             let code = args.join(" ");
             if code.is_empty() {
@@ -2852,7 +3320,7 @@ async fn run_special(
     }
 }
 
-/// Run `eval` or `source` in the current shell with the command's redirections.
+/// Run a [`Special`] builtin in the current shell with the command's redirections.
 async fn run_special_redirected(
     os: Arc<dyn Kernel>,
     proc: &mut Process,
@@ -2918,42 +3386,55 @@ where
         })
         .cloned()
         .collect();
-    // Channels stand for the caller's stdout and stderr, so the redirections apply in order.
+    // The caller's writers stand for its stdout and stderr, so the redirections apply in order.
+    // Channels stand in for a stream the caller captures.
     let mut io_proc = proc.fork();
     let (out_tx, mut out_rx) = os::pipe(64);
     let (err_tx, mut err_rx) = os::pipe(64);
-    io_proc.set_channel_writer(STDOUT, out_tx);
-    io_proc.set_channel_writer(STDERR, err_tx);
+    let stand_ins = [out_tx.clone(), err_tx.clone()];
+    for (fd, tx) in [(STDOUT, out_tx), (STDERR, err_tx)] {
+        if !proc.inherit_channel_writer(fd, &mut io_proc) {
+            io_proc.set_channel_writer(fd, tx);
+        }
+    }
     if let Err(msg) = apply_redirects(&os, &mut io_proc, &redirects).await {
         drop(io_proc);
         tokio::task::yield_now().await;
-        proc.err_msg(&format!("strands-shell: {msg}"));
+        Box::pin(write_caller(
+            proc,
+            STDERR,
+            format!("strands-shell: {msg}\n"),
+        ))
+        .await;
         return None;
     }
 
-    let mut saved_stdin = Process::empty();
-    let stdin_redirected = io_proc.has_fd(STDIN);
-    if stdin_redirected {
-        proc.transfer_fd(STDIN, &mut saved_stdin);
-        io_proc.transfer_fd(STDIN, proc);
+    let mut aside = SetAside::new(proc);
+    if io_proc.has_fd(STDIN) {
+        aside.fd(STDIN);
+        io_proc.transfer_fd(STDIN, aside.proc);
     }
-    let saved_capture = std::mem::replace(&mut proc.capture, true);
-    let saved_output = std::mem::take(&mut proc.captured_output);
-    let saved_stderr = std::mem::take(&mut proc.captured_stderr);
-    let saved_err_tx = proc.take_err_tx();
+    aside.fd(STDOUT);
+    aside.fd(STDERR);
+    aside.err_tx();
+    aside.capture();
+    // A stream that ends at a writer streams there while the body runs. One that ends at a
+    // stand-in is captured, within the output limit, and passed on after the body ends.
+    for fd in [STDOUT, STDERR] {
+        let streams = io_proc
+            .channel_writer(fd)
+            .is_some_and(|tx| !stand_ins.iter().any(|stand_in| tx.same_channel(stand_in)));
+        if streams {
+            io_proc.inherit_channel_writer(fd, aside.proc);
+        }
+    }
+    drop(stand_ins);
+    if let Some(tx) = aside.proc.channel_writer(STDERR) {
+        aside.proc.set_err_tx(tx);
+    }
 
-    let mut result = body(proc).await;
-
-    let stdout = std::mem::replace(&mut proc.captured_output, saved_output);
-    let stderr = std::mem::replace(&mut proc.captured_stderr, saved_stderr);
-    proc.capture = saved_capture;
-    if let Some(tx) = saved_err_tx {
-        proc.set_err_tx(tx);
-    }
-    if stdin_redirected {
-        proc.close(STDIN);
-        saved_stdin.transfer_fd(STDIN, proc);
-    }
+    let mut result = body(&mut *aside.proc).await;
+    let (stdout, stderr) = aside.finish();
 
     for (fd, text) in [(STDOUT, &stdout), (STDERR, &stderr)] {
         if !text.is_empty()
@@ -2974,8 +3455,9 @@ where
     while let Ok(bytes) = err_rx.try_recv() {
         to_stderr.push_str(&String::from_utf8_lossy(&bytes));
     }
+    // A stream that ended at a stand-in goes to the caller's own stdout or stderr.
     if !to_stdout.is_empty() {
-        if proc.capture {
+        if proc.capture && proc.channel_writer(STDOUT).is_none() {
             let remaining = if proc.max_output > 0 {
                 proc.max_output.saturating_sub(proc.captured_output.len())
             } else {
@@ -2992,15 +3474,98 @@ where
                 proc.captured_output.push_str(&to_stdout);
             }
         } else {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(to_stdout.as_bytes());
-            let _ = out.flush();
+            Box::pin(write_caller(proc, STDOUT, to_stdout)).await;
         }
     }
-    if !to_stderr.is_empty() {
-        proc.write_stderr(&to_stderr);
-    }
+    Box::pin(write_caller(proc, STDERR, to_stderr)).await;
     Some(result)
+}
+
+/// A process's stdin, stdout, stderr, stderr channel and capture state, set aside while a
+/// redirected body runs and put back when dropped, so a cancelled body leaves none of them out.
+struct SetAside<'p> {
+    proc: &'p mut Process,
+    fds: Vec<(os::Fd, Option<TakenFd>)>,
+    err_tx: Option<Option<tokio::sync::mpsc::Sender<Bytes>>>,
+    capture: Option<(bool, String, String)>,
+}
+
+impl<'p> SetAside<'p> {
+    fn new(proc: &'p mut Process) -> Self {
+        Self {
+            proc,
+            fds: Vec::new(),
+            err_tx: None,
+            capture: None,
+        }
+    }
+
+    /// Take `fd` out of the process.
+    fn fd(&mut self, fd: os::Fd) {
+        let taken = self.proc.take_fd(fd);
+        self.fds.push((fd, taken));
+    }
+
+    /// Take the stderr channel out of the process.
+    fn err_tx(&mut self) {
+        self.err_tx = Some(self.proc.take_err_tx());
+    }
+
+    /// Capture output into empty buffers.
+    fn capture(&mut self) {
+        let capture = std::mem::replace(&mut self.proc.capture, true);
+        let output = std::mem::take(&mut self.proc.captured_output);
+        let stderr = std::mem::take(&mut self.proc.captured_stderr);
+        self.capture = Some((capture, output, stderr));
+    }
+
+    /// Put everything back, and return the stdout and stderr captured meanwhile.
+    fn finish(self) -> (String, String) {
+        let stdout = std::mem::take(&mut self.proc.captured_output);
+        let stderr = std::mem::take(&mut self.proc.captured_stderr);
+        (stdout, stderr)
+    }
+}
+
+impl Drop for SetAside<'_> {
+    fn drop(&mut self) {
+        for (fd, taken) in self.fds.drain(..).rev() {
+            self.proc.close(fd);
+            if let Some(taken) = taken {
+                self.proc.put_fd(fd, taken);
+            }
+        }
+        match self.err_tx.take() {
+            Some(Some(tx)) => self.proc.set_err_tx(tx),
+            Some(None) => self.proc.clear_err_tx(),
+            None => {}
+        }
+        if let Some((capture, output, stderr)) = self.capture.take() {
+            self.proc.capture = capture;
+            self.proc.captured_output = output;
+            self.proc.captured_stderr = stderr;
+        }
+    }
+}
+
+/// Write `text` to the caller's stdout or stderr channel, waiting for room, or, without one, as
+/// [`Process::write_stdout`] or [`Process::write_stderr`] does.
+async fn write_caller(proc: &mut Process, fd: os::Fd, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    let tx = if fd == STDERR {
+        proc.err_channel().or_else(|| proc.channel_writer(STDERR))
+    } else {
+        proc.channel_writer(STDOUT)
+    };
+    match tx {
+        Some(tx) => {
+            let _ = tx.send(Bytes::from(text)).await;
+        }
+        None if fd == STDERR => proc.write_stderr(&text),
+        None => proc.write_stdout(&text),
+    }
 }
 
 /// Print xtrace for a command about to execute.
@@ -3015,6 +3580,15 @@ fn xtrace(proc: &mut Process, args: &[String]) {
         ps4
     };
     proc.err_msg(&format!("{prefix}{}", args.join(" ")));
+}
+
+/// Whether `name` is a builtin that [`execute_pipeline_checked`] runs, rather than one in
+/// [`builtins::lookup`].
+fn runs_in_executor(name: &str) -> bool {
+    matches!(
+        name,
+        "break" | "continue" | "exit" | "return" | "eval" | "." | "source" | "exec" | "command"
+    )
 }
 
 /// Execute a pipeline, checking for break/continue/exit builtins.
@@ -3033,20 +3607,7 @@ async fn execute_pipeline_checked(
                     .args
                     .get(1)
                     .and_then(parser::word_to_str)
-                    .is_some_and(|inner| {
-                        matches!(
-                            inner.as_str(),
-                            "break"
-                                | "continue"
-                                | "exit"
-                                | "return"
-                                | "eval"
-                                | "."
-                                | "source"
-                                | "exec"
-                                | "command"
-                        )
-                    })
+                    .is_some_and(|inner| runs_in_executor(&inner))
             {
                 let unprefixed = parser::Command {
                     env: pipeline[0].env.clone(),
@@ -3099,15 +3660,49 @@ async fn execute_pipeline_checked(
                 "exec" => {
                     let args = expand_words(os.clone(), proc, &pipeline[0].args[1..]).await;
                     if args.is_empty() {
-                        // `exec` with no args — just apply redirects
-                        // TODO: apply redirects to the shell process
+                        // `exec` with no command applies redirects to this shell, so later
+                        // commands see them. The session process has no fd 1 or 2 of its
+                        // own, so output redirects stay no-ops until that is supported.
+                        // Only stdin is applied (`exec < file`, `exec <<EOF`).
+                        let mut redirs = Vec::new();
+                        for r in &pipeline[0].redirects {
+                            let (word, expanded) = match r {
+                                Redirect::Write(_, w)
+                                | Redirect::Append(_, w)
+                                | Redirect::Read(_, w)
+                                | Redirect::ReadWrite(_, w)
+                                | Redirect::Clobber(_, w)
+                                | Redirect::DupWrite(_, w)
+                                | Redirect::DupRead(_, w) => {
+                                    (r.clone(), expand_word(os.clone(), proc, w).await)
+                                }
+                                Redirect::HereDoc(..) => (r.clone(), String::new()),
+                            };
+                            redirs.push((word, expanded));
+                        }
+                        redirs.retain(|(r, _)| {
+                            matches!(
+                                r,
+                                Redirect::Read(0, _)
+                                    | Redirect::ReadWrite(0, _)
+                                    | Redirect::HereDoc(0, ..)
+                            )
+                        });
+                        if let Err(msg) = apply_redirects(&os, proc, &redirs).await {
+                            proc.err_msg(&format!("strands-shell: exec: {msg}"));
+                            return Ok(1);
+                        }
                         return Ok(0);
                     }
-                    // exec with args — try to run as a command
-                    // For now, treat it like running the command directly
+                    // exec with args — run the command, then exit. The args are
+                    // already expanded, so pass them as single-quoted words to keep
+                    // substitutions from running a second time.
                     let fake_cmd = parser::Command {
                         env: pipeline[0].env.clone(),
-                        args: pipeline[0].args[1..].to_vec(),
+                        args: args
+                            .into_iter()
+                            .map(|a| vec![WordPart::SingleQuoted(a)])
+                            .collect(),
                         redirects: pipeline[0].redirects.clone(),
                     };
                     let exit = execute_pipeline(os, proc, &[fake_cmd]).await;
@@ -3123,46 +3718,22 @@ async fn execute_pipeline_checked(
                         || args.first().map(|s| s.as_str()) == Some("-V")
                     {
                         let verbose = args[0] == "-V";
-                        let mut status = 0;
-                        for name in &args[1..] {
-                            if is_special(name)
-                                || crate::builtins::lookup(name).is_some()
-                                || crate::commands::lookup(name).is_some()
-                                || (proc.get_function(name).is_none()
-                                    && command_fallback::serves(&*os, name))
-                            {
-                                if verbose {
-                                    let label = if is_special(name) {
-                                        "a special shell builtin"
-                                    } else {
-                                        "a shell builtin"
-                                    };
-                                    proc.out_msg(&format!("{name} is {label}"));
-                                } else {
-                                    proc.out_msg(name);
-                                }
-                            } else if proc.get_function(name).is_some() {
-                                if verbose {
-                                    proc.out_msg(&format!("{name} is a shell function"));
-                                } else {
-                                    proc.out_msg(name);
-                                }
-                            } else if let Some(path) = proc.hash_table.get(name.as_str()).cloned() {
-                                proc.out_msg(&path);
-                            } else if let Some(path) = find_in_path(&*os, proc, name).await {
-                                proc.out_msg(&path);
-                            } else {
-                                status = 1;
-                            }
-                        }
-                        return Ok(status);
+                        let names = args[1..].to_vec();
+                        let special = Special::CommandLookup { verbose };
+                        return run_special_redirected(os, proc, &pipeline[0], special, names)
+                            .await;
                     }
-                    // `command name args...` — run name bypassing functions
+                    // `command name args...` — run name bypassing functions. The args are
+                    // already expanded, so pass them single-quoted, as `exec` does.
                     let fake_cmd = parser::Command {
                         env: pipeline[0].env.clone(),
-                        args: pipeline[0].args[1..].to_vec(),
+                        args: args
+                            .into_iter()
+                            .map(|a| vec![WordPart::SingleQuoted(a)])
+                            .collect(),
                         redirects: pipeline[0].redirects.clone(),
                     };
+                    proc.skip_function = true;
                     let exit = execute_pipeline(os, proc, &[fake_cmd]).await;
                     proc.pending_exit = false;
                     stop_at_deadline(proc)?;
@@ -3259,9 +3830,9 @@ async fn settle_host_writes(proc: &mut Process, exit: i32) -> i32 {
 }
 
 /// Whether Shell runs `name` itself rather than through the command fallback.
-fn runs_in_shell(proc: &Process, name: &str) -> bool {
+fn runs_in_shell(proc: &Process, name: &str, skip_function: bool) -> bool {
     builtins::lookup(name).is_some()
-        || proc.get_function(name).is_some()
+        || (!skip_function && proc.get_function(name).is_some())
         || commands::lookup(name).is_some()
         || name == "lash"
         || name == "sh"
@@ -3304,6 +3875,27 @@ async fn report_finished(
             RECORD_FAILURE_STATUS
         }
     }
+}
+
+/// Whether the target of `>&target` names a file rather than an fd: not `N`, `-`, `N-` or `-…`.
+fn names_file(target: &str) -> bool {
+    let fd = target.strip_suffix('-').unwrap_or(target);
+    !target.starts_with('-') && !fd.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether an unquoted expansion in `word` leaves IFS characters in `target`, which bash would
+/// field-split. Refusing it keeps `v=" 2"; >&$v` and `v="a b"; >&$v` from creating files.
+fn splits(proc: &Process, word: &Word, target: &str) -> bool {
+    let ifs = proc.env.get("IFS").map_or(" \t\n", String::as_str);
+    word.iter().any(|part| {
+        matches!(
+            part,
+            WordPart::Var(_)
+                | WordPart::VarOp(..)
+                | WordPart::DollarParen(_)
+                | WordPart::Backtick(_)
+        )
+    }) && target.chars().any(|c| ifs.contains(c))
 }
 
 /// Whether `redirects` replace stdin, other than `0<&0`.
@@ -3350,6 +3942,7 @@ async fn run_pipeline(
     capture: bool,
 ) -> (i32, String) {
     shell_proc.deadline_stop = false;
+    let skip_function = std::mem::take(&mut shell_proc.skip_function);
     let len = pipeline.len();
     let mut tasks = ForegroundTasks::new(os.as_ref(), shell_proc);
 
@@ -3440,6 +4033,20 @@ async fn run_pipeline(
         return (shell_proc.last_subst_status.unwrap_or(0), String::new());
     }
 
+    // In a pipeline, a `command NAME` stage runs NAME as an ordinary stage that skips
+    // functions, so it streams and is checked with the other stages.
+    let mut skip_functions = vec![skip_function; len];
+    if len > 1 {
+        for (words, skip) in expanded_args.iter_mut().zip(&mut skip_functions) {
+            while words.len() > 1 && words[0] == "command" && !words[1].starts_with('-') {
+                words.remove(0);
+                *skip = true;
+            }
+        }
+    }
+    // Other builtins `execute_pipeline_checked` runs, in a pipeline stage.
+    let in_executor = |name: &str| len > 1 && runs_in_executor(name);
+
     // Resolve executables: for each stage, if the command is not a builtin,
     // function, or registered command, try to resolve it as an executable file.
     for i in 0..len {
@@ -3448,7 +4055,8 @@ async fn run_pipeline(
         }
         let cmd = &expanded_args[i][0];
         if builtins::lookup(cmd).is_some()
-            || shell_proc.get_function(cmd).is_some()
+            || in_executor(cmd)
+            || (!skip_functions[i] && shell_proc.get_function(cmd).is_some())
             || commands::lookup(cmd).is_some()
             || command_fallback::serves(os.as_ref(), cmd)
         {
@@ -3483,13 +4091,15 @@ async fn run_pipeline(
 
     // Ask the kernel about each command, before any stage starts.
     let mut requests: Vec<Option<CheckedCommand>> = Vec::with_capacity(len);
-    for (cmd, words) in pipeline.iter().zip(&expanded_args) {
+    for (i, (cmd, words)) in pipeline.iter().zip(&expanded_args).enumerate() {
         let Some((mut program, mut args)) = words.split_first() else {
             requests.push(None);
             continue;
         };
-        // The commands inside the compound are checked when they run.
-        if parser::is_compound_stage_call(cmd) {
+        // The commands inside the compound, or that `eval` or `.` runs, are checked when
+        // they run.
+        let function = !skip_functions[i] && shell_proc.get_function(program).is_some();
+        if parser::is_compound_stage_call(cmd) || (in_executor(program) && !function) {
             requests.push(None);
             continue;
         }
@@ -3500,7 +4110,7 @@ async fn run_pipeline(
         {
             (program, args) = (inner, rest);
         }
-        if !runs_in_shell(shell_proc, program) {
+        if !runs_in_shell(shell_proc, program, skip_functions[i]) {
             if os.command_fallback().is_some() {
                 let request = CommandRequest::new(program, args, &shell_proc.cwd);
                 if let Err(e) = os.check_fallback(&request).await {
@@ -3527,6 +4137,15 @@ async fn run_pipeline(
         if let Some(f) = builtins::lookup(&expanded_args[0][0]) {
             let name = expanded_args[0][0].clone();
             let args: Vec<String> = expanded_args[0][1..].to_vec();
+
+            // `local` is left out, since it would save the temporary value as the one to
+            // restore when the function returns.
+            let prefix_env: &[(String, String)] = if !is_special(&name) && name != "local" {
+                &expanded_env[0]
+            } else {
+                &[]
+            };
+            shell_proc.push_prefix_scope(prefix_env, false);
 
             let mut io_proc = shell_proc.fork();
             // Inherit stdin from shell_proc if present (e.g. CompoundPipeline). A stdin
@@ -3557,6 +4176,7 @@ async fn run_pipeline(
                 shell_proc.err_msg(&format!("strands-shell: {e}"));
                 shell_proc.clear_err_tx();
                 give_stdin(shell_proc, kept_stdin);
+                shell_proc.pop_prefix_scope();
                 return (1, String::new());
             }
             // Builtin diagnostics follow the command's own stderr redirection.
@@ -3640,6 +4260,7 @@ async fn run_pipeline(
                     }),
                 )
                 .await;
+            shell_proc.pop_prefix_scope();
             if let Err(e) = &result {
                 shell_proc.err_msg(&format!("strands-shell: {name}: {e}"));
             }
@@ -3669,7 +4290,12 @@ async fn run_pipeline(
         }
 
         // Single command: check for functions
-        if let Some(func_body) = shell_proc.get_function(&expanded_args[0][0]).cloned() {
+        if let Some(func_body) = shell_proc
+            .get_function(&expanded_args[0][0])
+            .filter(|_| !skip_function)
+            .cloned()
+        {
+            shell_proc.push_prefix_scope(&expanded_env[0], true);
             let saved_args =
                 std::mem::replace(&mut shell_proc.args, expanded_args[0][1..].to_vec());
             shell_proc.push_local_scope();
@@ -3713,6 +4339,7 @@ async fn run_pipeline(
             shell_proc.depth -= 1;
             shell_proc.pop_local_scope();
             shell_proc.args = saved_args;
+            shell_proc.pop_prefix_scope();
             let func_output = if capture {
                 std::mem::take(&mut shell_proc.captured_output)
             } else {
@@ -3743,10 +4370,12 @@ async fn run_pipeline(
     let (stdin_back, mut stdin_returned) = tokio::sync::oneshot::channel();
     let mut stdin_back = (!redirects_stdin).then_some(stdin_back);
 
-    // Apply per-command env prefixes
+    // Apply per-command env prefixes, which the command sees exported. A plain set, so
+    // `RANDOM=` reaches the command as a value rather than seeding the stage.
     for (i, env) in expanded_env.iter().enumerate() {
         for (k, v) in env {
-            procs[i].set_env(k, v);
+            procs[i].set_plain_env(k, v);
+            procs[i].set_exported(k, true);
         }
     }
 
@@ -3810,8 +4439,28 @@ async fn run_pipeline(
 
         // Check for builtin, function, or script before spawning
         let builtin = builtins::lookup(&name);
-        let func_body = child.get_function(&name).cloned();
+        let func_body = child
+            .get_function(&name)
+            .filter(|_| !skip_functions[i])
+            .cloned();
         let is_script = name == "lash" || name == "sh";
+        // Unless a function has the name, `eval`, `.`, and the like run as a one-command
+        // body in the stage's subshell, with the words already expanded.
+        let is_function = func_body.is_some();
+        let func_body = if !is_function && in_executor(&name) {
+            let args = expanded_args[i]
+                .iter()
+                .map(|word| vec![parser::WordPart::SingleQuoted(word.clone())])
+                .collect();
+            let command = parser::Command {
+                env: Vec::new(),
+                args,
+                redirects: Vec::new(),
+            };
+            Some(vec![(parser::Item::Pipeline(vec![command], false), None)])
+        } else {
+            func_body
+        };
 
         if builtin.is_some() || func_body.is_some() || is_script {
             // Builtins/functions: child has pipe fds (for I/O via CURRENT_PROCESS),
@@ -3820,6 +4469,15 @@ async fn run_pipeline(
             if is_script {
                 // The child shell's argv[0], used as `$0` by `sh -c`.
                 state_proc.arg0 = name.clone();
+                // A child shell starts with only the exported variables.
+                state_proc.keep_exported_only();
+                // A child shell starts with default options, not the parent's `set` flags,
+                // and a tested context around `sh` doesn't reach the child's own `set -e`.
+                state_proc.opt_errexit = false;
+                state_proc.opt_nounset = false;
+                state_proc.opt_xtrace = false;
+                state_proc.opt_pipefail = false;
+                state_proc.errexit_ignored = 0;
             }
             let handle = tokio::task::spawn_local(CURRENT_KERNEL.scope(
                 os.clone(),
@@ -3875,9 +4533,11 @@ async fn run_pipeline(
                         };
                     }
                     if let Some(body) = func_body {
-                        state_proc.args = args;
-                        state_proc.push_local_scope();
-                        state_proc.depth += 1;
+                        if is_function {
+                            state_proc.args = args;
+                            state_proc.push_local_scope();
+                            state_proc.depth += 1;
+                        }
                         state_proc.capture = true;
                         // Transfer stdin from child (CURRENT_PROCESS) so the
                         // function body's commands can read pipeline input.
@@ -3896,7 +4556,9 @@ async fn run_pipeline(
                             Err(ControlFlow::Exit(code)) => code,
                             Err(_) => state_proc.last_exit,
                         };
-                        state_proc.pop_local_scope();
+                        if is_function {
+                            state_proc.pop_local_scope();
+                        }
                         CURRENT_PROCESS.with(|p| {
                             state_proc.transfer_fd(STDIN, &mut p.borrow_mut());
                         });
@@ -3921,7 +4583,9 @@ async fn run_pipeline(
             tasks.own(&handle);
             handles.push((i, handle));
         } else {
-            // External commands
+            // External commands see only the exported variables.
+            let mut child = child;
+            child.keep_exported_only();
             let handle = tokio::task::spawn_local(CURRENT_KERNEL.scope(
                 os.clone(),
                 run_stage(back, child, async move {

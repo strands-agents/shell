@@ -48,11 +48,35 @@ export interface ShellLimits {
   maxDepth?: number
 }
 
+/** The `access` levels of a {@link NetworkConfig}. */
+export type UrlAccess = 'deny' | 'public' | 'all'
+
+/**
+ * What `curl` may reach. `allowedUrls` are URL prefixes granted whatever
+ * `access` says; `access` decides every other URL.
+ *
+ * - `'deny'`: refuse it. With no `allowedUrls`, the shell has no network access.
+ * - `'public'` (the default): allow public addresses; refuse private, loopback,
+ *   link-local and cloud metadata addresses.
+ * - `'all'`: allow every `http://` and `https://` URL with no address checks.
+ *   It takes no `allowedUrls`, which would have no effect.
+ *
+ * Leaving `access` out keeps the level `configFile` sets, or `'public'`
+ * without one, so adding URLs in code never widens access.
+ */
+export type NetworkConfig =
+  | { access: 'deny'; allowedUrls?: readonly string[] }
+  | { access?: 'public'; allowedUrls?: readonly string[] }
+  | { access: 'all'; allowedUrls?: readonly [] }
+
 /** Options accepted by `Shell.create()`. All fields optional. */
 export interface ShellConfig {
   binds?: BindConfig[]
   credentials?: CredConfig[]
+  /** Shorthand for `network: { allowedUrls }`. Not with `network`. */
   allowedUrls?: string[]
+  /** What `curl` may reach. Default `{ access: 'public' }`. */
+  network?: NetworkConfig
   env?: Record<string, string>
   /** File-creation umask. Default 0o022. */
   umask?: number
@@ -88,6 +112,14 @@ export interface CredInfo {
   readonly fromLiteral: boolean
 }
 
+/**
+ * Network access in a {@link ShellConfigSnapshot}. It can be passed back as
+ * {@link ShellConfig.network} to build a shell with the same access.
+ */
+export type NetworkInfo =
+  | { readonly access: 'deny' | 'public'; readonly allowedUrls: readonly string[] }
+  | { readonly access: 'all'; readonly allowedUrls: readonly [] }
+
 /** Resource caps in a {@link ShellConfigSnapshot}. Every cap is present. */
 export interface LimitsInfo {
   readonly maxDepth: number
@@ -111,6 +143,7 @@ export interface ShellConfigSnapshot {
   readonly binds: readonly BindInfo[]
   readonly credentials: readonly CredInfo[]
   readonly allowedUrls: readonly string[]
+  readonly network: NetworkInfo
   readonly env: Readonly<Record<string, string>>
   readonly umask: number
   /** Per-command timeout in seconds, or `null` for no timeout. */

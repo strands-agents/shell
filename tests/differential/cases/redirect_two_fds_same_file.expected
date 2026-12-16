@@ -1,0 +1,9 @@
+status: 0
+stderr: empty
+--- stdout
+append both: o
+append both, two writes: o e
+write and append: o e
+write both: o
+write both, two writes: e
+append to existing: keep o e

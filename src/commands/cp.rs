@@ -58,13 +58,15 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
         return Err("cp: target is not a directory".into());
     }
 
-    let mut exit = 0;
+    let mut ew = None;
     for src in sources {
         let st = io::stat(os, src).await;
         if st.is_dir && !recursive {
-            let mut ew = io::stderr()?;
+            if ew.is_none() {
+                ew = Some(io::stderr()?);
+            }
+            let ew = ew.as_mut().expect("stderr was just taken");
             wprintln!(ew, "cp: -r not specified; omitting directory '{}'", src)?;
-            exit = 1;
             continue;
         }
         let target = if dest_is_dir {
@@ -73,11 +75,18 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
         } else {
             dest.clone()
         };
-        if recursive && st.is_dir {
-            copy_recursive(os, src, &target).await?;
+        let result = if recursive && st.is_dir {
+            copy_recursive(os, src, &target).await
         } else {
-            copy_file(os, src, &target).await?;
+            copy_file(os, src, &target).await
+        };
+        if let Err(e) = result {
+            if ew.is_none() {
+                ew = Some(io::stderr()?);
+            }
+            let ew = ew.as_mut().expect("stderr was just taken");
+            wprintln!(ew, "strands-shell: cp: {}", e)?;
         }
     }
-    Ok(exit)
+    Ok(i32::from(ew.is_some()))
 }

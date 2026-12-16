@@ -92,6 +92,7 @@ async fn cmd_chmod(os: &dyn Kernel, args: &[String]) -> CommandResult {
         return Err("chmod: missing file operand".into());
     }
 
+    let mut ew = None;
     for path in &files {
         let mode = if mode_str.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             u32::from_str_radix(&mode_str, 8)?
@@ -99,7 +100,13 @@ async fn cmd_chmod(os: &dyn Kernel, args: &[String]) -> CommandResult {
             let st = io::stat(os, path).await;
             parse_symbolic_mode(&mode_str, st.mode)?
         };
-        io::set_permissions(os, path, mode).await?;
+        if let Err(e) = io::set_permissions(os, path, mode).await {
+            if ew.is_none() {
+                ew = Some(io::stderr()?);
+            }
+            let ew = ew.as_mut().expect("stderr was just taken");
+            wprintln!(ew, "strands-shell: chmod: {}", e)?;
+        }
     }
-    Ok(0)
+    Ok(i32::from(ew.is_some()))
 }
