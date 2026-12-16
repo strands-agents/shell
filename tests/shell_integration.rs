@@ -778,9 +778,11 @@ fn expansion_error_in_builtin_args_does_not_skip_next_run() {
             "f() { return \"${PORT:?}\"; }; f",
             "for i in ${PORT:?}; do :; done",
             "case ${PORT:?} in *) ;; esac",
+            "case a in ${PORT:?}) ;; esac",
+            "set -u; for i in $PORT; do :; done",
             "eval 'g() { :; }' \"${PORT:?}\"",
         ] {
-            shell.run(cmd).await;
+            assert_eq!(shell.run(cmd).await.status, 2, "{cmd} should fail");
             let out = shell.run("echo ok > /tmp/f; cat /tmp/f").await;
             assert_eq!(
                 (out.stdout.as_str(), out.status),

@@ -9,4 +9,7 @@ exit failed
 return failed
 break failed
 continue failed
+for failed
+case failed
+case pattern failed
 done

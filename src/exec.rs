@@ -316,7 +316,7 @@ pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i
     proc.pending_exit = false;
     proc.refused_array = false;
     if proc.depth == 0 {
-        // An expansion error that a `for` or `case` word left behind must not skip this run.
+        // Backstop: an expansion error left set by an earlier run must not skip this one.
         proc.nounset_error = false;
     }
     let result = if proc.max_input > 0 && input.len() > proc.max_input {
@@ -2797,6 +2797,9 @@ async fn execute_for(
     body: &parser::CommandLine,
 ) -> Result<i32, ControlFlow> {
     let expanded = expand_words(os.clone(), proc, words).await;
+    if std::mem::take(&mut proc.nounset_error) {
+        return Err(ControlFlow::Exit(2));
+    }
     let mut last_exit = 0;
     for val in &expanded {
         proc.set_env(var, val);
@@ -2819,10 +2822,16 @@ async fn execute_case(
     arms: &[parser::CaseArm],
 ) -> Result<i32, ControlFlow> {
     let value = expand_word(os.clone(), proc, word).await;
+    if std::mem::take(&mut proc.nounset_error) {
+        return Err(ControlFlow::Exit(2));
+    }
     for arm in arms {
         let mut matched = false;
         for pat in &arm.patterns {
             let pattern = expand_pattern(os.clone(), proc, pat).await;
+            if std::mem::take(&mut proc.nounset_error) {
+                return Err(ControlFlow::Exit(2));
+            }
             if case_match(&pattern, &value) {
                 matched = true;
                 break;
