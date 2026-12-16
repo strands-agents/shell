@@ -1,0 +1,17 @@
+status: 0
+stderr: empty
+--- stdout
+1 _-b
+2 _-b
+3 ell
+4 HELLO
+5 hello
+6 Hello
+7 ello
+8 HEllo
+9 my_file_1_.txt
+lo|ell||||ll
+heLLO|Hello|hello|helo|heo|hellO|>hello|hello||Z|.....
+heLLo he*
+a/b/c a/b.c
+a_b

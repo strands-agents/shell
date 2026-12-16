@@ -165,6 +165,33 @@ expect!(
     "bin"
 );
 expect!(var_empty_default, "X=''; echo ${X:-empty}", "empty");
+expect!(
+    var_replace_pattern,
+    r#"x=a-b-a; echo "${x/a/_} ${x//a/_} ${x/#a/_} ${x/%a/_} ${x//-} ${x//[^b]/.}""#,
+    "_-b-a _-b-_ _-b-a a-b-_ aba ..b.."
+);
+expect!(
+    var_case_conversion,
+    r#"x=hello; y=HELLO; echo "${x^} ${x^^} ${y,} ${y,,} ${x^^[lo]}""#,
+    "Hello HELLO hELLO hello heLLO"
+);
+expect!(
+    var_substring,
+    r#"x=hello; echo "${x:1} ${x:1:3} ${x: -2} ${x:1:-1} [${x:9}]""#,
+    "ello ell lo ell []"
+);
+shell_test!(
+    var_unknown_operator_is_bad_substitution,
+    r#"x=hi; echo "${x@Z}"; echo after"#,
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert!(
+            out.stderr.contains("${x@Z}: bad substitution"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!((out.stdout.as_str(), out.status), ("", 2));
+    }
+);
 
 // ── Special variables ───────────────────────────────────────────────
 
