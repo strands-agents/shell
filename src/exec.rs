@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::future::Future;
-use std::io::Write;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -2288,7 +2287,12 @@ async fn run_capturing_status(
                     let mut sub = proc.fork();
                     if !stdin_redir.is_empty() {
                         if let Err(msg) = apply_redirects(&os, &mut sub, &stdin_redir).await {
-                            proc.err_msg(&format!("strands-shell: {msg}"));
+                            Box::pin(write_caller(
+                                proc,
+                                STDERR,
+                                format!("strands-shell: {msg}\n"),
+                            ))
+                            .await;
                             (1, String::new())
                         } else {
                             let inner_cl = vec![(*item.clone(), None)];
@@ -2593,12 +2597,13 @@ async fn execute_item(
                 }
             }
             // Apply stdin redirects to proc
-            let mut saved_stdin = Process::empty();
+            let mut aside = SetAside::new(proc);
             if !stdin_expanded.is_empty() {
-                proc.transfer_fd(STDIN, &mut saved_stdin);
-                if let Err(msg) = apply_redirects(&os, proc, &stdin_expanded).await {
-                    saved_stdin.transfer_fd(STDIN, proc);
-                    proc.err_msg(&format!("strands-shell: {msg}"));
+                aside.fd(STDIN);
+                if let Err(msg) = apply_redirects(&os, aside.proc, &stdin_expanded).await {
+                    drop(aside);
+                    let msg = format!("strands-shell: {msg}\n");
+                    Box::pin(write_caller(proc, STDERR, msg)).await;
                     return Ok(1);
                 }
             }
@@ -2608,6 +2613,7 @@ async fn execute_item(
                 // decided by the redirects in order.
                 let mut sinks = [GroupSink::Stdout, GroupSink::Stderr];
                 let mut writers = Vec::new();
+                let mut failure = None;
                 for (redir, target) in &stdout_expanded {
                     let index = match redir {
                         Redirect::Write(fd, _)
@@ -2624,14 +2630,10 @@ async fn execute_item(
                         matches!(redir, Redirect::DupWrite(STDOUT, _)) && names_file(target);
                     if let Redirect::DupWrite(_, word) = redir
                         && dup_to_file
-                        && splits(proc, word, target)
+                        && splits(aside.proc, word, target)
                     {
-                        if !stdin_expanded.is_empty() {
-                            proc.close(STDIN);
-                            saved_stdin.transfer_fd(STDIN, proc);
-                        }
-                        proc.err_msg(&format!("strands-shell: {target}: ambiguous redirect"));
-                        return Ok(1);
+                        failure = Some(format!("strands-shell: {target}: ambiguous redirect\n"));
+                        break;
                     }
                     if matches!(redir, Redirect::DupWrite(..)) && !dup_to_file {
                         sinks[index] = match target.as_str() {
@@ -2645,9 +2647,9 @@ async fn execute_item(
                         Redirect::Append(..) => OpenFlags::append(),
                         _ => OpenFlags::write(),
                     };
-                    match os.open(proc, target, flags).await {
+                    match os.open(aside.proc, target, flags).await {
                         Ok(fd) => {
-                            if let Ok(w) = proc.take_writer(fd) {
+                            if let Ok(w) = aside.proc.take_writer(fd) {
                                 sinks[index] = GroupSink::File(writers.len());
                                 if dup_to_file {
                                     sinks[1] = sinks[0];
@@ -2656,51 +2658,42 @@ async fn execute_item(
                             }
                         }
                         Err(e) => {
-                            if !stdin_expanded.is_empty() {
-                                proc.close(STDIN);
-                                saved_stdin.transfer_fd(STDIN, proc);
-                            }
-                            proc.err_msg(&format!("strands-shell: {target}: {e}"));
-                            return Ok(1);
+                            failure = Some(format!("strands-shell: {target}: {e}\n"));
+                            break;
                         }
                     }
                 }
+                if let Some(msg) = failure {
+                    drop(aside);
+                    Box::pin(write_caller(proc, STDERR, msg)).await;
+                    return Ok(1);
+                }
                 // A redirected stream is captured while the body runs, even when the caller
                 // installed a writer on it.
-                let mut outer_fds = Process::empty();
                 let unredirected = [GroupSink::Stdout, GroupSink::Stderr];
                 for ((fd, sink), default) in
                     [STDOUT, STDERR].into_iter().zip(sinks).zip(unredirected)
                 {
                     if sink != default {
-                        proc.transfer_fd(fd, &mut outer_fds);
+                        aside.fd(fd);
                     }
                 }
-                let outer_stderr = std::mem::take(&mut proc.captured_stderr);
+                aside.capture();
                 let inner_cl = vec![(*item.clone(), None)];
                 let (captured, result) =
-                    Box::pin(run_capturing_status(os.clone(), proc, &inner_cl)).await;
-                let stderr_text = std::mem::replace(&mut proc.captured_stderr, outer_stderr);
-                for fd in [STDOUT, STDERR] {
-                    if outer_fds.has_fd(fd) {
-                        proc.close(fd);
-                        outer_fds.transfer_fd(fd, proc);
-                    }
-                }
-                if !stdin_expanded.is_empty() {
-                    proc.close(STDIN);
-                    saved_stdin.transfer_fd(STDIN, proc);
-                }
-                for (sink, text) in [(sinks[0], &captured), (sinks[1], &stderr_text)] {
+                    Box::pin(run_capturing_status(os.clone(), aside.proc, &inner_cl)).await;
+                let (_, stderr_text) = aside.finish();
+                for (sink, text) in [(sinks[0], captured), (sinks[1], stderr_text)] {
                     match sink {
-                        GroupSink::Stdout => proc.write_stdout(text),
-                        GroupSink::Stderr => proc.write_stderr(text),
-                        GroupSink::File(index) => writers[index].2.push_str(text),
+                        GroupSink::Stdout => Box::pin(write_caller(proc, STDOUT, text)).await,
+                        GroupSink::Stderr => Box::pin(write_caller(proc, STDERR, text)).await,
+                        GroupSink::File(index) => writers[index].2.push_str(&text),
                     }
                 }
                 for (target, mut w, text) in writers {
                     if let Err(e) = w.write_all(text.as_bytes()).await {
-                        proc.err_msg(&format!("strands-shell: {target}: {e}"));
+                        let msg = format!("strands-shell: {target}: {e}\n");
+                        Box::pin(write_caller(proc, STDERR, msg)).await;
                         proc.last_exit = 1;
                     }
                 }
@@ -2709,11 +2702,8 @@ async fn execute_item(
                 let exit = settle_host_writes(proc, proc.last_exit).await;
                 result.map(|_| exit)
             } else {
-                let result = Box::pin(execute_item(os, proc, item)).await;
-                if !stdin_expanded.is_empty() {
-                    proc.close(STDIN);
-                    saved_stdin.transfer_fd(STDIN, proc);
-                }
+                let result = Box::pin(execute_item(os, aside.proc, item)).await;
+                drop(aside);
                 result
             }
         }
@@ -3396,42 +3386,55 @@ where
         })
         .cloned()
         .collect();
-    // Channels stand for the caller's stdout and stderr, so the redirections apply in order.
+    // The caller's writers stand for its stdout and stderr, so the redirections apply in order.
+    // Channels stand in for a stream the caller captures.
     let mut io_proc = proc.fork();
     let (out_tx, mut out_rx) = os::pipe(64);
     let (err_tx, mut err_rx) = os::pipe(64);
-    io_proc.set_channel_writer(STDOUT, out_tx);
-    io_proc.set_channel_writer(STDERR, err_tx);
+    let stand_ins = [out_tx.clone(), err_tx.clone()];
+    for (fd, tx) in [(STDOUT, out_tx), (STDERR, err_tx)] {
+        if !proc.inherit_channel_writer(fd, &mut io_proc) {
+            io_proc.set_channel_writer(fd, tx);
+        }
+    }
     if let Err(msg) = apply_redirects(&os, &mut io_proc, &redirects).await {
         drop(io_proc);
         tokio::task::yield_now().await;
-        proc.err_msg(&format!("strands-shell: {msg}"));
+        Box::pin(write_caller(
+            proc,
+            STDERR,
+            format!("strands-shell: {msg}\n"),
+        ))
+        .await;
         return None;
     }
 
-    let mut saved_stdin = Process::empty();
-    let stdin_redirected = io_proc.has_fd(STDIN);
-    if stdin_redirected {
-        proc.transfer_fd(STDIN, &mut saved_stdin);
-        io_proc.transfer_fd(STDIN, proc);
+    let mut aside = SetAside::new(proc);
+    if io_proc.has_fd(STDIN) {
+        aside.fd(STDIN);
+        io_proc.transfer_fd(STDIN, aside.proc);
     }
-    let saved_capture = std::mem::replace(&mut proc.capture, true);
-    let saved_output = std::mem::take(&mut proc.captured_output);
-    let saved_stderr = std::mem::take(&mut proc.captured_stderr);
-    let saved_err_tx = proc.take_err_tx();
+    aside.fd(STDOUT);
+    aside.fd(STDERR);
+    aside.err_tx();
+    aside.capture();
+    // A stream that ends at a writer streams there while the body runs. One that ends at a
+    // stand-in is captured, within the output limit, and passed on after the body ends.
+    for fd in [STDOUT, STDERR] {
+        let streams = io_proc
+            .channel_writer(fd)
+            .is_some_and(|tx| !stand_ins.iter().any(|stand_in| tx.same_channel(stand_in)));
+        if streams {
+            io_proc.inherit_channel_writer(fd, aside.proc);
+        }
+    }
+    drop(stand_ins);
+    if let Some(tx) = aside.proc.channel_writer(STDERR) {
+        aside.proc.set_err_tx(tx);
+    }
 
-    let mut result = body(proc).await;
-
-    let stdout = std::mem::replace(&mut proc.captured_output, saved_output);
-    let stderr = std::mem::replace(&mut proc.captured_stderr, saved_stderr);
-    proc.capture = saved_capture;
-    if let Some(tx) = saved_err_tx {
-        proc.set_err_tx(tx);
-    }
-    if stdin_redirected {
-        proc.close(STDIN);
-        saved_stdin.transfer_fd(STDIN, proc);
-    }
+    let mut result = body(&mut *aside.proc).await;
+    let (stdout, stderr) = aside.finish();
 
     for (fd, text) in [(STDOUT, &stdout), (STDERR, &stderr)] {
         if !text.is_empty()
@@ -3452,8 +3455,9 @@ where
     while let Ok(bytes) = err_rx.try_recv() {
         to_stderr.push_str(&String::from_utf8_lossy(&bytes));
     }
+    // A stream that ended at a stand-in goes to the caller's own stdout or stderr.
     if !to_stdout.is_empty() {
-        if proc.capture {
+        if proc.capture && proc.channel_writer(STDOUT).is_none() {
             let remaining = if proc.max_output > 0 {
                 proc.max_output.saturating_sub(proc.captured_output.len())
             } else {
@@ -3470,15 +3474,98 @@ where
                 proc.captured_output.push_str(&to_stdout);
             }
         } else {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(to_stdout.as_bytes());
-            let _ = out.flush();
+            Box::pin(write_caller(proc, STDOUT, to_stdout)).await;
         }
     }
-    if !to_stderr.is_empty() {
-        proc.write_stderr(&to_stderr);
-    }
+    Box::pin(write_caller(proc, STDERR, to_stderr)).await;
     Some(result)
+}
+
+/// A process's stdin, stdout, stderr, stderr channel and capture state, set aside while a
+/// redirected body runs and put back when dropped, so a cancelled body leaves none of them out.
+struct SetAside<'p> {
+    proc: &'p mut Process,
+    fds: Vec<(os::Fd, Option<TakenFd>)>,
+    err_tx: Option<Option<tokio::sync::mpsc::Sender<Bytes>>>,
+    capture: Option<(bool, String, String)>,
+}
+
+impl<'p> SetAside<'p> {
+    fn new(proc: &'p mut Process) -> Self {
+        Self {
+            proc,
+            fds: Vec::new(),
+            err_tx: None,
+            capture: None,
+        }
+    }
+
+    /// Take `fd` out of the process.
+    fn fd(&mut self, fd: os::Fd) {
+        let taken = self.proc.take_fd(fd);
+        self.fds.push((fd, taken));
+    }
+
+    /// Take the stderr channel out of the process.
+    fn err_tx(&mut self) {
+        self.err_tx = Some(self.proc.take_err_tx());
+    }
+
+    /// Capture output into empty buffers.
+    fn capture(&mut self) {
+        let capture = std::mem::replace(&mut self.proc.capture, true);
+        let output = std::mem::take(&mut self.proc.captured_output);
+        let stderr = std::mem::take(&mut self.proc.captured_stderr);
+        self.capture = Some((capture, output, stderr));
+    }
+
+    /// Put everything back, and return the stdout and stderr captured meanwhile.
+    fn finish(self) -> (String, String) {
+        let stdout = std::mem::take(&mut self.proc.captured_output);
+        let stderr = std::mem::take(&mut self.proc.captured_stderr);
+        (stdout, stderr)
+    }
+}
+
+impl Drop for SetAside<'_> {
+    fn drop(&mut self) {
+        for (fd, taken) in self.fds.drain(..).rev() {
+            self.proc.close(fd);
+            if let Some(taken) = taken {
+                self.proc.put_fd(fd, taken);
+            }
+        }
+        match self.err_tx.take() {
+            Some(Some(tx)) => self.proc.set_err_tx(tx),
+            Some(None) => self.proc.clear_err_tx(),
+            None => {}
+        }
+        if let Some((capture, output, stderr)) = self.capture.take() {
+            self.proc.capture = capture;
+            self.proc.captured_output = output;
+            self.proc.captured_stderr = stderr;
+        }
+    }
+}
+
+/// Write `text` to the caller's stdout or stderr channel, waiting for room, or, without one, as
+/// [`Process::write_stdout`] or [`Process::write_stderr`] does.
+async fn write_caller(proc: &mut Process, fd: os::Fd, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    let tx = if fd == STDERR {
+        proc.err_channel().or_else(|| proc.channel_writer(STDERR))
+    } else {
+        proc.channel_writer(STDOUT)
+    };
+    match tx {
+        Some(tx) => {
+            let _ = tx.send(Bytes::from(text)).await;
+        }
+        None if fd == STDERR => proc.write_stderr(&text),
+        None => proc.write_stdout(&text),
+    }
 }
 
 /// Print xtrace for a command about to execute.

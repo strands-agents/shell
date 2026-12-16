@@ -933,6 +933,19 @@ impl Process {
         self.err_tx.take()
     }
 
+    /// The stderr channel, when one is set.
+    pub(crate) fn err_channel(&self) -> Option<mpsc::Sender<Bytes>> {
+        self.err_tx.clone()
+    }
+
+    /// The sender of the channel writer on `fd`, if `fd` holds one.
+    pub(crate) fn channel_writer(&self, fd: Fd) -> Option<mpsc::Sender<Bytes>> {
+        match self.fds.get(&fd) {
+            Some(FdKind::ChannelWriter { tx, .. }) => Some(tx.clone()),
+            _ => None,
+        }
+    }
+
     /// Write a message to stdout (fd 1 channel if available, else real stdout).
     pub fn out_msg(&mut self, msg: &str) {
         if let Some(FdKind::ChannelWriter { tx, .. }) = self.fds.get(&STDOUT) {
@@ -1319,7 +1332,7 @@ impl FdReader {
         }
     }
 
-    /// Make a channel read fail with a timeout once `deadline` passes.
+    /// Make a channel read fail with a timeout once `deadline` passes, unless every sender is gone.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn until(mut self, deadline: Option<tokio::time::Instant>) -> Self {
         self.deadline =
@@ -1345,8 +1358,12 @@ impl AsyncRead for FdReader {
         }
         match &mut this.kind {
             FdKind::ChannelReader { rx, buf: remainder } => {
+                // A source that has sent everything it will, such as an opened file, reads to its
+                // end; the deadline stops only one that may send more, such as a pipe or
+                // `/dev/zero`.
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(deadline) = &mut this.deadline
+                if !rx.is_closed()
+                    && let Some(deadline) = &mut this.deadline
                     && deadline.as_mut().poll(cx).is_ready()
                 {
                     return Poll::Ready(Err(io::Error::new(
