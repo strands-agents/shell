@@ -178,7 +178,7 @@ fn mcp_shell_description_names_dialect_commands_and_state() {
         "{desc}"
     );
     assert!(desc.contains("State carries over between calls"), "{desc}");
-    assert!(desc.contains("metadata.exit_code"), "{desc}");
+    assert!(desc.contains("then `exit code: N`"), "{desc}");
 }
 
 // ── shell tool ──────────────────────────────────────────────────────
@@ -211,6 +211,18 @@ fn mcp_shell_result_has_the_block_count_the_description_states() {
         .find(|t| t["name"] == "shell")
         .expect("shell tool");
     let description = shell["description"].as_str().unwrap();
+    // Clients hand the model the text blocks unlabeled and drop
+    // metadata, so the description names what the model sees.
+    for unseen in ["content[", ".text", "metadata"] {
+        assert!(
+            !description.contains(unseen),
+            "the description names {unseen:?}, which the model never sees: {description:?}"
+        );
+    }
+    assert!(
+        description.contains("stdout, stderr, then `exit code: N`"),
+        "the description does not give the blocks in order: {description:?}"
+    );
     let blocks = described_block_count(description);
     for command in [
         "true",
@@ -230,17 +242,11 @@ fn mcp_shell_result_has_the_block_count_the_description_states() {
             "{command}: {content:?}"
         );
         let expected = if command.contains("exit 3") { 3 } else { 0 };
-        if description.contains("metadata.exit_code") {
-            assert_eq!(r["result"]["metadata"]["exit_code"], expected, "{command}");
-        } else if description.contains("`exit code: N`") {
-            assert_eq!(
-                content[2]["text"],
-                format!("exit code: {expected}"),
-                "{command}"
-            );
-        } else {
-            panic!("the description names no exit-code channel: {description:?}");
-        }
+        assert_eq!(
+            content[2]["text"],
+            format!("exit code: {expected}"),
+            "{command}"
+        );
     }
 }
 
@@ -255,6 +261,19 @@ fn mcp_shell_echo() {
 fn mcp_shell_exit_code() {
     let r = mcp_tool("shell", json!({"command": "false"}));
     assert_eq!(r["result"]["metadata"]["exit_code"], 1);
+    // The exit code is also in the text, for clients that drop metadata.
+    assert_eq!(r["result"]["content"][2]["text"], "exit code: 1");
+}
+
+#[test]
+fn mcp_shell_exit_code_text_on_success() {
+    let r = mcp_tool("shell", json!({"command": "echo hi"}));
+    let content = r["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3, "content: {content:?}");
+    assert_eq!(content[0]["text"], "hi\n");
+    assert_eq!(content[1]["text"], "");
+    assert_eq!(content[2]["text"], "exit code: 0");
+    assert_eq!(r["result"]["metadata"]["exit_code"], 0);
 }
 
 #[test]
@@ -315,6 +334,7 @@ fn mcp_shell_timeout() {
         "strands-shell: sleep: execution timeout exceeded\nstrands-shell: execution timeout exceeded\n"
     );
     assert_eq!(timed_out["result"]["metadata"]["exit_code"], 1);
+    assert_eq!(timed_out["result"]["content"][2]["text"], "exit code: 1");
 
     let recovered = &responses[2];
     assert_eq!(recovered["id"], 3);
