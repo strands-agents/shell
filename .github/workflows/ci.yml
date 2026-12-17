@@ -17,6 +17,9 @@ on:
         type: string
         default: ""
 
+permissions:
+  contents: read
+
 concurrency:
   # Distinct group per release ref so a release-triggered run never cancels (or
   # is cancelled by) a PR's CI. PR runs still coalesce per PR number.

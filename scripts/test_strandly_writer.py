@@ -83,20 +83,39 @@ class WriterTest(unittest.TestCase):
                 with self.subTest(repo=repo, account_id=account_id), patch.dict(os.environ, GITHUB_REPOSITORY=repo), patch.object(
                     writer.subprocess, 'run'
                 ) as secret, patch.object(writer, 'github_request') as github:
-                    secret.return_value.stdout = 'test-credential\n'
+                    secret.return_value.stdout = 'github_pat_test_fixture\n'
                     github.return_value = {'id': account_id}
                     if account_id == registered_id:
                         writer.api(repo, '/pulls', {'draft': True})
                         writer.api(repo, '/pulls/1')
                         self.assertEqual(github.call_count, 3)
-                        self.assertEqual(github.call_args_list[1].args, ('test-credential', f'/repos/{repo}/pulls', {'draft': True}, None))
+                        self.assertEqual(github.call_args_list[1].args, ('github_pat_test_fixture', f'/repos/{repo}/pulls', {'draft': True}, None))
                     else:
                         with self.assertRaisesRegex(RuntimeError, 'publishing account'):
                             writer.api(repo, '/pulls', {'draft': True})
                         self.assertEqual(github.call_count, 1)
-                    self.assertEqual(github.call_args_list[0].args, ('test-credential', '/user'))
+                    self.assertEqual(github.call_args_list[0].args, ('github_pat_test_fixture', '/user'))
                     secret.assert_called_once()
                     self.assertIn('strandly-box/github-publisher/' + repo.split('/')[1], secret.call_args.args[0])
+
+    def test_masks_the_token_before_github_receives_it_in_actions(self):
+        self.addCleanup(writer.publisher_token.cache_clear)
+        writer.publisher_token.cache_clear()
+        with (
+            patch.dict(os.environ, GITHUB_ACTIONS='true'),
+            patch.object(writer.subprocess, 'run') as secret,
+            patch('builtins.print') as mask,
+            patch.object(writer, 'github_request') as github,
+        ):
+            secret.return_value.stdout = 'github_pat_test_fixture'
+
+            def verified_user(token, path):
+                mask.assert_called_once_with('::add-mask::github_pat_test_fixture', flush=True)
+                return {'id': writer.STRANDLY_BOX_ID}
+
+            github.side_effect = verified_user
+            writer.publisher_token('strands-agents/box')
+            github.assert_called_once_with('github_pat_test_fixture', '/user')
 
     def test_unavailable_or_invalid_secret_stops_before_github(self):
         repo = 'strands-agents/box'
@@ -114,8 +133,9 @@ class WriterTest(unittest.TestCase):
             github.assert_not_called()
 
             secret.side_effect = None
-            for output in ('\n', 'bad credential\n'):
+            for output in ('\n', 'bad credential\n', 'ghp_classicFixture', 'github_pat_', 'github_pat_x.y', 'github_pat_x\ny'):
                 with self.subTest(output=output):
+                    github.reset_mock()
                     secret.return_value.stdout = output
                     with self.assertRaises(RuntimeError):
                         writer.api(repo, '/pulls', {'draft': True})
@@ -131,6 +151,10 @@ class WriterTest(unittest.TestCase):
                 writer.api('strands-agents/shell', '/pulls', {'draft': True})
             secret.assert_not_called()
             github.assert_not_called()
+
+    def test_review_gate_checks_the_registered_publisher_id(self):
+        gate = Path(__file__).resolve().parents[1] / '.github/workflows/bot-pr-review-gate.yml'
+        self.assertIn(f'const isStrandlyBox = pr.user.id === {writer.STRANDLY_BOX_ID};', gate.read_text())
 
     def test_publisher_and_both_callers_use_read_only_repository_permissions(self):
         workflows = Path(__file__).resolve().parents[1] / '.github' / 'workflows'

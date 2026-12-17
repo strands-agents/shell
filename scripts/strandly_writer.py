@@ -65,8 +65,10 @@ def publisher_token(repo):
         capture_output=True, text=True, timeout=25, check=True,
     )
     token = result.stdout.strip()
-    if not re.fullmatch(r'[!-~]+', token):
-        raise RuntimeError('Invalid Strandly-Box publishing credential')
+    if not re.fullmatch(r'github_pat_[A-Za-z0-9_]+', token):
+        raise RuntimeError('Expected a fine-grained Strandly-Box publishing token')
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        print(f'::add-mask::{token}', flush=True)
     if github_request(token, '/user').get('id') != STRANDLY_BOX_ID:
         raise RuntimeError('Expected the registered Strandly-Box publishing account')
     return token

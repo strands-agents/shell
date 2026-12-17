@@ -254,7 +254,7 @@ On GitHub, start the body of a new issue or a new conversation comment with `@St
 
 A Box maintainer can use `edit` to replace the public title and description of any open pull request in this repository, including one opened by another contributor. For example, `@Strandly-Box edit explain which test covers the fix` asks the agent to revise the description. Use `update` to change code on a branch that Strandly-Box created.
 
-Strandly-Box opens a draft pull request and returns it to draft before pushing further changes. GitHub starts checks when the draft opens and when the branch changes. Inspect the changes and mark the draft ready for review. The bot review check requires approval from one maintainer before merge.
+Strandly-Box opens a draft pull request and returns it to draft before pushing further changes. GitHub starts checks when the draft opens and when the branch changes. Inspect the changes and mark the draft ready for review. The `2 Approvers for Bots` check passes after one maintainer approves. Check its result before merging. The current `main` rules require one approving review and `CI Gate`. They do not require the additional bot check.
 
 ## Code of Conduct
 This project has adopted the [Amazon Open Source Code of Conduct](https://aws.github.io/code-of-conduct).
