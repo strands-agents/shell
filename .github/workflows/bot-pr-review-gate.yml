@@ -39,7 +39,7 @@ jobs:
             // │ maintainers approve IF it is authored by a bot/agent.          │
             // │                                                                │
             // │ A PR counts as bot/agent when ANY of these are true:           │
-            // │   1. the author account is a GitHub Bot   (user.type)          │
+            // │   1. the author is a GitHub Bot or the Strandly-Box account    │
             // │   2. the author login matches a bot/agent name pattern         │
             // │   3. the PR carries a bot/automation label                     │
             // │   4. the PR was opened via a GitHub App                        │
@@ -94,6 +94,7 @@ jobs:
 
             // --- Evaluate each signal -------------------------------------
             const isBotAccount = pr.user.type === 'Bot';
+            const isStrandlyBox = pr.user.id === 367254566;
             const nameMatches = botUsernamePatterns.some(p => p.test(author));
             const matchedLabels = (pr.labels || [])
               .map(l => l.name.toLowerCase())
@@ -114,6 +115,7 @@ jobs:
             // --- What (if anything) flagged this PR -----------------------
             const reasons = [];
             if (isBotAccount)            reasons.push('author is a GitHub Bot account');
+            if (isStrandlyBox)            reasons.push('author is the registered Strandly-Box account');
             if (nameMatches)             reasons.push(`author name "${author}" matches a bot/agent pattern`);
             if (matchedLabels.length)    reasons.push(`labelled: ${matchedLabels.join(', ')}`);
             if (viaGitHubApp)            reasons.push(`opened via GitHub App "${pr.performed_via_github_app.name}"`);

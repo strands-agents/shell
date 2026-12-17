@@ -15,6 +15,8 @@ on:
       - .github/strands/pr-risk.*
       - .github/workflows/auto-strandly-review.yml
       - scripts/test_pr_risk.cjs
+      - .github/workflows/bot-pr-review-gate.yml
+      - scripts/test_bot_pr_review_gate.cjs
   schedule:
     - cron: '12,27,42,57 * * * *'
   workflow_dispatch:
@@ -36,8 +38,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test review risk labels
-        run: node --test scripts/test_pr_risk.cjs
+      - name: Test review risk labels and bot approval requirements
+        run: node --test scripts/test_pr_risk.cjs scripts/test_bot_pr_review_gate.cjs
       - name: Test review queue collection
         run: python3 -m unittest discover -s scripts -p test_collect_review_queue.py
       - name: Test Strandly-Box writes
@@ -70,9 +72,7 @@ jobs:
       vars.STRANDLY_WRITE_ENABLED == 'true' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     permissions:
-      contents: write
-      issues: write
-      pull-requests: write
+      contents: read
       id-token: write
     uses: ./.github/workflows/strandly-writer.yml
     secrets:

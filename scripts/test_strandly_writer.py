@@ -25,28 +25,170 @@ class WriterTest(unittest.TestCase):
 
     def test_unauthorized_before_github_call_and_before_publication(self):
         for repo in writer.PREFIX:
-            request = self.request(repo)
-            for replies in [
-                [{'status': 'denied'}],
-                [{'status': 'authorized', 'request': request}, {'status': 'denied'}],
-            ]:
-                with self.subTest(repo=repo), patch.dict(
-                    os.environ, GITHUB_REPOSITORY=repo
-                ), patch.object(writer, 'broker', side_effect=replies), patch.object(
-                    writer, 'api'
-                ) as api, patch.object(
-                    writer,
-                    'prepare_record',
-                    return_value={
-                        'branch': writer.PREFIX[repo] + 'a' * 64,
-                        'commit': 'c' * 40,
-                        'title': 'A',
-                        'body': 'B',
-                    },
+            for action in ('pr', 'update', 'edit', 'comment'):
+                request = self.request(repo, action)
+                prepared = dict(request, record={
+                    'branch': writer.PREFIX[repo] + 'a' * 64,
+                    'commit': 'c' * 40,
+                    'title': 'docs: clarify setup',
+                    'body': 'Setup',
+                })
+                for replies in (
+                    [{'status': 'denied'}],
+                    [{'status': 'authorized', 'request': prepared}, {'status': 'denied'}],
                 ):
-                    with self.assertRaises(PermissionError):
-                        writer.publish(request)
-                    api.assert_not_called()
+                    with (
+                        self.subTest(repo=repo, action=action, checks=len(replies)),
+                        patch.dict(os.environ, GITHUB_REPOSITORY=repo),
+                        patch.object(writer, 'broker', side_effect=replies),
+                        patch.object(writer, 'api') as api,
+                    ):
+                        with self.assertRaises(PermissionError):
+                            writer.publish(request)
+                        api.assert_not_called()
+
+    def test_authorization_revoked_during_generation_prevents_git_writes(self):
+        for repo in writer.PREFIX:
+            request = self.request(repo)
+            head = 'b' * 40
+            plan = {'title': 'docs: clarify setup', 'body': 'Setup', 'files': {'a': 'b'}}
+            replies = [{'status': 'authorized', 'request': request}, {'status': 'denied'}]
+
+            def github_read(_, path, payload=None, method=None):
+                self.assertIsNone(payload, f'Unexpected mutation at {path}')
+                self.assertIn(method, (None, 'GET'))
+                return {
+                    '/git/ref/heads/main': {'object': {'sha': head}},
+                    '/git/commits/' + head: {'tree': {'sha': head}},
+                    '/git/trees/' + head + '?recursive=1': {'truncated': False, 'tree': []},
+                }[path]
+
+            with (
+                self.subTest(repo=repo),
+                patch.dict(os.environ, GITHUB_REPOSITORY=repo),
+                patch.object(writer, 'generate', return_value=plan) as generate,
+                patch.object(writer, 'api', side_effect=github_read),
+                patch.object(writer, 'broker', side_effect=replies),
+            ):
+                with self.assertRaises(PermissionError):
+                    writer.publish(request)
+                generate.assert_called_once()
+
+    def test_checks_publisher_identity_before_writing_and_caches_only_the_bot_token(self):
+        registered_id = 367254566
+        for repo in writer.PREFIX:
+            for account_id in (12, 41898282, registered_id):
+                writer.publisher_token.cache_clear()
+                self.addCleanup(writer.publisher_token.cache_clear)
+                with self.subTest(repo=repo, account_id=account_id), patch.dict(os.environ, GITHUB_REPOSITORY=repo), patch.object(
+                    writer.subprocess, 'run'
+                ) as secret, patch.object(writer, 'github_request') as github:
+                    secret.return_value.stdout = 'github_pat_test_fixture\n'
+                    github.return_value = {'id': account_id}
+                    if account_id == registered_id:
+                        writer.api(repo, '/pulls', {'draft': True})
+                        writer.api(repo, '/pulls/1')
+                        self.assertEqual(github.call_count, 3)
+                        self.assertEqual(github.call_args_list[1].args, ('github_pat_test_fixture', f'/repos/{repo}/pulls', {'draft': True}, None))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'publishing account'):
+                            writer.api(repo, '/pulls', {'draft': True})
+                        self.assertEqual(github.call_count, 1)
+                    self.assertEqual(github.call_args_list[0].args, ('github_pat_test_fixture', '/user'))
+                    secret.assert_called_once()
+                    self.assertIn('strandly-box/github-publisher/' + repo.split('/')[1], secret.call_args.args[0])
+
+    def test_masks_the_token_before_github_receives_it_in_actions(self):
+        self.addCleanup(writer.publisher_token.cache_clear)
+        writer.publisher_token.cache_clear()
+        with (
+            patch.dict(os.environ, GITHUB_ACTIONS='true'),
+            patch.object(writer.subprocess, 'run') as secret,
+            patch('builtins.print') as mask,
+            patch.object(writer, 'github_request') as github,
+        ):
+            secret.return_value.stdout = 'github_pat_test_fixture'
+
+            def verified_user(token, path):
+                mask.assert_called_once_with('::add-mask::github_pat_test_fixture', flush=True)
+                return {'id': writer.STRANDLY_BOX_ID}
+
+            github.side_effect = verified_user
+            writer.publisher_token('strands-agents/box')
+            github.assert_called_once_with('github_pat_test_fixture', '/user')
+
+    def test_unavailable_or_invalid_secret_stops_before_github(self):
+        repo = 'strands-agents/box'
+        writer.publisher_token.cache_clear()
+        self.addCleanup(writer.publisher_token.cache_clear)
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY=repo, GITHUB_TOKEN='ambient-token'),
+            patch.object(writer.subprocess, 'run') as secret,
+            patch.object(writer, 'github_request') as github,
+        ):
+            secret.side_effect = writer.subprocess.CalledProcessError(1, 'aws')
+            with self.assertRaises(writer.subprocess.CalledProcessError):
+                writer.api(repo, '/pulls', {'draft': True})
+            self.assertIs(secret.call_args.kwargs.get('check'), True)
+            github.assert_not_called()
+
+            secret.side_effect = None
+            for output in ('\n', 'bad credential\n', 'ghp_classicFixture', 'github_pat_', 'github_pat_x.y', 'github_pat_x\ny'):
+                with self.subTest(output=output):
+                    github.reset_mock()
+                    secret.return_value.stdout = output
+                    with self.assertRaises(RuntimeError):
+                        writer.api(repo, '/pulls', {'draft': True})
+                    github.assert_not_called()
+
+    def test_api_rejects_other_repositories_before_loading_their_credential(self):
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY='strands-agents/box'),
+            patch.object(writer, 'publisher_token') as secret,
+            patch.object(writer, 'github_request') as github,
+        ):
+            with self.assertRaises(ValueError):
+                writer.api('strands-agents/shell', '/pulls', {'draft': True})
+            secret.assert_not_called()
+            github.assert_not_called()
+
+    def test_review_gate_checks_the_registered_publisher_id(self):
+        gate = Path(__file__).resolve().parents[1] / '.github/workflows/bot-pr-review-gate.yml'
+        self.assertIn(f'const isStrandlyBox = pr.user.id === {writer.STRANDLY_BOX_ID};', gate.read_text())
+
+    def test_publisher_and_both_callers_use_read_only_repository_permissions(self):
+        workflows = Path(__file__).resolve().parents[1] / '.github' / 'workflows'
+        for filename, job in (
+            ('strandly-writer.yml', 'publish'),
+            ('review-queue.yml', 'strandly-writes'),
+            ('strandly-mentions.yml', 'strandly-writes'),
+        ):
+            with self.subTest(workflow=filename):
+                text = (workflows / filename).read_text()
+                job_body = re.search(rf'^  {job}:\n((?:    [^\n]*\n|\n)+)', text, re.MULTILINE)
+                self.assertIsNotNone(job_body, f'Missing job {job}')
+                block = re.search(r'^    permissions:\n((?:      [^\n]+\n)+)', job_body[1], re.MULTILINE)
+                self.assertIsNotNone(block, f'Missing permissions on job {job}')
+                self.assertCountEqual(
+                    [line.strip() for line in block[1].splitlines()],
+                    ['contents: read', 'id-token: write'],
+                )
+                if filename == 'strandly-writer.yml':
+                    self.assertNotIn('github.token', job_body[1])
+                    self.assertNotIn('GITHUB_TOKEN', job_body[1])
+                else:
+                    self.assertIn('uses: ./.github/workflows/strandly-writer.yml', job_body[1])
+
+    def test_receipt_replay_recognizes_old_and_new_publishers_by_id(self):
+        repo = 'strands-agents/box'
+        for account_id in (41898282, writer.STRANDLY_BOX_ID):
+            existing = [
+                {'user': {'id': 1, 'login': 'strandly-box'}, 'body': 'marker', 'html_url': 'wrong'},
+                {'user': {'id': account_id}, 'body': 'marker', 'html_url': 'original'},
+            ]
+            with self.subTest(account_id=account_id), patch.object(writer, 'api', return_value=existing) as api:
+                self.assertEqual(writer.comment(repo, 7, 'receipt', 'marker'), 'original')
+                api.assert_called_once()
 
     def test_title_types_match_the_repository_title_check(self):
         workflow = Path(__file__).resolve().parents[1] / '.github/workflows/pr-title.yml'
@@ -67,15 +209,15 @@ class WriterTest(unittest.TestCase):
         for repo in writer.PREFIX:
             for login, owner, branch, base in [
                 ('maintainer', repo, writer.PREFIX[repo] + 'a' * 64, 'main'),
-                ('github-actions[bot]', 'contributor/fork', writer.PREFIX[repo] + 'a' * 64, 'main'),
-                ('github-actions[bot]', repo, 'main', 'main'),
-                ('github-actions[bot]', repo, writer.PREFIX[repo] + 'a' * 64, 'other'),
+                ('strandly-box', 'contributor/fork', writer.PREFIX[repo] + 'a' * 64, 'main'),
+                ('strandly-box', repo, 'main', 'main'),
+                ('strandly-box', repo, writer.PREFIX[repo] + 'a' * 64, 'other'),
             ]:
                 pr = {
                     'state': 'open',
                     'base': {'ref': base},
                     'head': {'repo': {'full_name': owner}, 'ref': branch},
-                    'user': {'login': login},
+                    'user': {'id': writer.STRANDLY_BOX_ID if login == 'strandly-box' else 1},
                 }
                 with self.subTest(repo=repo, login=login, branch=branch, owner=owner), patch.object(
                     writer, 'api', return_value=pr
@@ -136,7 +278,7 @@ class WriterTest(unittest.TestCase):
                             state['prs'].append(
                                 dict(
                                     html_url=url,
-                                    user={'login': 'github-actions[bot]'},
+                                    user={'id': writer.STRANDLY_BOX_ID},
                                     head={'repo': {'full_name': repo}},
                                 )
                             )
@@ -149,7 +291,7 @@ class WriterTest(unittest.TestCase):
                             state['comments'].append(
                                 dict(
                                     body=payload['body'],
-                                    user={'login': 'github-actions[bot]'},
+                                    user={'id': writer.STRANDLY_BOX_ID},
                                     html_url='reply',
                                 )
                             )
@@ -185,8 +327,10 @@ class WriterTest(unittest.TestCase):
                         patch.object(writer, 'make_commit', return_value='c' * 40),
                     ):
                         writer.publish(r)
-                        writer.publish(r)
-                    self.assertEqual(state['results'], [url, url])
+                        for account_id in (writer.STRANDLY_BOX_ID, 41898282):
+                            state['prs'][0]['user']['id'] = account_id
+                            writer.publish(r)
+                    self.assertEqual(state['results'], [url, url, url])
                     self.assertEqual(len(state['comments']), int(source == 'github'))
                     prep.assert_called_once()
 
@@ -234,12 +378,14 @@ class WriterTest(unittest.TestCase):
 
     def test_edit_update_and_comment(self):
         for repo in writer.PREFIX:
-            for action, source in [
-                ('edit', 'github'),
-                ('edit', 'slack'),
-                ('update', 'github'),
-                ('comment', 'github'),
-                ('comment', 'slack'),
+            for action, source, account_id in [
+                ('edit', 'github', writer.STRANDLY_BOX_ID),
+                ('edit', 'github', 41898282),
+                ('edit', 'slack', 1),
+                ('update', 'github', writer.STRANDLY_BOX_ID),
+                ('update', 'github', 41898282),
+                ('comment', 'github', 1),
+                ('comment', 'slack', 1),
             ]:
                 r = self.request(repo, action, source=source)
                 branch = writer.PREFIX[repo] + 'a' * 64
@@ -252,7 +398,7 @@ class WriterTest(unittest.TestCase):
                     'state': 'open',
                     'base': {'ref': 'main'},
                     'head': {'repo': {'full_name': repo}, 'ref': branch, 'sha': old},
-                    'user': {'login': 'github-actions[bot]'},
+                    'user': {'id': account_id},
                     'html_url': url,
                 }
                 human_pr = action == 'edit' and source == 'slack'
@@ -303,7 +449,7 @@ class WriterTest(unittest.TestCase):
                     'body': 'Verified answer',
                     'files': {'a': 'b'} if action == 'update' else {},
                 }
-                with self.subTest(repo=repo, action=action, source=source), patch.dict(
+                with self.subTest(repo=repo, action=action, source=source, account_id=account_id), patch.dict(
                     os.environ, GITHUB_REPOSITORY=repo
                 ), patch.object(writer, 'broker', broker), patch.object(
                     writer, 'api', api

@@ -1,6 +1,7 @@
-"""Publish authorized Strandly-Box requests using this repository's Actions token."""
+"""Publish authorized Strandly-Box requests as the team's registered GitHub account."""
 
 import argparse
+from functools import lru_cache
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -11,6 +12,10 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+# GitHub's immutable account IDs. Older requests used the Actions account.
+STRANDLY_BOX_ID = 367254566
+PUBLISHER_IDS = {STRANDLY_BOX_ID, 41898282}
 
 PREFIX = {
     'strands-agents/box': 'feature/strandly-box-',
@@ -35,22 +40,45 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def api(repo, path, payload=None, method=None):
-    if repo not in PREFIX:
-        raise ValueError('Unsupported repository')
-    url = 'https://api.github.com' + ('/graphql' if path == '/graphql' else f'/repos/{repo}{path}')
+def github_request(token, path, payload=None, method=None):
     request = Request(
-        url,
+        'https://api.github.com' + path,
         method=method,
         data=json.dumps(payload).encode() if payload is not None else None,
         headers={
-            'Authorization': 'Bearer ' + os.environ['GITHUB_TOKEN'],
+            'Authorization': 'Bearer ' + token,
             'Accept': 'application/vnd.github+json',
             'Content-Type': 'application/json',
         },
     )
     with build_opener(NoRedirect()).open(request, timeout=20) as response:
         return json.load(response)
+
+
+@lru_cache(maxsize=2)
+def publisher_token(repo):
+    # Read the credential only when an admitted request actually needs GitHub.
+    name = 'strandly-box/github-publisher/' + repo.split('/')[1]
+    result = subprocess.run(
+        ['aws', 'secretsmanager', 'get-secret-value', '--secret-id', name,
+         '--query', 'SecretString', '--output', 'text'],
+        capture_output=True, text=True, timeout=25, check=True,
+    )
+    token = result.stdout.strip()
+    if not re.fullmatch(r'github_pat_[A-Za-z0-9_]+', token):
+        raise RuntimeError('Expected a fine-grained Strandly-Box publishing token')
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        print(f'::add-mask::{token}', flush=True)
+    if github_request(token, '/user').get('id') != STRANDLY_BOX_ID:
+        raise RuntimeError('Expected the registered Strandly-Box publishing account')
+    return token
+
+
+def api(repo, path, payload=None, method=None):
+    if repo not in PREFIX or repo != os.environ['GITHUB_REPOSITORY']:
+        raise ValueError('Unsupported repository')
+    endpoint = '/graphql' if path == '/graphql' else f'/repos/{repo}{path}'
+    return github_request(publisher_token(repo), endpoint, payload, method)
 
 
 def broker(op, *, call_timeout=None, **args):
@@ -150,7 +178,7 @@ def target_pr(repo, number, own_branch=False):
     if own_branch and (
         pr['head']['repo']['full_name'] != repo
         or pr['base']['ref'] != 'main'
-        or pr['user']['login'] != 'github-actions[bot]'
+        or pr['user'].get('id') not in PUBLISHER_IDS
         or not re.fullmatch(re.escape(PREFIX[repo]) + '[0-9a-f]{64}', pr['head']['ref'])
     ):
         raise ValueError('Code updates require an open Strandly-Box branch')
@@ -163,7 +191,7 @@ def comment(repo, number, text, marker):
     while True:
         comments = api(repo, f'{path}?per_page=100&page={page}')
         for item in comments:
-            if item['user']['login'] == 'github-actions[bot]' and item['body'].endswith(marker):
+            if item['user'].get('id') in PUBLISHER_IDS and item['body'].endswith(marker):
                 return item['html_url']
         if len(comments) < 100:
             return api(repo, path, {'body': f'{text}\n\n{marker}'})['html_url']
@@ -249,7 +277,7 @@ def prepare_record(r, claim, marker, credit):
             r'^Requested by @[A-Za-z0-9_-]+ via (?:GitHub|Slack)\. Prepared by Strandly-Box\.',
             pr.get('body') or '',
         )
-        if creator and pr['user']['login'] == 'github-actions[bot]':
+        if creator and pr['user'].get('id') in PUBLISHER_IDS:
             record['body'] = creator[0] + '\n\n' + record['body']
         record['previous_body'] = pr['body'] or ''
         record['previous_title'] = pr['title']
@@ -308,7 +336,6 @@ def publish(r):
             if (pr['title'], pr['body'] or '') == (record['title'], record['body']):
                 url = pr['html_url']
             elif (pr['title'], pr['body'] or '') == (record['previous_title'], record['previous_body']):
-                # GitHub does not run pr-title.yml for a title edited with GITHUB_TOKEN.
                 if pr['title'] != record['title']:
                     validate_title(record['title'], conventional=True)
                 url = api(
@@ -330,7 +357,7 @@ def publish(r):
                 query = urlencode({'head': 'strands-agents:' + branch, 'base': 'main', 'state': 'all'})
                 matches = api(repo, '/pulls?' + query)
                 if matches and (
-                    matches[0]['user']['login'] != 'github-actions[bot]'
+                    matches[0]['user'].get('id') not in PUBLISHER_IDS
                     or matches[0]['head']['repo']['full_name'] != repo
                 ):
                     raise ValueError('Unexpected pull request owner')
