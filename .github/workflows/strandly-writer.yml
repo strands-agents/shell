@@ -25,9 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
-      contents: write
-      issues: write
-      pull-requests: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,6 +40,5 @@ jobs:
           mask-aws-account-id: true
       - name: Publish verified maintainer requests
         env:
-          GITHUB_TOKEN: ${{ github.token }}
           STRANDLY_WRITE_BROKER: ${{ secrets.broker }}
         run: python3 -I scripts/strandly_writer.py

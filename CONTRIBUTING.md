@@ -244,7 +244,7 @@ Changes to the queue workflow run a read-only preview. To preview locally with a
 
 ## Ask Strandly-Box to work on a pull request
 
-After an administrator enables Strandly-Box writes for a repository, members of the Box maintainers team can request changes there. The Factory service verifies team membership when the request arrives and again before GitHub Actions publishes the change.
+After an administrator enables Strandly-Box writes for a repository, members of the Box maintainers team can request changes there. The Factory service verifies team membership when the request arrives and again before publication. GitHub shows the team's `strandly-box` account as the author of new pull requests and comments.
 
 In Slack, use a linked maintainer account and select the **Strandly-Box** mention in the team's configured channel. For example, send `@Strandly-Box shell pr fix the broken link in the contributor guide`. The agent replies to that thread with the pull request link when the scheduled review queue processes the request.
 
@@ -254,7 +254,7 @@ On GitHub, start the body of a new issue or a new conversation comment with `@St
 
 A Box maintainer can use `edit` to replace the public title and description of any open pull request in this repository, including one opened by another contributor. For example, `@Strandly-Box edit explain which test covers the fix` asks the agent to revise the description. Use `update` to change code on a branch that Strandly-Box created.
 
-Strandly-Box opens draft pull requests and returns its pull requests to draft when it pushes further changes. Inspect the changes, select **Approve workflows to run** when GitHub offers it, and mark the pull request ready for review. This starts the repository's usual review workflows. Maintainers review and merge through the normal process. See [how GitHub starts checks for Actions-created pull requests](https://docs.github.com/en/actions/concepts/security/github_token).
+Strandly-Box opens a draft pull request and returns it to draft before pushing further changes. GitHub starts checks when the draft opens and when the branch changes. Inspect the changes and mark the draft ready for review. The bot review check requires approval from one maintainer before merge.
 
 ## Code of Conduct
 This project has adopted the [Amazon Open Source Code of Conduct](https://aws.github.io/code-of-conduct).
