@@ -4656,8 +4656,7 @@ async fn run_pipeline(
         Some(handle)
     };
 
-    // One drain per stage: draining in stage order deadlocks when a later stage fills its
-    // stderr channel while an earlier one waits on a full stdout pipe (#366).
+    // One drain per stage, so a later stage's full stderr channel can't block an earlier one (#366).
     let mut stderr_drains = Vec::with_capacity(len);
     for rx in stderr_rxs {
         let handle = tokio::spawn(async move {

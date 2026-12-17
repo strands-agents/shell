@@ -3748,14 +3748,17 @@ fn compound_pipe_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+const MANY_STDERR_LINES_IN_A_LATER_STAGE: &str =
+    "a=''; i=1; while [ $i -le 65 ]; do a=\"$a nodir/$i\"; i=$((i+1)); done
+    i=1; while [ $i -le 65 ]; do echo \"line $i\"; i=$((i+1)); done > lines
+    grep line lines | rm $a; echo \"rc=$?\"";
+
 #[test]
 fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
         let mut shell = Shell::builder().build().unwrap();
-        let script = "a=''; i=1; while [ $i -le 65 ]; do a=\"$a nodir/$i\"; i=$((i+1)); done
-            i=1; while [ $i -le 65 ]; do echo \"line $i\"; i=$((i+1)); done > lines
-            grep line lines | rm $a; echo \"rc=$?\"";
+        let script = MANY_STDERR_LINES_IN_A_LATER_STAGE;
         let out = tokio::time::timeout(std::time::Duration::from_secs(10), shell.run(script))
             .await
             .expect("pipeline hung (#366)");
@@ -3767,6 +3770,30 @@ fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang() {
             out.stderr
         );
     }));
+}
+
+#[test]
+fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang_from_cli() {
+    let dir = TestDir::new("many_stderr_lines_cli");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("-c")
+        .arg(MANY_STDERR_LINES_IN_A_LATER_STAGE)
+        .current_dir(&*dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("pipeline hung (#366)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "rc=1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).lines().count(), 65);
 }
 
 /// Runs `script` through the CLI binary and returns its stdout (#383).
