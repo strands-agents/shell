@@ -8,6 +8,12 @@ description = "A virtual shell sandbox for AI agents"
 license = "Apache-2.0"
 repository = "https://github.com/strands-agents/shell"
 homepage = "https://github.com/strands-agents/shell"
+readme = "README.md"
+keywords = ["shell", "sandbox", "agents", "ai", "vfs"]
+categories = ["command-line-utilities", "virtualization"]
+# The crates.io package carries only what the Rust build reads. The bindings'
+# packaging, tests, and repo tooling stay in the repository.
+include = ["/src/**", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
 
 [lib]
 name = "strands_shell"
@@ -38,7 +44,9 @@ base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive"], optional = true }
 lexopt = "0.3"
-strands-shell-macros = { path = "strands-shell-macros", version = "0.1.0" }
+# The macros expand to strands-shell internals, so both crates release together
+# at one version; stamp-version writes it into this exact requirement too.
+strands-shell-macros = { path = "strands-shell-macros", version = "=0.0.0" }
 regex = "1"
 similar = { version = "3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }

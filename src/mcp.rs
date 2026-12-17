@@ -124,11 +124,32 @@ fn mime_from_extension(path: &str) -> Option<&'static str> {
 
 // ── Tool definitions ────────────────────────────────────────────────
 
+/// Description of the `shell` tool: the dialect, the registered commands,
+/// and the session state that persists between calls.
+fn shell_tool_description() -> String {
+    let commands = crate::commands::names().join(", ");
+    format!(
+        "Runs a command in Strands Shell, an in-process virtual shell. \
+         The dialect is POSIX sh, not bash: there are no arrays, \
+         process substitution `<(...)`, brace expansion `{{a,b}}`, here-strings `<<<`, \
+         `(( ))`, `$'...'`, or `PIPESTATUS`; use `[ ]` or `[[ ]]`, `$(( ))`, `case`, and \
+         `set -o pipefail` instead. \
+         Commands: {commands}; also find, xargs, and lua; plus the usual sh builtins \
+         (cd, export, set, read, printf, test, ...) but no `kill` or job control. \
+         Other commands may be available; check with `command -v NAME`. \
+         State carries over between calls: working directory, environment and exported \
+         variables, shell options (`set`), functions, and aliases. \
+         Returns three text blocks, in order: stdout, stderr, then `exit code: N`. \
+         stdout and stderr are exactly what the command wrote; an empty block means that \
+         stream produced nothing."
+    )
+}
+
 fn tool_list() -> Value {
     json!({"tools": [
         {
             "name": "shell",
-            "description": "Runs a command in the strands-shell virtual shell. Returns three text blocks, in order: stdout, stderr, then `exit code: N`. stdout and stderr are exactly what the command wrote; an empty block means that stream produced nothing.",
+            "description": shell_tool_description(),
             "inputSchema": {
                 "type": "object",
                 "properties": {

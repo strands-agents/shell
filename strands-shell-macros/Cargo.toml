@@ -1,6 +1,8 @@
 [package]
 name = "strands-shell-macros"
-version = "0.1.0"
+# Placeholder — released together with strands-shell at its version, stamped at
+# build time by .github/actions/stamp-version. Do not bump this by hand.
+version = "0.0.0"
 edition = "2024"
 description = "Procedural macros for strands-shell"
 license = "Apache-2.0"
