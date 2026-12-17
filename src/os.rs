@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -318,6 +318,8 @@ pub struct Process {
     /// The generator behind `$RANDOM`, packed by [`RandomGen::pack`] so `$RANDOM` can expand
     /// through a shared reference.
     random: AtomicU64,
+    /// When `$SECONDS` was last `0`, and the value it counts up from.
+    seconds: (Instant, i64),
 }
 
 /// The generator behind `$RANDOM`, which gives bash's sequence for a given seed.
@@ -483,10 +485,12 @@ impl Process {
             }
         }
     }
-    /// Every variable in `env` is exported.
+    /// Every variable in `env` is exported. `SHLVL` is incremented and `UID`, `EUID` and
+    /// `PPID` are readonly, as in bash.
     pub fn new(cwd: PathBuf, env: HashMap<String, String>) -> Self {
         let exported = Arc::new(env.keys().cloned().collect());
-        Self {
+        let readonly_vars = ["UID", "EUID", "PPID"].map(String::from);
+        let mut proc = Self {
             pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
             cwd,
             env: Arc::new(env),
@@ -514,7 +518,7 @@ impl Process {
             next_fd: 3,
             bg_counter: 0,
             optoff: -1,
-            readonly_vars: Arc::new(std::collections::HashSet::new()),
+            readonly_vars: Arc::new(readonly_vars.into()),
             exported,
             aliases: Arc::new(HashMap::new()),
             shopts: std::collections::BTreeSet::new(),
@@ -537,7 +541,10 @@ impl Process {
             background_owner: std::sync::Weak::new(),
             in_background_job: false,
             random: AtomicU64::new(RandomGen::fresh().pack()),
-        }
+            seconds: (Instant::now(), 0),
+        };
+        proc.start_shell();
+        proc
     }
 
     /// Create a placeholder empty process (used for temporary swaps).
@@ -593,6 +600,7 @@ impl Process {
             background_owner: std::sync::Weak::new(),
             in_background_job: false,
             random: AtomicU64::new(RandomGen::fresh().pack()),
+            seconds: (Instant::now(), 0),
         }
     }
 
@@ -710,6 +718,7 @@ impl Process {
             in_background_job: self.in_background_job,
             // A subshell draws its own values, as in bash, rather than repeating its parent's.
             random: AtomicU64::new(RandomGen::fresh().pack()),
+            seconds: self.seconds,
         }
     }
 
@@ -1001,6 +1010,10 @@ impl Process {
             self.seed_random(&value.into());
             return true;
         }
+        if key == "SECONDS" {
+            self.seconds = (Instant::now(), value.into().trim().parse().unwrap_or(0));
+            return true;
+        }
         Arc::make_mut(&mut self.env).insert(key, value.into());
         true
     }
@@ -1022,6 +1035,23 @@ impl Process {
         let value = random.next();
         self.random.store(random.pack(), Ordering::Relaxed);
         value
+    }
+
+    /// Count one more level in the exported `SHLVL` and restart `$SECONDS`, as a new shell does.
+    pub(crate) fn start_shell(&mut self) {
+        let level = self
+            .env
+            .get("SHLVL")
+            .and_then(|v| v.trim().parse::<i64>().ok());
+        Arc::make_mut(&mut self.env).insert("SHLVL".into(), (level.unwrap_or(0) + 1).to_string());
+        Arc::make_mut(&mut self.exported).insert("SHLVL".into());
+        self.seconds = (Instant::now(), 0);
+    }
+
+    /// The value of `$SECONDS`: whole seconds since the shell started or it was assigned.
+    pub(crate) fn seconds(&self) -> i64 {
+        let (since, base) = self.seconds;
+        base + since.elapsed().as_secs() as i64
     }
 
     /// Seed `$RANDOM` from an assigned value, where anything but an integer seeds 0.

@@ -1434,6 +1434,9 @@ fn resolve_var(proc: &Process, name: &str) -> Option<String> {
         "!" => proc.last_bg_pid.map(|p| p.to_string()),
         "#" => Some(proc.args.len().to_string()),
         "RANDOM" => Some(proc.next_random().to_string()),
+        "SECONDS" => Some(proc.seconds().to_string()),
+        "UID" | "EUID" => Some(crate::vfs::LASH_UID.to_string()),
+        "PPID" => Some("0".into()),
         "-" => {
             let mut flags = String::new();
             if proc.opt_errexit {
@@ -1480,7 +1483,8 @@ fn check_nounset(proc: &mut Process, name: &str) -> bool {
     }
     // Special variables never trigger nounset
     match name {
-        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" | "RANDOM" => return false,
+        "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*" | "RANDOM" | "SECONDS" | "UID" | "EUID"
+        | "PPID" => return false,
         n if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => return false,
         _ => {}
     }
@@ -4471,6 +4475,7 @@ async fn run_pipeline(
                 state_proc.arg0 = name.clone();
                 // A child shell starts with only the exported variables.
                 state_proc.keep_exported_only();
+                state_proc.start_shell();
                 // A child shell starts with default options, not the parent's `set` flags,
                 // and a tested context around `sh` doesn't reach the child's own `set -e`.
                 state_proc.opt_errexit = false;
