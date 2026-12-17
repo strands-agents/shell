@@ -837,6 +837,55 @@ fn random_in_subshell_differs_from_parent() {
     }));
 }
 
+expect!(
+    uid_euid_ppid_seconds_and_shlvl_expand,
+    r#"echo "[$UID][$EUID][$PPID][$SECONDS][$SHLVL]""#,
+    "[1000][1000][0][0][1]"
+);
+expect!(
+    uid_compares_as_a_number,
+    r#"[ "$UID" -eq 1000 ] && [ "$EUID" -gt 0 ] && echo user"#,
+    "user"
+);
+expect!(
+    seconds_loop_reads_a_number,
+    r#"i=0; while [ "$SECONDS" -lt 1 ]; do i=$((i+1)); [ $i -ge 3 ] && break; done; echo "i=$i""#,
+    "i=3"
+);
+expect!(
+    seconds_counts_from_an_assigned_value,
+    "SECONDS=100; echo $SECONDS; (echo $SECONDS); sh -c 'echo $SECONDS'",
+    "100\n100\n0"
+);
+expect!(
+    shlvl_is_exported_and_counts_child_shells,
+    "env | grep SHLVL; sh -c 'echo $SHLVL'; (echo $SHLVL)",
+    "SHLVL=1\n2\n1"
+);
+expect!(
+    special_vars_pass_set_u,
+    "set -u; echo $UID $EUID $PPID $SECONDS",
+    "1000 1000 0 0"
+);
+
+#[test]
+fn uid_euid_and_ppid_are_readonly() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("UID=0; EUID=0; PPID=5; echo $UID $EUID $PPID")
+            .await;
+        assert_eq!(out.stdout, "1000 1000 0\n");
+        assert_eq!(
+            out.stderr.matches("readonly variable").count(),
+            3,
+            "{}",
+            out.stderr
+        );
+    }));
+}
+
 #[test]
 fn cd_persists_across_runs() {
     let (rt, local) = rt();
