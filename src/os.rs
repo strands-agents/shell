@@ -320,6 +320,8 @@ pub struct Process {
     random: AtomicU64,
     /// When `$SECONDS` was last `0`, and the value it counts up from.
     seconds: (Instant, i64),
+    /// The `seconds` clock a `local SECONDS` replaced, with the depth of its local scope.
+    local_seconds: Vec<(usize, (Instant, i64))>,
 }
 
 /// The generator behind `$RANDOM`, which gives bash's sequence for a given seed.
@@ -542,6 +544,7 @@ impl Process {
             in_background_job: false,
             random: AtomicU64::new(RandomGen::fresh().pack()),
             seconds: (Instant::now(), 0),
+            local_seconds: Vec::new(),
         };
         proc.start_shell();
         proc
@@ -601,6 +604,7 @@ impl Process {
             in_background_job: false,
             random: AtomicU64::new(RandomGen::fresh().pack()),
             seconds: (Instant::now(), 0),
+            local_seconds: Vec::new(),
         }
     }
 
@@ -719,6 +723,7 @@ impl Process {
             // A subshell draws its own values, as in bash, rather than repeating its parent's.
             random: AtomicU64::new(RandomGen::fresh().pack()),
             seconds: self.seconds,
+            local_seconds: Vec::new(),
         }
     }
 
@@ -1051,7 +1056,7 @@ impl Process {
     /// The value of `$SECONDS`: whole seconds since the shell started or it was assigned.
     pub(crate) fn seconds(&self) -> i64 {
         let (since, base) = self.seconds;
-        base + since.elapsed().as_secs() as i64
+        base.wrapping_add(since.elapsed().as_secs() as i64)
     }
 
     /// Seed `$RANDOM` from an assigned value, where anything but an integer seeds 0.
@@ -1220,12 +1225,18 @@ impl Process {
                 }
                 self.set_exported(&name, exported);
             }
+            if self.local_seconds.last().map(|(depth, _)| *depth)
+                == Some(self.local_scopes.len() + 1)
+            {
+                self.seconds = self.local_seconds.pop().unwrap().1;
+            }
         }
     }
 
     /// Declare a variable as local: save its current value in the top scope,
     /// then set the new value. If already saved in this scope, just set.
     pub fn set_local(&mut self, name: &str, value: &str) {
+        self.save_local_seconds(name);
         if let Some(scope) = self.local_scopes.last_mut() {
             scope
                 .entry(name.to_string())
@@ -1236,10 +1247,20 @@ impl Process {
 
     /// Declare a variable as local without assigning (preserve or set empty).
     pub fn declare_local(&mut self, name: &str) {
+        self.save_local_seconds(name);
         if let Some(scope) = self.local_scopes.last_mut() {
             scope
                 .entry(name.to_string())
                 .or_insert_with(|| (self.env.get(name).cloned(), self.exported.contains(name)));
+        }
+    }
+
+    /// Save the `$SECONDS` clock the first time `name` is `SECONDS` in the top local scope.
+    fn save_local_seconds(&mut self, name: &str) {
+        let depth = self.local_scopes.len();
+        let saved = self.local_seconds.last().is_some_and(|(d, _)| *d == depth);
+        if name == "SECONDS" && depth > 0 && !saved {
+            self.local_seconds.push((depth, self.seconds));
         }
     }
 }

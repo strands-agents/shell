@@ -782,9 +782,14 @@ expect!(
     "100\n100\n0"
 );
 expect!(
+    local_seconds_restores_the_callers_count,
+    "SECONDS=7; f() { local SECONDS=50; echo $SECONDS; }; f; echo $SECONDS",
+    "50\n7"
+);
+expect!(
     shlvl_is_exported_and_counts_child_shells,
-    "env | grep SHLVL; sh -c 'echo $SHLVL'; (echo $SHLVL)",
-    "SHLVL=1\n2\n1"
+    "env | grep SHLVL; sh -c 'echo $SHLVL'; (echo $SHLVL); SHLVL=abc sh -c 'echo $SHLVL'",
+    "SHLVL=1\n2\n1\n1"
 );
 expect!(
     special_vars_pass_set_u,
