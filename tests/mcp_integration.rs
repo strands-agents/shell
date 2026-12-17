@@ -178,7 +178,7 @@ fn mcp_shell_description_names_dialect_commands_and_state() {
         "{desc}"
     );
     assert!(desc.contains("State carries over between calls"), "{desc}");
-    assert!(desc.contains("metadata.exit_code"), "{desc}");
+    assert!(desc.contains("then `exit code: N`"), "{desc}");
 }
 
 // ── shell tool ──────────────────────────────────────────────────────
