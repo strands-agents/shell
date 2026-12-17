@@ -3748,6 +3748,27 @@ fn compound_pipe_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+#[test]
+fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let script = "a=''; i=1; while [ $i -le 65 ]; do a=\"$a nodir/$i\"; i=$((i+1)); done
+            i=1; while [ $i -le 65 ]; do echo \"line $i\"; i=$((i+1)); done > lines
+            grep line lines | rm $a; echo \"rc=$?\"";
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), shell.run(script))
+            .await
+            .expect("pipeline hung (#366)");
+        assert_eq!(out.stdout, "rc=1\n");
+        assert_eq!(out.stderr.lines().count(), 65, "stderr: {:?}", out.stderr);
+        assert!(
+            out.stderr.starts_with("rm: nodir/1:"),
+            "stderr: {:?}",
+            out.stderr
+        );
+    }));
+}
+
 /// Runs `script` through the CLI binary and returns its stdout (#383).
 fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
     let dir = TestDir::new(name);
