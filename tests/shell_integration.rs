@@ -13718,6 +13718,13 @@ expect!(
     "3 /tmp/wcb"
 );
 expect!(wc_stdin_lines_v2, "printf 'a\\nb\\n' | wc -l", "2");
+expect_output!(
+    wc_prints_a_single_count_of_a_single_input_unpadded,
+    "printf 'a\\nb\\n' > f; n=$(wc -l < f); echo \"[$n]\" $((n+1)); wc -c f",
+    "[2] 3\n4 f\n",
+    "",
+    0
+);
 expect!(
     wc_multiple_files,
     "echo a > /tmp/wm1 && echo bb > /tmp/wm2 && wc -c /tmp/wm1 /tmp/wm2 | tail -n 1",
