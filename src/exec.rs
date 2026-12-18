@@ -1564,10 +1564,70 @@ fn expand_part<'a>(
                         let pat = expand_word(os, proc, word).await;
                         out.push_str(&trim_pattern(s, &pat, op));
                     }
-                    _ => {
-                        if let Some(v) = &val {
-                            out.push_str(v);
+                    "/" | "//" | "/#" | "/%" | "^" | "^^" | "," | ",," | ":"
+                        if matches!(name.as_str(), "@" | "*") =>
+                    {
+                        proc.err_msg(&format!(
+                            "strands-shell: ${{{name}{op}...}}: not supported for $@ and $*"
+                        ));
+                        proc.nounset_error = true;
+                    }
+                    "/" | "//" | "/#" | "/%" | "^" | "^^" | "," | ",," | ":"
+                        if check_nounset(proc, name) => {}
+                    "/" | "//" | "/#" | "/%" => {
+                        let s = val.as_deref().unwrap_or("");
+                        let pat = expand_word(os.clone(), proc, &word[..1].to_vec()).await;
+                        let with = expand_word(os, proc, &word[1..].to_vec()).await;
+                        out.push_str(&replace_pattern(s, &pat, &with, op));
+                    }
+                    "^" | "^^" | "," | ",," => {
+                        let pat = expand_word(os, proc, word).await;
+                        let all = op.len() == 2;
+                        let mut buf = [0; 4];
+                        for (i, c) in val.as_deref().unwrap_or("").chars().enumerate() {
+                            if (all || i == 0)
+                                && (pat.is_empty()
+                                    || glob_match(
+                                        pat.as_bytes(),
+                                        c.encode_utf8(&mut buf).as_bytes(),
+                                    ))
+                            {
+                                // bash maps one char to one char (towupper/towlower).
+                                // The only multi-char lowercase is İ -> i + U+0307, so take
+                                // the first; a multi-char uppercase (ß, ligatures) has no
+                                // single-char form, so keep c.
+                                if op.starts_with('^') {
+                                    let mut m = c.to_uppercase();
+                                    out.push(if m.len() == 1 { m.next().unwrap() } else { c });
+                                } else {
+                                    out.extend(c.to_lowercase().next());
+                                }
+                            } else {
+                                out.push(c);
+                            }
                         }
+                    }
+                    ":" if !word.is_empty() => {
+                        let spec = expand_word(os, proc, word).await;
+                        let s = val.as_deref().unwrap_or("");
+                        match substring(proc, s, &spec) {
+                            Some(sub) => out.push_str(&sub),
+                            None => {
+                                let length = spec.split_once(':').map_or(spec.as_str(), |(_, l)| l);
+                                proc.err_msg(&format!(
+                                    "strands-shell: {length}: substring expression < 0"
+                                ));
+                                proc.nounset_error = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        let op = if op == "bad" { "" } else { op };
+                        let rest = expand_word(os, proc, word).await;
+                        proc.err_msg(&format!(
+                            "strands-shell: ${{{name}{op}{rest}}}: bad substitution"
+                        ));
+                        proc.nounset_error = true;
                     }
                 }
             }
@@ -1662,6 +1722,83 @@ fn trim_pattern(s: &str, pat: &str, op: &str) -> String {
         }
         _ => s.to_string(),
     }
+}
+
+/// `${var/pat/with}` and its `//` (every match), `/#` (prefix) and `/%` (suffix) forms.
+fn replace_pattern(s: &str, pat: &str, with: &str, op: &str) -> String {
+    let (pat, b) = (pat.as_bytes(), s.as_bytes());
+    let matches = |from: usize, to: usize| {
+        s.is_char_boundary(from) && s.is_char_boundary(to) && glob_match(pat, &b[from..to])
+    };
+    match op {
+        "/#" => match (0..=b.len()).rev().find(|&i| matches(0, i)) {
+            Some(i) => format!("{with}{}", &s[i..]),
+            None => s.to_string(),
+        },
+        "/%" => match (0..=b.len()).find(|&i| matches(i, b.len())) {
+            Some(i) => format!("{}{with}", &s[..i]),
+            None => s.to_string(),
+        },
+        _ if pat.is_empty() => s.to_string(),
+        _ => {
+            let mut out = String::new();
+            let mut i = 0;
+            let star = pat.contains(&b'*');
+            let starts_match = [pat, b"*"].concat();
+            while i < b.len() {
+                // The longest non-empty match starting at `i`. Without a `*`, each pattern
+                // byte matches at most one char, so a match is at most 4 bytes per pattern byte.
+                let found = if star {
+                    glob_match(&starts_match, &b[i..])
+                        .then(|| (i + 1..=b.len()).rev().find(|&j| matches(i, j)))
+                        .flatten()
+                } else {
+                    let max = (i + 4 * pat.len()).min(b.len());
+                    (i + 1..=max).rev().find(|&j| matches(i, j))
+                };
+                if let Some(j) = found {
+                    out.push_str(with);
+                    i = j;
+                    if op == "/" {
+                        break;
+                    }
+                } else {
+                    let c = s[i..].chars().next().unwrap();
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            out.push_str(&s[i..]);
+            out
+        }
+    }
+}
+
+/// `${var:offset}` and `${var:offset:length}`; a negative value counts from the end.
+/// `None` when a negative length ends before the offset.
+fn substring(proc: &mut Process, s: &str, spec: &str) -> Option<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len() as i64;
+    let (offset, length) = match spec.split_once(':') {
+        Some((o, l)) => (o, Some(l)),
+        None => (spec, None),
+    };
+    let mut start = eval_arith(proc, offset);
+    if start < 0 {
+        start = start.saturating_add(n);
+    }
+    if !(0..=n).contains(&start) {
+        return Some(String::new());
+    }
+    let end = match length.map(|l| eval_arith(proc, l)) {
+        None => n,
+        Some(l) if l < 0 => n.saturating_add(l),
+        Some(l) => start.saturating_add(l).min(n),
+    };
+    if end < start {
+        return None;
+    }
+    Some(chars[start as usize..end as usize].iter().collect())
 }
 
 /// Expand a here-doc body (like double-quoted context: expand $VAR, $(cmd), `cmd`).

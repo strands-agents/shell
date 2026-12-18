@@ -165,6 +165,82 @@ expect!(
     "bin"
 );
 expect!(var_empty_default, "X=''; echo ${X:-empty}", "empty");
+expect!(
+    var_replace_pattern,
+    r#"x=a-b-a; echo "${x/a/_} ${x//a/_} ${x/#a/_} ${x/%a/_} ${x//-} ${x//[^b]/.}""#,
+    "_-b-a _-b-_ _-b-a a-b-_ aba ..b.."
+);
+expect!(
+    var_case_conversion,
+    r#"x=hello; y=HELLO; echo "${x^} ${x^^} ${y,} ${y,,} ${x^^[lo]}""#,
+    "Hello HELLO hELLO hello heLLO"
+);
+expect!(
+    var_substring,
+    r#"x=hello; echo "${x:1} ${x:1:3} ${x: -2} ${x:1:-1} [${x:9}]""#,
+    "ello ell lo ell []"
+);
+expect!(
+    var_substring_huge_length,
+    r#"x=hello; echo "${x:1:9223372036854775807}""#,
+    "ello"
+);
+expect!(
+    var_case_conversion_non_ascii,
+    r#"x=héllo; echo "${x^^}""#,
+    "HÉLLO"
+);
+expect!(
+    var_case_conversion_keeps_multi_char_mappings,
+    r#"s=straße; f=ﬁx; i=İX; echo "${s^^}" "${f^^}" "${i,,}""#,
+    "STRAßE ﬁX ix"
+);
+shell_test!(
+    var_unknown_operator_is_bad_substitution,
+    r#"x=hi; echo "${x@Z}"; echo after"#,
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert!(
+            out.stderr.contains("${x@Z}: bad substitution"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!((out.stdout.as_str(), out.status), ("", 2));
+    }
+);
+#[test]
+fn var_replace_every_match_is_linear() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let start = std::time::Instant::now();
+        let out = shell
+            .run(r#"x=$(seq 1 20000); y=${x//[0-9]/d}; echo "${#y} ${y:0:3}""#)
+            .await;
+        assert_eq!(out.stdout, "108893 d\nd\n", "{}", out.stderr);
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    }));
+}
+
+// Each of these fails the run instead of expanding to a wrong value.
+#[test]
+fn var_operator_errors_stop_the_run() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (cmd, msg) in [
+            (r#"set -- a b; echo "${@:2}""#, "not supported"),
+            (r#"x=hello; echo "${x:1:-5}""#, "substring expression < 0"),
+            (r#"set -u; echo "${u/a/b}""#, "u: parameter not set"),
+            (r#"set -u; echo "${u^^}""#, "u: parameter not set"),
+            (r#"set -u; echo "${u:1}""#, "u: parameter not set"),
+        ] {
+            let mut shell = Shell::builder().build().unwrap();
+            let out = shell.run(&format!("{cmd}; echo after")).await;
+            assert!(out.stderr.contains(msg), "{cmd}: {}", out.stderr);
+            assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{cmd}");
+        }
+    }));
+}
 
 // ── Special variables ───────────────────────────────────────────────
 

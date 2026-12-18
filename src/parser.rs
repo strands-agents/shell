@@ -15,8 +15,10 @@ pub enum WordPart {
     Var(String),
     /// `${var op word}` — parameter expansion with operator.
     /// Fields: (name, operator, word, colon_variant).
-    /// Operators: `-`, `=`, `?`, `+`, `%`, `%%`, `#` (trim), `##` (trim).
-    /// `${#var}` is represented as operator `"len"`, word empty.
+    /// Operators: `-`, `=`, `?`, `+`, `%`, `%%`, `#` (trim), `##` (trim), `^`, `^^`, `,`,
+    /// `,,` (case), `:` (substring, word is `offset[:length]`), and `/`, `//`, `/#`, `/%`
+    /// (replace, word is a `DoubleQuoted` pattern, then a `DoubleQuoted` replacement if given).
+    /// `${#var}` is operator `"len"` with an empty word; an unknown operator is `"bad"`.
     VarOp(String, String, Vec<WordPart>, bool),
     /// `` `cmd` `` — command substitution, expanded at runtime.
     Backtick(String),
@@ -547,10 +549,34 @@ fn collect_var(
                         Ok(Some(WordPart::VarOp(name, op, word, true)))
                     }
                     _ => {
-                        // bare colon — not a valid operator, treat as name
-                        Ok(Some(WordPart::Var(name)))
+                        let word = collect_brace_word(chars)?;
+                        Ok(Some(WordPart::VarOp(name, ":".into(), word, false)))
                     }
                 }
+            }
+            Some(&'/') => {
+                chars.next();
+                let mut op = "/".to_string();
+                if let Some(&ch @ ('/' | '#' | '%')) = chars.peek() {
+                    op.push(ch);
+                    chars.next();
+                }
+                let (pattern, has_replacement) = collect_brace_word_until(chars, true)?;
+                let mut word = vec![WordPart::DoubleQuoted(pattern)];
+                if has_replacement {
+                    word.push(WordPart::DoubleQuoted(collect_brace_word(chars)?));
+                }
+                Ok(Some(WordPart::VarOp(name, op, word, false)))
+            }
+            Some(&ch @ ('^' | ',')) => {
+                chars.next();
+                let mut op = ch.to_string();
+                if chars.peek() == Some(&ch) {
+                    op.push(ch);
+                    chars.next();
+                }
+                let word = collect_brace_word(chars)?;
+                Ok(Some(WordPart::VarOp(name, op, word, false)))
             }
             Some(&'-') | Some(&'=') | Some(&'?') | Some(&'+') => {
                 let op = chars.next().unwrap().to_string();
@@ -581,16 +607,21 @@ fn collect_var(
                 let word = collect_brace_word(chars)?;
                 Ok(Some(WordPart::VarOp(name, op, word, false)))
             }
+            // `${10}`: only one digit is read as the name, so keep the old behaviour here.
+            Some(ch) if ch.is_ascii_digit() && name.bytes().all(|b| b.is_ascii_digit()) => {
+                while chars.next().is_some_and(|ch| ch != '}') {}
+                Ok(Some(WordPart::Var(name)))
+            }
             _ => {
-                // No closing brace found — consume to } anyway
-                while let Some(&ch) = chars.peek() {
+                let mut rest = String::new();
+                for ch in chars.by_ref() {
                     if ch == '}' {
-                        chars.next();
                         break;
                     }
-                    chars.next();
+                    rest.push(ch);
                 }
-                Ok(Some(WordPart::Var(name)))
+                let word = vec![WordPart::Literal(rest)];
+                Ok(Some(WordPart::VarOp(name, "bad".into(), word, false)))
             }
         }
     } else {
@@ -662,11 +693,25 @@ fn collect_var_name(chars: &mut std::iter::Peekable<std::str::Chars>) -> String 
 fn collect_brace_word(
     chars: &mut std::iter::Peekable<std::str::Chars>,
 ) -> Result<Vec<WordPart>, String> {
+    collect_brace_word_until(chars, false).map(|(parts, _)| parts)
+}
+
+/// Like [`collect_brace_word`], but with `at_slash` it also stops at (and consumes) an
+/// unquoted `/`, returning whether it did.
+fn collect_brace_word_until(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+    at_slash: bool,
+) -> Result<(Vec<WordPart>, bool), String> {
     let mut parts = Vec::new();
     let mut lit = String::new();
     let mut depth = 1; // we're inside one ${
+    let mut slash = false;
     while let Some(&ch) = chars.peek() {
-        if ch == '}' {
+        if at_slash && ch == '/' {
+            chars.next();
+            slash = true;
+            break;
+        } else if ch == '}' {
             depth -= 1;
             if depth == 0 {
                 chars.next();
@@ -736,7 +781,7 @@ fn collect_brace_word(
     if !lit.is_empty() {
         parts.push(WordPart::Literal(lit));
     }
-    Ok(parts)
+    Ok((parts, slash))
 }
 
 /// Collect a $(...) command substitution. Assumes the opening `(` has been consumed.
