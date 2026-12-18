@@ -7339,6 +7339,11 @@ expect!(
     "a\nc"
 );
 expect!(
+    cut_passes_through_line_without_delimiter,
+    "printf 'a:b:c\\nxyz\\n' | cut -d: -f2",
+    "b\nxyz"
+);
+expect!(
     cut_file_input,
     "echo 'a:b:c' > /tmp/cut_in; cut -d: -f2 /tmp/cut_in",
     "b"
