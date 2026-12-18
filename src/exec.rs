@@ -1859,7 +1859,7 @@ async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> S
     let (output, result) = run_capturing_status(os, &mut sub, &command_line).await;
     sub.transfer_fd(STDIN, proc);
     if !sub.captured_stderr.is_empty() {
-        proc.captured_stderr.push_str(&sub.captured_stderr);
+        proc.write_stderr(&sub.captured_stderr);
     }
     proc.last_subst_status = Some(captured_status(result, sub.last_exit));
     proc.deadline_stop |= sub.deadline_stop;

@@ -3748,6 +3748,42 @@ fn compound_pipe_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+#[test]
+fn substitution_stderr_from_cli() {
+    let dir = TestDir::new("substitution_stderr_cli");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("-c")
+        .arg(
+            "x=$(ls /nonexistent-dir); echo \"rc=$?\"; x=$(nosuchcmd); echo \"rc=$?\"; \
+             f() { echo ferr >&2; echo fout; }; x=$(f; y=$(echo inner >&2)); echo \"x=$x\"; \
+             x=$({ echo cap >&2; } 2>&1; ls /nonexistent-dir 2>/dev/null); echo \"x=$x\"",
+        )
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "rc=2\nrc=127\nx=fout\nx=cap\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ls: cannot access '/nonexistent-dir': No such file or directory\n\
+         strands-shell: nosuchcmd: command not found\nferr\ninner\n"
+    );
+    assert!(out.status.success());
+}
+
+expect_output!(
+    substitution_stderr_reaches_output,
+    "x=$(ls /nonexistent-dir); echo \"rc=$?\"; x=$(nosuchcmd); echo \"rc=$?\"; \
+     f() { echo ferr >&2; echo fout; }; x=$(f; y=$(echo inner >&2)); echo \"x=$x\"; \
+     x=$({ echo cap >&2; } 2>&1; ls /nonexistent-dir 2>/dev/null); echo \"x=$x\"",
+    "rc=2\nrc=127\nx=fout\nx=cap\n",
+    "ls: cannot access '/nonexistent-dir': No such file or directory\n\
+     strands-shell: nosuchcmd: command not found\nferr\ninner\n",
+    0
+);
+
 /// Runs `script` through the CLI binary and returns its stdout (#383).
 fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
     let dir = TestDir::new(name);
