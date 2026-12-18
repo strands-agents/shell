@@ -491,7 +491,7 @@ impl Process {
     /// `PPID` are readonly, as in bash.
     pub fn new(cwd: PathBuf, env: HashMap<String, String>) -> Self {
         let exported = Arc::new(env.keys().cloned().collect());
-        let readonly_vars = ["UID", "EUID", "PPID"].map(String::from);
+        let readonly_vars = BASH_READONLY_VARS.map(String::from);
         let mut proc = Self {
             pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
             cwd,
@@ -1264,6 +1264,9 @@ impl Process {
         }
     }
 }
+
+/// Variables the shell sets and keeps readonly, as bash does. A caller-supplied value is ignored.
+pub(crate) const BASH_READONLY_VARS: [&str; 3] = ["UID", "EUID", "PPID"];
 
 /// Read from an async reader into a String, enforcing an optional size limit.
 /// Returns Err if the limit is exceeded.

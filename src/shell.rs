@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 use crate::exec;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::mcp_client::{McpServer, NamedMcpClient};
-use crate::os::{Kernel, OpenFlags, Process, Tasks};
+use crate::os::{BASH_READONLY_VARS, Kernel, OpenFlags, Process, Tasks};
 use crate::vfs_config::{
     BindEntry, BindMode, CredEntry, CredKind, UrlAccess, VfsConfig, build_vfs, resolve_creds,
 };
@@ -483,8 +483,13 @@ impl Shell {
     /// Set an environment variable in the shell.
     ///
     /// This is equivalent to running `export KEY=VALUE` inside the shell.
+    /// `UID`, `EUID` and `PPID` are set by the shell and readonly, so a value for them is
+    /// ignored, as bash ignores inherited ones.
     pub fn set_env(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
+        if BASH_READONLY_VARS.contains(&key.as_str()) {
+            return;
+        }
         if self.proc.set_env(key.as_str(), value) {
             self.proc.set_exported(&key, true);
         }
@@ -997,6 +1002,7 @@ impl ShellBuilder {
     }
 
     /// Set an environment variable that will be available in the shell.
+    /// A value for `UID`, `EUID` or `PPID` is ignored; see [`Shell::set_env`].
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
         self
@@ -1297,6 +1303,9 @@ impl ShellBuilder {
         }
 
         for (k, v) in self.env {
+            if BASH_READONLY_VARS.contains(&k.as_str()) {
+                continue;
+            }
             proc.set_exported(&k, true);
             proc.set_env(k, v);
         }

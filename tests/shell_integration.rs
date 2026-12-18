@@ -892,6 +892,35 @@ fn uid_euid_and_ppid_are_readonly() {
 }
 
 #[test]
+fn caller_supplied_uid_euid_and_ppid_are_ignored_quietly() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .env("UID", "0")
+            .env("PPID", "42")
+            .build()
+            .unwrap();
+        shell.set_env("EUID", "0");
+        let out = shell.run("echo $UID $EUID $PPID").await;
+        assert_eq!(out.stdout, "1000 1000 0\n");
+        assert_eq!(out.stderr, "");
+    }));
+
+    let dir = TestDir::new("readonly_env_config");
+    let config = dir.join("env.toml");
+    std::fs::write(&config, "[env]\nUID = \"0\"\nEUID = \"0\"\nPPID = \"42\"\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("--config")
+        .arg(&config)
+        .arg("-c")
+        .arg("echo $UID $EUID $PPID")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1000 1000 0\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
 fn cd_persists_across_runs() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
