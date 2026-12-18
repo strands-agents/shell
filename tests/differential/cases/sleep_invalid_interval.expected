@@ -1,0 +1,8 @@
+status: 0
+stderr: non-empty
+--- stdout
+1
+1
+1
+0
+0
