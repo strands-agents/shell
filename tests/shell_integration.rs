@@ -3751,7 +3751,7 @@ fn compound_pipe_stderr_from_cli() {
 const MANY_STDERR_LINES_IN_A_LATER_STAGE: &str =
     "a=''; i=1; while [ $i -le 65 ]; do a=\"$a nodir/$i\"; i=$((i+1)); done
     i=1; while [ $i -le 65 ]; do echo \"line $i\"; i=$((i+1)); done > lines
-    grep line lines | rm $a; echo \"rc=$?\"";
+    grep line nodir/0 lines | rm $a; echo \"rc=$?\"";
 
 #[test]
 fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang() {
@@ -3763,14 +3763,22 @@ fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang() {
             .await
             .expect("pipeline hung (#366)");
         assert_eq!(out.stdout, "rc=1\n");
-        assert_eq!(out.stderr.lines().count(), 65, "stderr: {:?}", out.stderr);
-        assert!(
-            out.stderr.starts_with("rm: nodir/1:"),
-            "stderr: {:?}",
-            out.stderr
-        );
+        let expected: String = std::iter::once(
+            "grep: nodir/0: no such file or directory: /home/lash/nodir/0\n".to_string(),
+        )
+        .chain((1..=65).map(|i| format!("rm: nodir/{i}: No such file or directory\n")))
+        .collect();
+        assert_eq!(out.stderr, expected);
     }));
 }
+
+expect_output!(
+    captured_pipeline_stderr_stays_in_stage_order,
+    "f() { sleep 0.2; rm nodir/a; }; f | rm nodir/b",
+    "",
+    "rm: nodir/a: No such file or directory\nrm: nodir/b: No such file or directory\n",
+    1
+);
 
 #[test]
 fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang_from_cli() {
@@ -3793,7 +3801,7 @@ fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang_from_cli() {
     }
     let out = child.wait_with_output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "rc=1\n");
-    assert_eq!(String::from_utf8_lossy(&out.stderr).lines().count(), 65);
+    assert_eq!(String::from_utf8_lossy(&out.stderr).lines().count(), 66);
 }
 
 /// Runs `script` through the CLI binary and returns its stdout (#383).
