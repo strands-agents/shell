@@ -132,13 +132,13 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
     }
     if files.len() > 1 {
         if opt_l {
-            wprint!(w, "{:>7}", total.lines)?;
+            wprint!(w, "{:>width$}", total.lines)?;
         }
         if opt_w {
-            wprint!(w, "{:>7}", total.words)?;
+            wprint!(w, "{:>width$}", total.words)?;
         }
         if opt_c {
-            wprint!(w, "{:>7}", total.bytes)?;
+            wprint!(w, "{:>width$}", total.bytes)?;
         }
         wprintln!(w, " total")?;
     }
