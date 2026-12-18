@@ -9866,6 +9866,16 @@ fn printf_repeat() {
         assert_eq!(out.stdout, "a b c ");
     }));
 }
+expect!(
+    printf_skips_leading_double_dash_only,
+    "printf -- '%s\\n' x; printf '%s\\n' -- x",
+    "x\n--\nx"
+);
+expect!(
+    printf_double_dash_without_format_fails,
+    "printf -- 2>/dev/null || echo failed",
+    "failed"
+);
 expect!(printf_octal_value, "printf '%o' 255", "377");
 expect!(printf_empty_string, "printf '%s' ''", "");
 expect!(printf_negative, "printf '%d' -5", "-5");

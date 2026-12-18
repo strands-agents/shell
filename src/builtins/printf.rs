@@ -13,6 +13,11 @@ pub fn builtin_printf<'a>(
     args: &'a [String],
 ) -> Pin<Box<dyn Future<Output = CommandResult> + 'a>> {
     Box::pin(async move {
+        // A leading `--` ends the options and is not the format.
+        let args = match args {
+            [first, rest @ ..] if first == "--" => rest,
+            _ => args,
+        };
         if args.is_empty() {
             return Err("printf: usage: printf format [arguments]".into());
         }
