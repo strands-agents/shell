@@ -70,6 +70,12 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
         opt_c = true;
     }
 
+    // GNU wc doesn't pad a single count of a single input.
+    let width = if files.len() <= 1 && [opt_l, opt_w, opt_c].iter().filter(|&&o| o).count() == 1 {
+        1
+    } else {
+        7
+    };
     let mut w = io::stdout()?;
     let mut total = Counts {
         lines: 0,
@@ -81,13 +87,13 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
         let mut r = io::stdin()?;
         let c = count_stream(&mut r).await?;
         if opt_l {
-            wprint!(w, "{:>7}", c.lines)?;
+            wprint!(w, "{:>width$}", c.lines)?;
         }
         if opt_w {
-            wprint!(w, "{:>7}", c.words)?;
+            wprint!(w, "{:>width$}", c.words)?;
         }
         if opt_c {
-            wprint!(w, "{:>7}", c.bytes)?;
+            wprint!(w, "{:>width$}", c.bytes)?;
         }
         wprintln!(w)?;
         return Ok(0);
@@ -114,13 +120,13 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
         total.words += c.words;
         total.bytes += c.bytes;
         if opt_l {
-            wprint!(w, "{:>7}", c.lines)?;
+            wprint!(w, "{:>width$}", c.lines)?;
         }
         if opt_w {
-            wprint!(w, "{:>7}", c.words)?;
+            wprint!(w, "{:>width$}", c.words)?;
         }
         if opt_c {
-            wprint!(w, "{:>7}", c.bytes)?;
+            wprint!(w, "{:>width$}", c.bytes)?;
         }
         wprintln!(w, " {}", path)?;
     }
