@@ -3784,6 +3784,36 @@ expect_output!(
     0
 );
 
+#[test]
+fn substitution_limit_message_is_printed_once() {
+    let script = "x=$(x=$(x=$(x=$(x=$(echo hi)))))";
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().max_depth(3).build().unwrap();
+        let out = shell.run(script).await;
+        assert_eq!(
+            out.stderr.matches("recursion depth").count(),
+            1,
+            "{}",
+            out.stderr
+        );
+    }));
+
+    let dir = TestDir::new("substitution_limit_once_cli");
+    let config = dir.join("limits.toml");
+    std::fs::write(&config, "[limits]\nmax_depth = 3\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("--config")
+        .arg(&config)
+        .arg("-c")
+        .arg(script)
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("recursion depth").count(), 1, "{stderr}");
+}
+
 /// Runs `script` through the CLI binary and returns its stdout (#383).
 fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
     let dir = TestDir::new(name);

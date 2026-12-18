@@ -1831,8 +1831,6 @@ async fn expand_words(os: Arc<dyn Kernel>, proc: &mut Process, words: &[Word]) -
 /// Run a command string in a subshell and capture its stdout.
 async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> String {
     if proc.max_input > 0 && cmd.len() > proc.max_input {
-        proc.captured_stderr
-            .push_str("strands-shell: input too large\n");
         proc.err_msg("strands-shell: input too large");
         proc.last_exit = 1;
         proc.last_subst_status = Some(1);
@@ -1848,8 +1846,6 @@ async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> S
     let mut sub = proc.fork();
     sub.depth += 1;
     if let Some(msg) = sub.check_limits() {
-        proc.captured_stderr.push_str(msg);
-        proc.captured_stderr.push('\n');
         proc.err_msg(msg);
         proc.last_exit = 1;
         proc.last_subst_status = Some(1);
