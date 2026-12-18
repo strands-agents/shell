@@ -3824,6 +3824,62 @@ fn compound_pipe_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+const MANY_STDERR_LINES_IN_A_LATER_STAGE: &str =
+    "a=''; i=1; while [ $i -le 65 ]; do a=\"$a nodir/$i\"; i=$((i+1)); done
+    i=1; while [ $i -le 65 ]; do echo \"line $i\"; i=$((i+1)); done > lines
+    grep line nodir/0 lines | rm $a; echo \"rc=$?\"";
+
+#[test]
+fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let script = MANY_STDERR_LINES_IN_A_LATER_STAGE;
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), shell.run(script))
+            .await
+            .expect("pipeline hung (#366)");
+        assert_eq!(out.stdout, "rc=1\n");
+        let expected: String = std::iter::once(
+            "grep: nodir/0: no such file or directory: /home/lash/nodir/0\n".to_string(),
+        )
+        .chain((1..=65).map(|i| format!("rm: nodir/{i}: No such file or directory\n")))
+        .collect();
+        assert_eq!(out.stderr, expected);
+    }));
+}
+
+expect_output!(
+    captured_pipeline_stderr_stays_in_stage_order,
+    "f() { sleep 0.2; rm nodir/a; }; f | rm nodir/b",
+    "",
+    "rm: nodir/a: No such file or directory\nrm: nodir/b: No such file or directory\n",
+    1
+);
+
+#[test]
+fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang_from_cli() {
+    let dir = TestDir::new("many_stderr_lines_cli");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("-c")
+        .arg(MANY_STDERR_LINES_IN_A_LATER_STAGE)
+        .current_dir(&*dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("pipeline hung (#366)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "rc=1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).lines().count(), 66);
+}
+
 /// Runs `script` through the CLI binary and returns its stdout (#383).
 fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
     let dir = TestDir::new(name);
