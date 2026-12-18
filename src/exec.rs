@@ -1037,14 +1037,14 @@ impl<'a> ArithParser<'a> {
                     '*' => self.var_val(&name) * rhs,
                     '/' => {
                         if rhs != 0 {
-                            self.var_val(&name) / rhs
+                            self.var_val(&name).wrapping_div(rhs)
                         } else {
                             0
                         }
                     }
                     '%' => {
                         if rhs != 0 {
-                            self.var_val(&name) % rhs
+                            self.var_val(&name).wrapping_rem(rhs)
                         } else {
                             0
                         }
@@ -1268,11 +1268,11 @@ impl<'a> ArithParser<'a> {
             } else if c == Some('/') && c1 != Some('=') {
                 self.pos += 1;
                 let r = self.exponent();
-                val = if r != 0 { val / r } else { 0 };
+                val = if r != 0 { val.wrapping_div(r) } else { 0 };
             } else if c == Some('%') && c1 != Some('=') {
                 self.pos += 1;
                 let r = self.exponent();
-                val = if r != 0 { val % r } else { 0 };
+                val = if r != 0 { val.wrapping_rem(r) } else { 0 };
             } else {
                 break;
             }
