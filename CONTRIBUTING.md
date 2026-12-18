@@ -234,7 +234,9 @@ When automatic reviews are configured, the Strands reviewer runs in GitHub Actio
 
 To opt out of automatic review for your pull requests, ask a maintainer to add your GitHub login to the repository’s `STRANDLY_AUTO_REVIEW_EXCLUDED_AUTHORS` Actions variable. The variable takes a JSON array of logins, such as `["octocat"]`. Manual review requests still work for excluded authors.
 
-Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. The publisher checks the review workflow’s log for the posted summary and the commit it reviewed. A missing or unverified rating leaves the commit unlabeled.
+Strandly uses the [reviewer instructions](.github/strands/reviewer-system-prompt.md) to write its GitHub review and the [repository risk criteria](.github/strands/pr-risk.md) to explain the risk. The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. The publisher checks the review workflow’s log for the posted summary and the commit it reviewed. A missing or unverified rating leaves the commit unlabeled.
+
+To teach Strandly how to review a component, add one Markdown file directly under [`.github/strands/review-components/`](.github/strands/review-components/). State which paths or behaviors it covers, what a user should observe, and which tests distinguish correct behavior from a regression. See the [environment guide](.github/strands/review-components/environment.md) for an example. The workflow includes every guide from its trusted `main` revision and asks Strandly to apply the relevant ones. A proposed guide takes effect for reviews started after it merges.
 
 ### Human review queue
 
