@@ -2292,6 +2292,8 @@ mod url_safety_tests {
         for u in [
             "http://[::1]/",                    // loopback
             "http://[::ffff:169.254.169.254]/", // IPv4-mapped IMDS
+            "http://[::ffff:100.64.0.1]/",      // IPv4-mapped RFC 6598
+            "http://[64:ff9b::6440:1]/",        // NAT64 -> 100.64.0.1
             "http://[fe80::1]/",                // link-local
             "http://[fc00::1]/",                // ULA
             "http://[::]/",                     // unspecified
