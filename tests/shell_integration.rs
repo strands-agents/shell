@@ -3792,10 +3792,8 @@ fn substitution_limit_message_is_printed_once() {
         let mut shell = Shell::builder().max_depth(3).build().unwrap();
         let out = shell.run(script).await;
         assert_eq!(
-            out.stderr.matches("recursion depth").count(),
-            1,
-            "{}",
-            out.stderr
+            out.stderr,
+            "strands-shell: maximum recursion depth exceeded\n"
         );
     }));
 
@@ -3810,8 +3808,11 @@ fn substitution_limit_message_is_printed_once() {
         .current_dir(&*dir)
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(stderr.matches("recursion depth").count(), 1, "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "strands-shell: maximum recursion depth exceeded\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
 }
 
 /// Runs `script` through the CLI binary and returns its stdout (#383).
