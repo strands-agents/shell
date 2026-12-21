@@ -139,6 +139,17 @@
 //! | **Executor** | [`exec`] | Shell interpreter (parsing, expansion, pipelines) |
 //! | **Commands** | [`commands`], [`builtins`] | Built-in command implementations |
 
+// The `#[command]` expansion names `::strands_shell` paths, which this makes
+// resolve inside the crate as well.
+extern crate self as strands_shell;
+
+/// Items the `#[command]` expansion uses. Not a stable API.
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use inventory;
+}
+
 pub mod builtins;
 #[cfg(all(not(target_arch = "wasm32"), feature = "cli"))]
 pub mod cli;
