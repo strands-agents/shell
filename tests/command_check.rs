@@ -1179,3 +1179,40 @@ print(coroutine.resume(co))"#;
         "events: {events:?}"
     );
 }
+
+/// Like [`run_lua_with_tools`], on its own thread, so a call that never ends fails the
+/// test after `secs` instead of stopping the suite.
+#[cfg(unix)]
+fn run_lua_with_tools_within(
+    script: &'static str,
+    secs: u64,
+) -> Option<(i32, String, String, Vec<Event>)> {
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(run_lua_with_tools(&[], script));
+    });
+    received.recv_timeout(Duration::from_secs(secs)).ok()
+}
+
+#[cfg(unix)]
+#[test]
+fn call_after_a_pending_call_in_a_live_coroutine_ends() {
+    let script = r#"local t = require("tools")
+local co = coroutine.create(function() return t.echo({text = "x"}) end)
+coroutine.resume(co)
+print(t.echo({text = "y"}))
+print(coroutine.resume(co))"#;
+    let (status, out, err, events) =
+        run_lua_with_tools_within(script, 10).expect("the second tool call ended");
+    assert_eq!(status, 0, "stdout: {out} stderr: {err}");
+    assert_eq!(out, "called\ntrue\tcalled\n", "events: {events:?}");
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, Event::Finished(p, ..) | Event::Dropped(p, ..) if p == "tools"))
+        .collect();
+    assert_eq!(reports.len(), 2, "events: {events:?}");
+    assert!(
+        reports.iter().all(|e| matches!(e, Event::Finished(.., 0))),
+        "events: {events:?}"
+    );
+}

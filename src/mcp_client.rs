@@ -1,10 +1,13 @@
+use std::collections::HashMap;
 use std::io;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinHandle;
 
 /// A tool discovered from an MCP server.
 #[derive(Clone, Debug)]
@@ -16,13 +19,105 @@ pub struct McpTool {
 
 /// A running MCP server connection.
 pub struct McpClient {
-    /// Held for each request from send to reply, so one caller reads only its own reply.
-    exchange: Mutex<()>,
     stdin: Mutex<ChildStdin>,
-    stdout: Mutex<BufReader<ChildStdout>>,
+    /// Requests sent and not yet answered, filled by the task that reads the server's output.
+    pending: Arc<std::sync::Mutex<Pending>>,
+    reader: JoinHandle<()>,
     _child: Child,
     next_id: Mutex<u64>,
     pub tools: Vec<McpTool>,
+}
+
+/// The requests waiting for a reply, by id.
+#[derive(Default)]
+struct Pending {
+    waiting: HashMap<u64, oneshot::Sender<io::Result<Value>>>,
+    /// The server's output ended, so no reply will come.
+    closed: bool,
+}
+
+/// Forgets a request's id when its caller stops waiting, so a late reply is discarded.
+struct Waiting<'a> {
+    pending: &'a std::sync::Mutex<Pending>,
+    id: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.waiting.remove(&self.id);
+        }
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+fn server_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "MCP server closed")
+}
+
+/// Read the server's output and hand each reply to the request with its `id`.
+///
+/// Requests and notifications from the server, and replies to ids no caller waits for,
+/// are skipped. An error reply with a null `id`, which a server sends when it could not
+/// read a request, cannot name its request, so it ends every request then waiting.
+/// A line that is not JSON also ends every waiting request, with an error. When the
+/// output ends, every waiting and later request fails.
+async fn read_replies(stdout: ChildStdout, pending: Arc<std::sync::Mutex<Pending>>) {
+    let mut stdout = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match stdout.read_line(&mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mut pending) = pending.lock() else {
+            break;
+        };
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(msg) => msg,
+            Err(e) => {
+                for (_, waiter) in pending.waiting.drain() {
+                    let _ = waiter.send(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        e.to_string(),
+                    )));
+                }
+                continue;
+            }
+        };
+        if msg.get("method").is_some() {
+            continue;
+        }
+        match msg.get("id") {
+            Some(Value::Null) if msg.get("error").is_some() => {
+                for (_, waiter) in pending.waiting.drain() {
+                    let _ = waiter.send(Ok(msg.clone()));
+                }
+            }
+            Some(id) => {
+                if let Some(waiter) = id.as_u64().and_then(|id| pending.waiting.remove(&id)) {
+                    let _ = waiter.send(Ok(msg));
+                }
+            }
+            None => {}
+        }
+    }
+    if let Ok(mut pending) = pending.lock() {
+        pending.closed = true;
+        for (_, waiter) in pending.waiting.drain() {
+            let _ = waiter.send(Err(server_closed()));
+        }
+    }
 }
 
 impl McpClient {
@@ -69,10 +164,12 @@ impl McpClient {
             .take()
             .ok_or_else(|| io::Error::other("no stdout"))?;
 
+        let pending = Arc::new(std::sync::Mutex::new(Pending::default()));
+        let reader = tokio::spawn(read_replies(stdout, pending.clone()));
         let mut client = Self {
-            exchange: Mutex::new(()),
             stdin: Mutex::new(stdin),
-            stdout: Mutex::new(BufReader::new(stdout)),
+            pending,
+            reader,
             _child: child,
             next_id: Mutex::new(1),
             tools: Vec::new(),
@@ -130,46 +227,26 @@ impl McpClient {
         stdin.flush().await
     }
 
-    /// Read messages until the reply whose `id` is the number `id`, or an error reply with a
-    /// null `id`, which a server sends when it could not read the request. Only one request
-    /// is in flight, so that error is its answer. Requests and notifications from the
-    /// server, and replies to other ids, are skipped.
-    async fn read_response(&self, id: u64) -> io::Result<Value> {
-        let mut stdout = self.stdout.lock().await;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = stdout.read_line(&mut line).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "MCP server closed",
-                ));
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let msg: Value = serde_json::from_str(trimmed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if msg.get("method").is_some() {
-                continue;
-            }
-            match msg.get("id") {
-                Some(Value::Null) if msg.get("error").is_some() => return Ok(msg),
-                Some(reply) if reply.as_u64() == Some(id) => return Ok(msg),
-                _ => {}
-            }
-        }
-    }
-
+    /// Send a request and wait for its reply. No lock is held while waiting, so other
+    /// requests to the same server go out and get their replies meanwhile.
     async fn request(&self, method: &str, params: Value) -> io::Result<Value> {
-        let _exchange = self.exchange.lock().await;
         let id = {
             let mut next = self.next_id.lock().await;
             let id = *next;
             *next += 1;
             id
+        };
+        let (reply, replied) = oneshot::channel();
+        {
+            let mut pending = self.pending.lock().map_err(|_| server_closed())?;
+            if pending.closed {
+                return Err(server_closed());
+            }
+            pending.waiting.insert(id, reply);
+        }
+        let _waiting = Waiting {
+            pending: &self.pending,
+            id,
         };
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -179,7 +256,7 @@ impl McpClient {
         }))
         .await?;
 
-        let resp = self.read_response(id).await?;
+        let resp = replied.await.map_err(|_| server_closed())??;
         if let Some(err) = resp.get("error") {
             return Err(io::Error::other(
                 err.get("message")
@@ -452,5 +529,64 @@ mod tests {
                 .expect("start must fail");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_whose_replies_depend_on_each_other_both_end() {
+        let call_reply = |id: &str, text: &str| {
+            format!(
+                r#"echo "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}""#
+            )
+        };
+        // The server answers the first call only after the second call arrives.
+        let body = format!(
+            "read l; {}; read l; read l; {}; {}; read l",
+            list_reply("2", "t"),
+            call_reply("4", "second"),
+            call_reply("3", "first"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let both = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                client.call_tool("t", json!({"n": 1})),
+                client.call_tool("t", json!({"n": 2}))
+            )
+        })
+        .await
+        .expect("both calls ended");
+        assert_eq!(both.0.unwrap()["content"][0]["text"], "first");
+        assert_eq!(both.1.unwrap()["content"][0]["text"], "second");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_does_not_hold_up_the_next() {
+        let call_reply = |id: &str, text: &str| {
+            format!(
+                r#"echo "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}""#
+            )
+        };
+        // The first call is never answered; its reply would come after the second's.
+        let body = format!(
+            "read l; {}; read l; read l; {}; {}; read l",
+            list_reply("2", "t"),
+            call_reply("4", "second"),
+            call_reply("3", "late"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let first = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.call_tool("t", json!({"n": 1})),
+        )
+        .await;
+        assert!(first.is_err(), "the first call is still waiting");
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({"n": 2})),
+        )
+        .await
+        .expect("the second call ended")
+        .unwrap();
+        assert_eq!(second["content"][0]["text"], "second");
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
     }
 }
