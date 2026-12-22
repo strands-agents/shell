@@ -477,6 +477,22 @@ fn make_read_handle(lua: &Lua, data: Vec<u8>) -> LuaResult<LuaTable> {
     Ok(ft)
 }
 
+/// An MCP tool call the kernel allowed, reported as dropped unless its status is reported.
+#[cfg(not(target_arch = "wasm32"))]
+struct CheckedToolCall {
+    kernel: Arc<dyn Kernel>,
+    request: Option<os::CommandRequest>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for CheckedToolCall {
+    fn drop(&mut self) {
+        if let Some(request) = self.request.take() {
+            self.kernel.command_dropped(&request);
+        }
+    }
+}
+
 fn setup_sandbox(
     lua: &Lua,
     kernel: Arc<dyn Kernel>,
@@ -1055,6 +1071,11 @@ fn setup_sandbox(
                             k.check_command(&request).await.map_err(|e| {
                                 LuaError::external(format!("{module_name}.{tool_name}: {e}"))
                             })?;
+                            // Lua can abandon the coroutine while the call is pending.
+                            let mut checked = CheckedToolCall {
+                                kernel: k.clone(),
+                                request: Some(request),
+                            };
                             let called = clients_ref[mod_idx]
                                 .client
                                 .call_tool(&tool_name, json_args)
@@ -1066,6 +1087,7 @@ fn setup_sandbox(
                                     .unwrap_or(false),
                                 Err(_) => true,
                             };
+                            let request = checked.request.take().expect("reported once");
                             k.command_finished(&request, i32::from(failed))
                                 .await
                                 .map_err(|e| {

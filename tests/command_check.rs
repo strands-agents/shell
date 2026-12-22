@@ -1142,7 +1142,40 @@ fn allowed_lua_tool_call_is_checked_and_reported() {
         "events: {events:?}"
     );
     assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Dropped(p, ..) if p == "tools")),
+        "events: {events:?}"
+    );
+    assert!(
         events.contains(&Event::Finished(request.0, request.1, request.2, 0)),
+        "events: {events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn abandoned_lua_tool_call_is_reported_as_dropped() {
+    let script = r#"local t = require("tools")
+local co = coroutine.create(function() return t.echo({text = "x"}) end)
+print(coroutine.resume(co))"#;
+    let (status, out, err, events) = run_lua_with_tools(&[], script);
+    assert_eq!(status, 0, "stdout: {out} stderr: {err}");
+    let request = (
+        "tools".to_string(),
+        vec!["echo".to_string(), r#"{"text":"x"}"#.to_string()],
+        PathBuf::from("/home/lash"),
+    );
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|e| match e {
+            Event::Finished(p, ..) | Event::Dropped(p, ..) => p == "tools",
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        [&Event::Dropped(request.0, request.1, request.2)],
         "events: {events:?}"
     );
 }

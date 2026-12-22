@@ -1656,11 +1656,13 @@ pub trait Kernel: Send + Sync {
     /// `source`, traps, `find -exec`, `xargs`, and Lua run come here too, but
     /// `eval`, `source`, `.`, `exec`, `command`, `exit`, `return`, `break`,
     /// and `continue` themselves do not.
-    /// A Lua call to a tool of an `[[mcp]]` server comes here as the program
-    /// named by the server's Lua module, with the tool name and the
-    /// arguments as JSON for args. An `Err` makes that Lua call fail without
-    /// reaching the server, and Shell reports the call's result to
-    /// [`Kernel::command_finished`] as status 0, or 1 for an error.
+    /// A Lua call to a tool of an `[[mcp]]` server comes here as a command
+    /// named after the server's Lua module, with the tool name and the
+    /// arguments as JSON for args, so a rule for a command of that name also
+    /// decides the server's tools. An `Err` makes that Lua call fail without
+    /// reaching the server. Shell reports the call's result to
+    /// [`Kernel::command_finished`] as status 0, or 1 for an error, or to
+    /// [`Kernel::command_dropped`] if Lua abandons the call.
     /// Commands for [`Kernel::command_fallback`] go to
     /// [`Kernel::check_fallback`] instead. An `Err` stops the pipeline: Shell
     /// writes the error to stderr and returns 126. The default allows every
