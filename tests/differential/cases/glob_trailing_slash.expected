@@ -1,0 +1,11 @@
+status: 0
+stderr: empty
+--- stdout
+a/ d/ e/ ld/
+d/
+a/x/ a/y/
+f*/
+dir: a/
+dir: d/
+dir: e/
+dir: ld/
