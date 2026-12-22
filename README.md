@@ -263,6 +263,8 @@ command = "/path/to/mcp-server"
 args = ["--stdio"]
 ```
 
+Put a secret in a `[[cred]]` entry rather than in a header given to `curl -H`. Shell attaches a `[[cred]]` credential only to the first request and never on a redirect, while other headers given with `-H`, such as `X-Api-Key`, follow redirects as in curl (`Authorization`, `Cookie` and `Proxy-Authorization` stay on the first origin).
+
 For `[[cred]]` entries with `kind = "query"`, set `param` to the parameter name.
 Supply the original key in `api_key` or in the environment variable named by
 `api_key_env`. Shell URL-encodes the name and value when it builds the request.

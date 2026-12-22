@@ -693,6 +693,35 @@ fn curl_follow_drops_typed_login_headers_when_a_redirect_leaves_the_origin() {
     }));
 }
 
+/// Pins that a custom header typed with `-H`, such as `X-Api-Key`, goes on to
+/// another origin on a redirect, as in curl.
+#[test]
+fn curl_follow_sends_a_typed_custom_header_to_another_origin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let target = start_server().await;
+        let source = start_redirect_server(format!("{target}/echo")).await;
+        let mut shell = Shell::builder()
+            .allow_url(&source)
+            .allow_url(&target)
+            .build()
+            .unwrap();
+        let out = shell
+            .run(&format!(
+                "curl -sSL -H 'X-Api-Key: typed' {source}/redirect"
+            ))
+            .await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert_eq!(
+            out.stdout,
+            format!(
+                "method=GET\naccept=*/*\nuser-agent=curl/{} (strands-shell)\nx-api-key=typed",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }));
+}
+
 /// Pins that `--location-trusted` follows redirects and keeps the typed login
 /// headers on another origin, while Shell's own credential stays on the first.
 #[test]
