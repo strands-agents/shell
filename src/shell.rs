@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::exec;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::mcp_client::{McpConfigEntry, NamedMcpClient};
+use crate::mcp_client::{McpServer, NamedMcpClient};
 use crate::os::{Kernel, OpenFlags, Process, Tasks};
 use crate::vfs_config::{
     BindEntry, BindMode, CredEntry, CredKind, UrlAccess, VfsConfig, build_vfs, resolve_creds,
@@ -330,7 +330,7 @@ pub struct Shell {
     #[cfg(not(target_arch = "wasm32"))]
     mcp_clients: Rc<Vec<NamedMcpClient>>,
     #[cfg(not(target_arch = "wasm32"))]
-    mcp_config: Vec<McpConfigEntry>,
+    mcp_config: Vec<McpServer>,
     /// Aborts the background jobs of `proc` when the shell drops.
     _background_jobs: Tasks,
 }
@@ -704,7 +704,7 @@ impl Shell {
             return;
         }
         let entries = std::mem::take(&mut self.mcp_config);
-        match crate::mcp_client::start_clients(&entries).await {
+        match crate::mcp_client::start_servers(&entries).await {
             Ok(clients) => {
                 self.mcp_clients = Rc::new(clients);
                 crate::io::set_mcp_clients(self.mcp_clients.clone());
@@ -771,7 +771,7 @@ pub struct ShellBuilder {
     creds: Vec<CredEntry>,
     env: Vec<(String, String)>,
     #[cfg(not(target_arch = "wasm32"))]
-    mcp: Vec<McpConfigEntry>,
+    mcp: Vec<McpServer>,
     max_depth: u32,
     max_output: usize,
     max_fds: usize,
@@ -1102,7 +1102,13 @@ impl ShellBuilder {
         self.config.bind.extend(config.bind);
         self.creds.extend(config.cred);
         #[cfg(not(target_arch = "wasm32"))]
-        self.mcp.extend(config.mcp);
+        self.mcp.extend(
+            config
+                .mcp
+                .into_iter()
+                .zip(crate::mcp_client::mcp_env_lists(&content)?)
+                .map(|(entry, env)| McpServer { entry, env }),
+        );
         self.config.umask = config.umask;
         self.allowed_url_prefixes.extend(config.allowed_urls);
         if let Some(network) = config.network {

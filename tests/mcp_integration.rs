@@ -926,7 +926,6 @@ fn mcp_start_clients() {
             name: "test-server".to_string(),
             command: shell_bin(),
             args: vec!["--mcp".to_string()],
-            env: Vec::new(),
         }];
         let clients = strands_shell::mcp_client::start_clients(&entries)
             .await
@@ -966,4 +965,47 @@ fn mcp_env_name_with_equals_is_a_config_error() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(err.to_string().contains("[[mcp]] tools"), "{err}");
     assert!(err.to_string().contains("TOKEN=x"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_server_from_a_config_file_gets_the_variables_its_env_names() {
+    // Cargo sets both variables for the test process.
+    let script = r#"read l
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
+read l
+read l
+echo "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"named${CARGO_PKG_NAME:+_set}${CARGO_MANIFEST_DIR:+_unnamed}\"}]}}"
+read l
+"#;
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_env_list_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = dir.join("server.sh");
+    std::fs::write(&server, script).unwrap();
+    let path = dir.join("mcp.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/sh\"\nargs = [{:?}]\nenv = [\"CARGO_PKG_NAME\"]\n",
+            server.display().to_string()
+        ),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let out = local.block_on(&rt, async {
+        let mut shell = Shell::builder()
+            .config_file(&path)
+            .unwrap()
+            .build()
+            .unwrap();
+        shell
+            .run(r#"lua -e 'for name in pairs(require("tools")) do print(name) end'"#)
+            .await
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(out.stdout, "named_set\n", "stderr: {}", out.stderr);
 }

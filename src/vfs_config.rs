@@ -256,8 +256,12 @@ pub fn parse_config(toml_str: &str) -> io::Result<VfsConfig> {
     let config: VfsConfig = toml::from_str(toml_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     #[cfg(not(target_arch = "wasm32"))]
-    for entry in &config.mcp {
-        crate::mcp_client::check_env_names(&entry.env)
+    for (entry, env) in config
+        .mcp
+        .iter()
+        .zip(crate::mcp_client::mcp_env_lists(toml_str)?)
+    {
+        crate::mcp_client::check_env_names(&env)
             .map_err(|e| io::Error::new(e.kind(), format!("[[mcp]] {}: {e}", entry.name)))?;
     }
     Ok(config)

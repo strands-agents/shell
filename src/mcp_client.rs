@@ -295,11 +295,31 @@ pub struct NamedMcpClient {
     pub client: McpClient,
 }
 
-/// Start all MCP clients from config entries.
+/// Start all MCP clients from config entries. Each server gets only the variables in
+/// [`BASE_ENV`]; a config file's `env` lists apply when the [`crate::Shell`] starts them.
 pub async fn start_clients(entries: &[McpConfigEntry]) -> io::Result<Vec<NamedMcpClient>> {
+    let servers: Vec<_> = entries
+        .iter()
+        .map(|entry| McpServer {
+            entry: entry.clone(),
+            env: Vec::new(),
+        })
+        .collect();
+    start_servers(&servers).await
+}
+
+/// One `[[mcp]]` server, with the variable names its `env` list gives.
+#[derive(Clone)]
+pub(crate) struct McpServer {
+    pub(crate) entry: McpConfigEntry,
+    pub(crate) env: Vec<String>,
+}
+
+/// Start each server with the variables its `env` list names.
+pub(crate) async fn start_servers(servers: &[McpServer]) -> io::Result<Vec<NamedMcpClient>> {
     let mut clients = Vec::new();
-    for entry in entries {
-        let client = McpClient::start_with_env(&entry.command, &entry.args, &entry.env).await?;
+    for McpServer { entry, env } in servers {
+        let client = McpClient::start_with_env(&entry.command, &entry.args, env).await?;
         // Convert name to valid Lua module name (replace - with _)
         let module_name = entry.name.replace('-', "_");
         clients.push(NamedMcpClient {
@@ -311,17 +331,65 @@ pub async fn start_clients(entries: &[McpConfigEntry]) -> io::Result<Vec<NamedMc
 }
 
 /// Config entry for an MCP server (parsed from TOML).
+///
+/// The entry's `env` list is read from the config file separately (see
+/// [`crate::vfs_config::parse_config`]), so this struct keeps its fields:
+///
+/// ```
+/// let entry = strands_shell::mcp_client::McpConfigEntry {
+///     name: "tools".to_string(),
+///     command: "/path/to/server".to_string(),
+///     args: vec!["--stdio".to_string()],
+/// };
+/// # let _ = entry;
+/// ```
 #[derive(Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "McpConfigToml")]
 pub struct McpConfigEntry {
     pub name: String,
     pub command: String,
-    #[serde(default)]
     pub args: Vec<String>,
-    /// Names of variables in this process's environment to pass to the server, on top of
-    /// [`BASE_ENV`]. The server gets no other variable.
+}
+
+/// An `[[mcp]]` table as written in TOML.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpConfigToml {
+    name: String,
+    command: String,
     #[serde(default)]
-    pub env: Vec<String>,
+    args: Vec<String>,
+    /// Read again by [`mcp_env_lists`].
+    #[serde(default, rename = "env")]
+    _env: Vec<String>,
+}
+
+impl From<McpConfigToml> for McpConfigEntry {
+    fn from(toml: McpConfigToml) -> Self {
+        Self {
+            name: toml.name,
+            command: toml.command,
+            args: toml.args,
+        }
+    }
+}
+
+/// The `env` list of each `[[mcp]]` table in `toml_str`, in order. Names of variables in
+/// this process's environment to pass to that server, on top of [`BASE_ENV`].
+pub(crate) fn mcp_env_lists(toml_str: &str) -> io::Result<Vec<Vec<String>>> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        #[serde(default)]
+        mcp: Vec<Table>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Table {
+        #[serde(default)]
+        env: Vec<String>,
+    }
+    let file: File = toml::from_str(toml_str)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    Ok(file.mcp.into_iter().map(|table| table.env).collect())
 }
 
 /// Refuse an `env` name that is empty or contains `=` or NUL, which no variable has.
