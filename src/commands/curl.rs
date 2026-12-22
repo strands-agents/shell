@@ -122,9 +122,10 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
-/// Whether a request header carries a login, which curl sends only to the first origin.
+/// Whether a request header carries a login for the server, which curl sends only to the
+/// first origin. `Proxy-Authorization` is for a proxy, so curl sends it on every hop.
 fn is_login_header(name: &str) -> bool {
-    ["authorization", "cookie", "proxy-authorization"]
+    ["authorization", "cookie"]
         .iter()
         .any(|login| name.eq_ignore_ascii_case(login))
 }
