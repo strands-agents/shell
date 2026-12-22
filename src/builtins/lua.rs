@@ -1020,11 +1020,14 @@ fn setup_sandbox(
     // Register MCP tool modules into package.loaded (not available on WASM)
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(clients) = sio::mcp_clients() {
+        let cwd = proc.cwd.clone();
         for client in clients.iter() {
             let mod_table = lua.create_table()?;
             for tool in &client.client.tools {
                 let tool_name = tool.name.clone();
                 let clients_ref = clients.clone();
+                let k = kernel.clone();
+                let cwd = cwd.clone();
                 let mod_idx = clients
                     .iter()
                     .position(|c| std::ptr::eq(c, client))
@@ -1034,16 +1037,41 @@ fn setup_sandbox(
                     lua.create_async_function(move |lua, args: Option<LuaTable>| {
                         let tool_name = tool_name.clone();
                         let clients_ref = clients_ref.clone();
+                        let k = k.clone();
+                        let cwd = cwd.clone();
                         async move {
                             let json_args = match args {
                                 Some(t) => lua_table_to_json(&lua, &t)?,
                                 None => serde_json::Value::Object(serde_json::Map::new()),
                             };
-                            let result = clients_ref[mod_idx]
+                            // The kernel decides a tool call as the command
+                            // `<module> <tool> <arguments as JSON>`.
+                            let module_name = &clients_ref[mod_idx].module_name;
+                            let request = os::CommandRequest::new(
+                                module_name,
+                                &[tool_name.clone(), json_args.to_string()],
+                                &cwd,
+                            );
+                            k.check_command(&request).await.map_err(|e| {
+                                LuaError::external(format!("{module_name}.{tool_name}: {e}"))
+                            })?;
+                            let called = clients_ref[mod_idx]
                                 .client
                                 .call_tool(&tool_name, json_args)
+                                .await;
+                            let failed = match &called {
+                                Ok(result) => result
+                                    .get("isError")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                                Err(_) => true,
+                            };
+                            k.command_finished(&request, i32::from(failed))
                                 .await
-                                .map_err(|e| LuaError::external(e.to_string()))?;
+                                .map_err(|e| {
+                                    LuaError::external(format!("{module_name}.{tool_name}: {e}"))
+                                })?;
+                            let result = called.map_err(|e| LuaError::external(e.to_string()))?;
                             // Extract text content from MCP response
                             mcp_result_to_lua(&lua, &result)
                         }

@@ -261,6 +261,7 @@ api_key_env = "OPENAI_API_KEY"
 name = "my-tools"
 command = "/path/to/mcp-server"
 args = ["--stdio"]
+env = ["MY_TOOLS_TOKEN"]
 ```
 
 For `[[cred]]` entries with `kind = "query"`, set `param` to the parameter name.
@@ -278,7 +279,7 @@ uvx strands-shell --mcp                          # bare in-memory sandbox
 uvx strands-shell --config sandbox.toml --mcp    # with mounts + credentials
 ```
 
-If you declare `[[mcp]]` servers in your TOML config, they show up as Lua modules inside the shell. Call `require("my_tools")` and you get a table of the server's tools.
+If you declare `[[mcp]]` servers in your TOML config, they show up as Lua modules inside the shell. Call `require("my_tools")` and you get a table of the server's tools. Each server starts with only `PATH` and `HOME` from your process's environment (on Windows, also the variables Windows programs need to start), plus the variables its `env` list names. Each tool call from Lua goes to the Kernel's `check_command` first, as the module name with the tool name and the arguments as JSON.
 
 ## Security Model
 

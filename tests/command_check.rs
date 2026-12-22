@@ -8,11 +8,14 @@
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use strands_shell::Shell;
+use strands_shell::exec::execute_capture;
+use strands_shell::mcp_client::{McpClient, NamedMcpClient};
 use strands_shell::os::{
     CommandContext, CommandFallback, CommandRequest, DirEntry, Fd, FileStat, HttpRequest,
     HttpResponse, Kernel, OpenFlags, Process,
@@ -1050,4 +1053,96 @@ fn a_refused_command_stage_stops_the_pipeline_before_any_stage_runs() {
         assert!(ran.lock().unwrap().is_empty());
         assert_eq!(shell.run("test -e /tmp/first").await.status, 1);
     });
+}
+
+/// A stdio server with one tool, `echo`, that answers each call with `called`.
+#[cfg(unix)]
+const ONE_TOOL_SERVER: &str = r#"read l
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
+read l
+read l
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{}}]}}'
+id=3
+while read l; do
+  echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"called\"}]}}"
+  id=$((id + 1))
+done
+"#;
+
+/// Run `script` in a Lua VM whose `tools` module is [`ONE_TOOL_SERVER`], under a kernel that
+/// refuses `denied`.
+#[cfg(unix)]
+fn run_lua_with_tools(
+    denied: &'static [&'static str],
+    script: &str,
+) -> (i32, String, String, Vec<Event>) {
+    block_on(async {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let inner = Shell::builder().build().unwrap().kernel().clone();
+        let kernel: Arc<dyn Kernel> = Arc::new(CheckingKernel {
+            inner,
+            events: events.clone(),
+            denied,
+            fail_record: false,
+        });
+        let client = McpClient::start("/bin/sh", &["-c".to_string(), ONE_TOOL_SERVER.to_string()])
+            .await
+            .unwrap();
+        strands_shell::io::set_mcp_clients(Rc::new(vec![NamedMcpClient {
+            module_name: "tools".to_string(),
+            client,
+        }]));
+        let mut proc = kernel.new_process();
+        let command = format!("lua -e '{script}'");
+        let (status, out, err) = execute_capture(kernel, &mut proc, &command).await;
+        let events = events.lock().unwrap().clone();
+        (status, out, err, events)
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_lua_tool_call_does_not_reach_the_server() {
+    let (status, out, err, events) =
+        run_lua_with_tools(&["tools"], r#"print(require("tools").echo({text = "hi"}))"#);
+    assert_ne!(status, 0, "stdout: {out}");
+    assert!(!out.contains("called"), "stdout: {out}");
+    assert!(
+        err.contains("tools.echo: denied by policy"),
+        "stderr: {err}"
+    );
+    assert!(
+        events.contains(&Event::Check(
+            "tools".to_string(),
+            vec!["echo".to_string(), r#"{"text":"hi"}"#.to_string()],
+            PathBuf::from("/home/lash"),
+        )),
+        "events: {events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn allowed_lua_tool_call_is_checked_and_reported() {
+    let (status, out, err, events) =
+        run_lua_with_tools(&[], r#"print(require("tools").echo({text = "hi"}))"#);
+    assert_eq!(status, 0, "stderr: {err}");
+    assert_eq!(out, "called\n");
+    let request = (
+        "tools".to_string(),
+        vec!["echo".to_string(), r#"{"text":"hi"}"#.to_string()],
+        PathBuf::from("/home/lash"),
+    );
+    assert!(
+        events.contains(&Event::Check(
+            request.0.clone(),
+            request.1.clone(),
+            request.2.clone()
+        )),
+        "events: {events:?}"
+    );
+    assert!(
+        events.contains(&Event::Finished(request.0, request.1, request.2, 0)),
+        "events: {events:?}"
+    );
 }

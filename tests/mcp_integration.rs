@@ -926,6 +926,7 @@ fn mcp_start_clients() {
             name: "test-server".to_string(),
             command: shell_bin(),
             args: vec!["--mcp".to_string()],
+            env: Vec::new(),
         }];
         let clients = strands_shell::mcp_client::start_clients(&entries)
             .await
