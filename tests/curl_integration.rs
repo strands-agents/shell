@@ -1329,6 +1329,32 @@ fn curl_sends_no_credential_with_trace_or_track() {
 }
 
 #[test]
+fn credential_listing_trace_or_track_is_a_config_error() {
+    let dir = TestDir::new("lsh_trace_methods_test");
+    for method in ["TRACE", "track", " Trace "] {
+        let config_path = dir.join("cred.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[[cred]]\nurl = \"https://api.example.com/\"\nmethods = [\"GET\", \"{method}\"]\nkind = \"bearer\"\napi_key = \"edition-2026\"\n"
+            ),
+        )
+        .unwrap();
+        let err = Shell::builder()
+            .config_file(&config_path)
+            .unwrap()
+            .build()
+            .err()
+            .expect("the config is refused");
+        assert!(
+            err.to_string()
+                .contains("Shell never sends a credential with TRACE or TRACK"),
+            "{method}: {err}"
+        );
+    }
+}
+
+#[test]
 fn curl_query_credential_appends_to_existing_query() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {

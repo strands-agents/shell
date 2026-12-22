@@ -287,6 +287,16 @@ pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
                     "cred: must specify api_key or api_key_env",
                 ));
             };
+            if c
+                .methods
+                .iter()
+                .any(|m| crate::http_credentials::echoes_request(m))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cred: methods lists TRACE or TRACK, but Shell never sends a credential with TRACE or TRACK",
+                ));
+            }
             // Validate that Query credentials have a param
             if matches!(c.kind, CredKind::Query) && c.param.is_none() {
                 return Err(io::Error::new(
