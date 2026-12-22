@@ -686,6 +686,51 @@ fn curl_follow_drops_typed_login_headers_when_a_redirect_leaves_the_origin() {
     }));
 }
 
+/// Pins that `--location-trusted` follows redirects and keeps the typed login
+/// headers on another origin, while Shell's own credential stays on the first.
+#[test]
+fn curl_location_trusted_keeps_typed_login_headers_on_another_origin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let target = start_server().await;
+        let source = start_redirect_server(format!("{target}/echo")).await;
+        let mut shell = Shell::builder()
+            .allow_url(&source)
+            .allow_url(&target)
+            .credential(&source, strands_shell::CredKind::Bearer, "edition-2026")
+            .build()
+            .unwrap();
+        let out = shell
+            .run(&format!(
+                "curl -sS --location-trusted -H 'Cookie: s=typed' \
+                 -H 'Proxy-Authorization: Basic typed' {source}/redirect"
+            ))
+            .await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert!(out.stdout.contains("cookie=s=typed"), "{}", out.stdout);
+        assert!(
+            out.stdout.contains("proxy-authorization=Basic typed"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains("authorization=Bearer"),
+            "{}",
+            out.stdout
+        );
+        let typed = shell
+            .run(&format!(
+                "curl -sS --location-trusted -H 'Authorization: Bearer typed' {source}/redirect"
+            ))
+            .await;
+        assert!(
+            typed.stdout.contains("authorization=Bearer typed"),
+            "{}",
+            typed.stdout
+        );
+    }));
+}
+
 /// Pins that a redirect on the same origin still sends the typed login headers.
 #[test]
 fn curl_follow_keeps_typed_login_headers_on_a_same_origin_redirect() {

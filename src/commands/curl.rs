@@ -15,6 +15,7 @@ Options:
                           Use @filename to read from a file
   -f, --fail              Fail silently on HTTP errors (exit 22)
   -L, --location          Follow redirects
+      --location-trusted  Follow redirects and send -H login headers to other hosts
   -i, --include           Include response headers in output
   -I, --head              Fetch the headers only (HEAD request)
   -k, --insecure          Allow insecure TLS connections
@@ -227,6 +228,7 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut data: Option<String> = None;
     let mut fail = false;
     let mut follow = false;
+    let mut location_trusted = false;
     let mut include = false;
     let mut head = false;
     let mut insecure = false;
@@ -265,6 +267,10 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
             }
             Short('f') | Long("fail") => fail = true,
             Short('L') | Long("location") => follow = true,
+            Long("location-trusted") => {
+                follow = true;
+                location_trusted = true;
+            }
             Short('i') | Long("include") => include = true,
             Short('I') | Long("head") => head = true,
             Short('k') | Long("insecure") => insecure = true,
@@ -406,8 +412,9 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
         let mut req_headers: Vec<(String, String)> = Vec::new();
 
         // User-specified headers. As in curl, login headers go only to the
-        // origin of the URL the caller gave.
-        let other_origin = current_url != url && !same_origin(&url, &current_url);
+        // origin of the URL the caller gave, unless `--location-trusted`.
+        let other_origin =
+            !location_trusted && current_url != url && !same_origin(&url, &current_url);
         for h in &headers {
             if let Some((name, value)) = h.split_once(':') {
                 let name = name.trim();
