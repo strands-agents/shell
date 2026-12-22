@@ -109,6 +109,25 @@ fn is_absolute(loc: &str) -> bool {
     })
 }
 
+/// Whether two URLs share scheme, host and port. An unparsable URL shares none.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.host_str() == b.host_str()
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+/// Whether a request header carries a login, which curl sends only to the first origin.
+fn is_login_header(name: &str) -> bool {
+    ["authorization", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|login| name.eq_ignore_ascii_case(login))
+}
+
 /// Resolve a path-relative `Location` (`name`, `../name`, `?q`) against the
 /// current URL's path, ignoring its query and fragment, as RFC 3986 does.
 fn resolve_relative(current_url: &str, loc: &str) -> String {
@@ -386,10 +405,16 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
         // Build header list for this request
         let mut req_headers: Vec<(String, String)> = Vec::new();
 
-        // User-specified headers
+        // User-specified headers. As in curl, login headers go only to the
+        // origin of the URL the caller gave.
+        let other_origin = current_url != url && !same_origin(&url, &current_url);
         for h in &headers {
             if let Some((name, value)) = h.split_once(':') {
-                req_headers.push((name.trim().to_string(), value.trim().to_string()));
+                let name = name.trim();
+                if other_origin && is_login_header(name) {
+                    continue;
+                }
+                req_headers.push((name.to_string(), value.trim().to_string()));
             }
         }
 
@@ -664,4 +689,20 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
     }
 
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_origin;
+
+    #[test]
+    fn same_origin_compares_scheme_host_and_port() {
+        assert!(same_origin("http://a.test/x", "http://A.TEST:80/y?q"));
+        assert!(same_origin("https://a.test/", "https://a.test:443/z"));
+        assert!(!same_origin("https://a.test/", "http://a.test/"));
+        assert!(!same_origin("http://a.test/", "http://a.test:8080/"));
+        assert!(!same_origin("http://a.test/", "http://b.test/"));
+        assert!(!same_origin("http://a.test/", "http://a.test./"));
+        assert!(!same_origin("http://a.test/", "not a url"));
+    }
 }

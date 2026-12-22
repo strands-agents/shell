@@ -189,6 +189,7 @@ async fn echo_handler(
     for name in [
         "content-type",
         "authorization",
+        "proxy-authorization",
         "cookie",
         "accept",
         "user-agent",
@@ -654,6 +655,56 @@ fn curl_protocol_relative_redirect_preserves_target_and_strips_credentials() {
                 "{path}"
             );
         }
+    }));
+}
+
+/// Pins that `-L` keeps login headers the caller typed on the original origin.
+/// Another port is another origin, as in curl, so the second server must not
+/// see them, while an ordinary header still goes along.
+#[test]
+fn curl_follow_drops_typed_login_headers_when_a_redirect_leaves_the_origin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let target = start_server().await;
+        let source = start_redirect_server(format!("{target}/echo")).await;
+        let mut shell = Shell::builder()
+            .allow_url(&source)
+            .allow_url(&target)
+            .build()
+            .unwrap();
+        for path in ["redirect", "chain"] {
+            let out = shell
+                .run(&format!(
+                    "curl -sSL -H 'Authorization: Bearer typed' -H 'Cookie: s=typed' \
+                     -H 'Proxy-Authorization: Basic typed' -H 'X-Note: kept' {source}/{path}"
+                ))
+                .await;
+            assert_eq!(out.status, 0, "{path}: {}", out.stderr);
+            assert!(!out.stdout.contains("typed"), "{path}: {}", out.stdout);
+            assert!(out.stdout.contains("x-note=kept"), "{path}: {}", out.stdout);
+        }
+    }));
+}
+
+/// Pins that a redirect on the same origin still sends the typed login headers.
+#[test]
+fn curl_follow_keeps_typed_login_headers_on_a_same_origin_redirect() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let source = start_redirect_server("/echo".into()).await;
+        let mut shell = Shell::builder().allow_url(&source).build().unwrap();
+        let out = shell
+            .run(&format!(
+                "curl -sSL -H 'Authorization: Bearer typed' -H 'Cookie: s=typed' {source}/redirect"
+            ))
+            .await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert!(
+            out.stdout.contains("authorization=Bearer typed"),
+            "{}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("cookie=s=typed"), "{}", out.stdout);
     }));
 }
 
