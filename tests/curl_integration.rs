@@ -1284,6 +1284,50 @@ param = "api_key"
     }));
 }
 
+/// Pins that a request whose reply repeats it carries no credential, so the
+/// server never receives one to send back.
+#[test]
+fn curl_sends_no_credential_with_trace_or_track() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_server().await;
+        let dir = TestDir::new("lsh_trace_cred_test");
+        for (kind, extra, field, ordinary) in [
+            ("bearer", "", "authorization=", "authorization=Bearer *"),
+            ("query", "param = \"api_key\"", "query_api_key=", "query_api_key=*"),
+        ] {
+            let config_path = dir.join(format!("{kind}.toml"));
+            std::fs::write(
+                &config_path,
+                format!(
+                    "[[cred]]\nurl = \"{base}/\"\nkind = \"{kind}\"\napi_key = \"edition-2026\"\n{extra}\n"
+                ),
+            )
+            .unwrap();
+            let mut shell = Shell::builder()
+                .allow_url(&base)
+                .config_file(&config_path)
+                .unwrap()
+                .build()
+                .unwrap();
+            for method in ["TRACE", "trace", "TRACK"] {
+                let out = shell.run(&format!("curl -sS -X {method} {base}/echo")).await;
+                assert_eq!(out.status, 0, "{kind} {method}: {}", out.stderr);
+                assert!(
+                    out.stdout.contains(&format!("method={method}")),
+                    "{kind} {method}: {}",
+                    out.stdout
+                );
+                assert!(!out.stdout.contains(field), "{kind} {method}: {}", out.stdout);
+                assert!(out.stderr.is_empty(), "{kind} {method}: {}", out.stderr);
+            }
+            // The credential still goes with an ordinary request.
+            let out = shell.run(&format!("curl -sS {base}/echo")).await;
+            assert!(out.stdout.contains(ordinary), "{kind}: {}", out.stdout);
+        }
+    }));
+}
+
 #[test]
 fn curl_query_credential_appends_to_existing_query() {
     let (rt, local) = rt();

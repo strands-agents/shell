@@ -1,4 +1,4 @@
-use crate::http_credentials::ResponseCredentials;
+use crate::http_credentials::{ResponseCredentials, echoes_request};
 use crate::prelude::*;
 
 const HELP: &str = "Usage: curl [OPTIONS] URL
@@ -418,7 +418,12 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
         let mut request_url = current_url.clone();
         if initial_request {
             // Query param credentials — modify URL
-            let injected = os.resolve_credential(&current_url, &method);
+            // Any kernel's credential stays off a request whose reply repeats it.
+            let injected = if echoes_request(&method) {
+                Vec::new()
+            } else {
+                os.resolve_credential(&current_url, &method)
+            };
             credentials = ResponseCredentials::from_injected(&injected)?;
             for (name, value) in injected {
                 if name == "__query_param__" {
