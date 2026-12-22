@@ -122,10 +122,13 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
-/// Whether a request header carries a login for the server, which curl sends only to the
-/// first origin. `Proxy-Authorization` is for a proxy, so curl sends it on every hop.
+/// Whether a typed request header carries a login that goes only to the first origin.
+/// curl limits `Authorization` and `Cookie` this way. Shell also limits
+/// `Proxy-Authorization`, which curl sends on every hop: `curl` cannot tell whether
+/// the kernel sends a hop through a proxy, and through an HTTPS tunnel the header would
+/// reach the origin server.
 fn is_login_header(name: &str) -> bool {
-    ["authorization", "cookie"]
+    ["authorization", "cookie", "proxy-authorization"]
         .iter()
         .any(|login| name.eq_ignore_ascii_case(login))
 }

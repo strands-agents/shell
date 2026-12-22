@@ -658,10 +658,10 @@ fn curl_protocol_relative_redirect_preserves_target_and_strips_credentials() {
     }));
 }
 
-/// Pins that `-L` keeps the `Authorization` and `Cookie` headers the caller
-/// typed on the original origin. Another port is another origin, as in curl,
-/// so the second server must not see them, while `Proxy-Authorization` and an
-/// ordinary header still go along.
+/// Pins that `-L` keeps the `Authorization`, `Cookie` and `Proxy-Authorization`
+/// headers the caller typed on the original origin. Another port is another
+/// origin, as in curl, so the second server must not see them, while an
+/// ordinary header still goes along.
 #[test]
 fn curl_follow_drops_typed_login_headers_when_a_redirect_leaves_the_origin() {
     let (rt, local) = rt();
@@ -684,7 +684,7 @@ fn curl_follow_drops_typed_login_headers_when_a_redirect_leaves_the_origin() {
             assert_eq!(
                 out.stdout,
                 format!(
-                    "method=GET\nproxy-authorization=Basic typed\naccept=*/*\nuser-agent=curl/{} (strands-shell)\nx-note=kept",
+                    "method=GET\naccept=*/*\nuser-agent=curl/{} (strands-shell)\nx-note=kept",
                     env!("CARGO_PKG_VERSION")
                 ),
                 "{path}"
