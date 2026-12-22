@@ -680,8 +680,14 @@ fn curl_follow_drops_typed_login_headers_when_a_redirect_leaves_the_origin() {
                 ))
                 .await;
             assert_eq!(out.status, 0, "{path}: {}", out.stderr);
-            assert!(!out.stdout.contains("typed"), "{path}: {}", out.stdout);
-            assert!(out.stdout.contains("x-note=kept"), "{path}: {}", out.stdout);
+            assert_eq!(
+                out.stdout,
+                format!(
+                    "method=GET\naccept=*/*\nuser-agent=curl/{} (strands-shell)\nx-note=kept",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                "{path}"
+            );
         }
     }));
 }
@@ -707,26 +713,25 @@ fn curl_location_trusted_keeps_typed_login_headers_on_another_origin() {
             ))
             .await;
         assert_eq!(out.status, 0, "{}", out.stderr);
-        assert!(out.stdout.contains("cookie=s=typed"), "{}", out.stdout);
-        assert!(
-            out.stdout.contains("proxy-authorization=Basic typed"),
-            "{}",
-            out.stdout
-        );
-        assert!(
-            !out.stdout.contains("authorization=Bearer"),
-            "{}",
-            out.stdout
+        assert_eq!(
+            out.stdout,
+            format!(
+                "method=GET\nproxy-authorization=Basic typed\ncookie=s=typed\naccept=*/*\nuser-agent=curl/{} (strands-shell)",
+                env!("CARGO_PKG_VERSION")
+            )
         );
         let typed = shell
             .run(&format!(
                 "curl -sS --location-trusted -H 'Authorization: Bearer typed' {source}/redirect"
             ))
             .await;
-        assert!(
-            typed.stdout.contains("authorization=Bearer typed"),
-            "{}",
-            typed.stdout
+        assert_eq!(typed.status, 0, "{}", typed.stderr);
+        assert_eq!(
+            typed.stdout,
+            format!(
+                "method=GET\nauthorization=Bearer typed\naccept=*/*\nuser-agent=curl/{} (strands-shell)",
+                env!("CARGO_PKG_VERSION")
+            )
         );
     }));
 }
@@ -744,12 +749,13 @@ fn curl_follow_keeps_typed_login_headers_on_a_same_origin_redirect() {
             ))
             .await;
         assert_eq!(out.status, 0, "{}", out.stderr);
-        assert!(
-            out.stdout.contains("authorization=Bearer typed"),
-            "{}",
-            out.stdout
+        assert_eq!(
+            out.stdout,
+            format!(
+                "method=GET\nauthorization=Bearer typed\ncookie=s=typed\naccept=*/*\nuser-agent=curl/{} (strands-shell)",
+                env!("CARGO_PKG_VERSION")
+            )
         );
-        assert!(out.stdout.contains("cookie=s=typed"), "{}", out.stdout);
     }));
 }
 
