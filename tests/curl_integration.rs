@@ -8,6 +8,7 @@ use axum::{
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 use strands_shell::os::{
     DirEntry, Fd, FileStat, HttpRequest, HttpResponse, Kernel, OpenFlags, Process,
@@ -1329,14 +1330,14 @@ fn curl_sends_no_credential_with_trace_or_track() {
 }
 
 #[test]
-fn credential_listing_trace_or_track_is_a_config_error() {
+fn credential_listing_only_trace_or_track_is_a_config_error() {
     let dir = TestDir::new("lsh_trace_methods_test");
-    for method in ["TRACE", "track", " Trace "] {
+    for methods in [r#"["TRACE"]"#, r#"["track", " Trace "]"#] {
         let config_path = dir.join("cred.toml");
         std::fs::write(
             &config_path,
             format!(
-                "[[cred]]\nurl = \"https://api.example.com/\"\nmethods = [\"GET\", \"{method}\"]\nkind = \"bearer\"\napi_key = \"edition-2026\"\n"
+                "[[cred]]\nurl = \"https://api.example.com/\"\nmethods = {methods}\nkind = \"bearer\"\napi_key = \"edition-2026\"\n"
             ),
         )
         .unwrap();
@@ -1349,9 +1350,94 @@ fn credential_listing_trace_or_track_is_a_config_error() {
         assert!(
             err.to_string()
                 .contains("Shell never sends a credential with TRACE or TRACK"),
-            "{method}: {err}"
+            "{methods}: {err}"
         );
     }
+}
+
+/// Pins that a credential listing TRACE next to other methods still loads and
+/// applies to those methods, and never to TRACE.
+#[test]
+fn credential_listing_trace_with_other_methods_loads_without_trace() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_server().await;
+        let dir = TestDir::new("lsh_trace_and_get_test");
+        let config_path = dir.join("cred.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[[cred]]\nurl = \"{base}/\"\nmethods = [\"GET\", \"TRACE\"]\nkind = \"bearer\"\napi_key = \"edition-2026\"\n"
+            ),
+        )
+        .unwrap();
+        let mut shell = Shell::builder()
+            .allow_url(&base)
+            .config_file(&config_path)
+            .unwrap()
+            .build()
+            .unwrap();
+        let get = shell.run(&format!("curl -sS {base}/echo")).await;
+        assert!(get.stdout.contains("authorization=Bearer *"), "{}", get.stdout);
+        let trace = shell.run(&format!("curl -sS -X TRACE {base}/echo")).await;
+        assert!(!trace.stdout.contains("authorization="), "{}", trace.stdout);
+    }));
+}
+
+/// Pins that a TRACE reply is still checked for the URL's credential, which a
+/// server may repeat from an earlier request.
+#[test]
+fn trace_reply_repeating_an_earlier_credential_is_filtered() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let store = seen.clone();
+        let app = Router::new().route(
+            "/last",
+            any(move |method: Method, headers: HeaderMap| {
+                let seen = store.clone();
+                async move {
+                    if method == Method::GET {
+                        if let Some(v) = headers.get("authorization") {
+                            *seen.lock().unwrap() = v.to_str().unwrap_or("").to_string();
+                        }
+                        "stored".to_string()
+                    } else {
+                        format!("last authorization: {}", seen.lock().unwrap())
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut shell = Shell::builder()
+            .allow_url(&base)
+            .credential(
+                format!("{base}/"),
+                strands_shell::CredKind::Bearer,
+                "edition-2026",
+            )
+            .build()
+            .unwrap();
+        let get = shell.run(&format!("curl -sS {base}/last")).await;
+        assert_eq!(get.stdout, "stored");
+        let trace = shell.run(&format!("curl -sS -X TRACE {base}/last")).await;
+        assert_eq!(trace.status, 0, "{}", trace.stderr);
+        assert!(!trace.stdout.contains("edition-2026"), "{}", trace.stdout);
+        assert!(
+            trace.stdout.starts_with("last authorization: Bearer"),
+            "{}",
+            trace.stdout
+        );
+        assert!(
+            trace.stderr.contains("response modified"),
+            "{}",
+            trace.stderr
+        );
+    }));
 }
 
 #[test]

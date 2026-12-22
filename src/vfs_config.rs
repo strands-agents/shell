@@ -268,8 +268,12 @@ pub struct ResolvedCred {
 }
 
 /// Resolve credentials from config, reading env vars as needed.
+/// Why a `[[cred]]` `methods` entry of `TRACE` or `TRACK` never applies.
+const TRACE_NOTE: &str = "Shell never sends a credential with TRACE or TRACK";
+
 pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
-    creds
+    let mut ignored_methods = false;
+    let resolved = creds
         .iter()
         .map(|c| {
             let api_key = if let Some(ref key) = c.api_key {
@@ -287,16 +291,18 @@ pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
                     "cred: must specify api_key or api_key_env",
                 ));
             };
-            if c
+            let echoed = c
                 .methods
                 .iter()
-                .any(|m| crate::http_credentials::echoes_request(m))
-            {
+                .filter(|m| crate::http_credentials::echoes_request(m))
+                .count();
+            if echoed > 0 && echoed == c.methods.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "cred: methods lists TRACE or TRACK, but Shell never sends a credential with TRACE or TRACK",
+                    format!("cred {}: {TRACE_NOTE}", c.url),
                 ));
             }
+            ignored_methods |= echoed > 0;
             // Validate that Query credentials have a param
             if matches!(c.kind, CredKind::Query) && c.param.is_none() {
                 return Err(io::Error::new(
@@ -306,13 +312,22 @@ pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
             }
             Ok(ResolvedCred {
                 url: c.url.clone(),
-                methods: c.methods.iter().map(|m| m.to_uppercase()).collect(),
+                methods: c
+                    .methods
+                    .iter()
+                    .filter(|m| !crate::http_credentials::echoes_request(m))
+                    .map(|m| m.to_uppercase())
+                    .collect(),
                 kind: c.kind,
                 api_key,
                 param: c.param.clone(),
             })
         })
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    if ignored_methods {
+        eprintln!("strands-shell: cred: ignoring TRACE and TRACK in methods: {TRACE_NOTE}");
+    }
+    Ok(resolved)
 }
 
 /// Build a VFS from a config.

@@ -30,6 +30,9 @@ Options:
                           Enable/disable PROTOCOLS on redirect
   -g, --globoff           Disable URL globbing (always off)";
 
+/// Methods whose credentials a `TRACE` or `TRACK` reply is checked for.
+const GUARDED_METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
 /// The `User-Agent` sent when neither `-A` nor `-H` names one.
 const DEFAULT_USER_AGENT: &str = concat!("curl/", env!("CARGO_PKG_VERSION"), " (strands-shell)");
 
@@ -419,12 +422,19 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
         if initial_request {
             // Query param credentials — modify URL
             // Any kernel's credential stays off a request whose reply repeats it.
-            let injected = if echoes_request(&method) {
-                Vec::new()
+            // The reply is still checked for the credentials this URL has for
+            // other methods, which the server may have kept from an earlier request.
+            let (injected, guarded) = if echoes_request(&method) {
+                let guarded: Vec<_> = GUARDED_METHODS
+                    .iter()
+                    .flat_map(|other| os.resolve_credential(&current_url, other))
+                    .collect();
+                (Vec::new(), guarded)
             } else {
-                os.resolve_credential(&current_url, &method)
+                let injected = os.resolve_credential(&current_url, &method);
+                (injected.clone(), injected)
             };
-            credentials = ResponseCredentials::from_injected(&injected)?;
+            credentials = ResponseCredentials::from_injected(&guarded)?;
             for (name, value) in injected {
                 if name == "__query_param__" {
                     // The parameter goes into the query, ahead of any fragment:
