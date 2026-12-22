@@ -253,7 +253,14 @@ impl std::str::FromStr for UrlAccess {
 
 /// Parse a VFS config from a TOML string.
 pub fn parse_config(toml_str: &str) -> io::Result<VfsConfig> {
-    toml::from_str(toml_str).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+    let config: VfsConfig = toml::from_str(toml_str)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    for entry in &config.mcp {
+        crate::mcp_client::check_env_names(&entry.env)
+            .map_err(|e| io::Error::new(e.kind(), format!("[[mcp]] {}: {e}", entry.name)))?;
+    }
+    Ok(config)
 }
 
 /// A resolved credential ready for use at runtime.

@@ -34,12 +34,14 @@ impl McpClient {
     }
 
     /// Like [`McpClient::start`], and the server also gets each variable `env` names, when
-    /// this process has it. A name it lacks is left unset.
+    /// this process has it. A name it lacks is left unset. A name that is empty or contains
+    /// `=` or NUL is an error.
     pub async fn start_with_env(
         command: &str,
         args: &[String],
         env: &[String],
     ) -> io::Result<Self> {
+        check_env_names(env)?;
         let mut cmd = tokio::process::Command::new(command);
         cmd.env_clear();
         for name in BASE_ENV
@@ -128,8 +130,10 @@ impl McpClient {
         stdin.flush().await
     }
 
-    /// Read messages until the reply whose `id` is the number `id`. Requests and
-    /// notifications from the server, and replies to other ids, are skipped.
+    /// Read messages until the reply whose `id` is the number `id`, or an error reply with a
+    /// null `id`, which a server sends when it could not read the request. Only one request
+    /// is in flight, so that error is its answer. Requests and notifications from the
+    /// server, and replies to other ids, are skipped.
     async fn read_response(&self, id: u64) -> io::Result<Value> {
         let mut stdout = self.stdout.lock().await;
         let mut line = String::new();
@@ -148,8 +152,13 @@ impl McpClient {
             }
             let msg: Value = serde_json::from_str(trimmed)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(id) {
-                return Ok(msg);
+            if msg.get("method").is_some() {
+                continue;
+            }
+            match msg.get("id") {
+                Some(Value::Null) if msg.get("error").is_some() => return Ok(msg),
+                Some(reply) if reply.as_u64() == Some(id) => return Ok(msg),
+                _ => {}
             }
         }
     }
@@ -236,6 +245,20 @@ pub struct McpConfigEntry {
     /// [`BASE_ENV`]. The server gets no other variable.
     #[serde(default)]
     pub env: Vec<String>,
+}
+
+/// Refuse an `env` name that is empty or contains `=` or NUL, which no variable has.
+pub(crate) fn check_env_names(env: &[String]) -> io::Result<()> {
+    match env
+        .iter()
+        .find(|name| name.is_empty() || name.contains(['=', '\0']))
+    {
+        Some(name) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid variable name in env: {name:?}"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Variables every MCP server gets from this process's environment, when set: what a
@@ -383,5 +406,51 @@ mod tests {
         let body = format!("read l; {}", list_reply("999", "other"));
         let err = start_fake(&body, &[]).await.err().expect("start must fail");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn error_reply_with_a_null_id_ends_the_call() {
+        let body = format!(
+            "read l; {}; read l; {}; read l; sleep 30",
+            list_reply("2", "t"),
+            r#"echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}'"#,
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let called = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the call ended");
+        let err = called.expect_err("the call failed");
+        assert!(err.to_string().contains("Parse error"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn result_reply_with_a_null_id_is_not_the_answer() {
+        let body = format!(
+            "read l; {}; {}",
+            list_reply("null", "null-id"),
+            list_reply("2", "listed")
+        );
+        let client = start_fake(&format!("{body}; read l"), &[]).await.unwrap();
+        assert_eq!(tool_names(&client), ["listed"]);
+    }
+
+    #[tokio::test]
+    async fn env_name_that_is_not_a_plain_name_is_an_error() {
+        // SAFETY: a variable that no other test reads.
+        unsafe { std::env::set_var("MCP_EQ_VAR", "sub=value") };
+        let body = format!(
+            "read l; {}; read l",
+            list_reply("2", "${MCP_EQ_VAR:-unset}")
+        );
+        for name in ["MCP_EQ_VAR=sub", "", "A\0B"] {
+            let err = start_fake(&body, &[name.to_string()])
+                .await
+                .err()
+                .expect("start must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
     }
 }

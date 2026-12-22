@@ -948,3 +948,22 @@ fn mcp_client_bad_command() {
         assert!(result.is_err());
     });
 }
+
+#[test]
+fn mcp_env_name_with_equals_is_a_config_error() {
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_env_name_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mcp.toml");
+    std::fs::write(
+        &path,
+        "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/true\"\nenv = [\"TOKEN=x\"]\n",
+    )
+    .unwrap();
+    let err = Shell::builder()
+        .config_file(&path)
+        .err()
+        .expect("the config is refused");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(err.to_string().contains("[[mcp]] tools"), "{err}");
+    assert!(err.to_string().contains("TOKEN=x"), "{err}");
+}
