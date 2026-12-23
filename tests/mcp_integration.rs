@@ -1090,6 +1090,80 @@ read l
     (dir, path)
 }
 
+/// Whether process `pid` runs: it exists and is not a zombie.
+#[cfg(unix)]
+fn runs(pid: &str) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// Dropping a shell stops the servers its config file started, while the thread and its
+/// runtime live on.
+#[cfg(unix)]
+#[test]
+fn dropping_a_shell_stops_its_mcp_servers() {
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_shell_drop_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_file = dir.join("pid");
+    let script = r#"read l
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
+read l
+read l
+echo $$ > "$1"
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t"}]}}'
+while read l; do :; done
+"#;
+    let server = dir.join("server.sh");
+    std::fs::write(&server, script).unwrap();
+    let path = dir.join("mcp.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/sh\"\nargs = [{:?}, {:?}]\n",
+            server.display().to_string(),
+            pid_file.display().to_string()
+        ),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let shell = local.block_on(&rt, async {
+        let mut shell = Shell::builder()
+            .config_file(&path)
+            .unwrap()
+            .build()
+            .unwrap();
+        let out = shell.run("true").await;
+        assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+        shell
+    });
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(runs(&pid), "the server runs while the shell lives");
+    drop(shell);
+    let mut running = true;
+    for _ in 0..50 {
+        running = runs(&pid);
+        if !running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        !running,
+        "the server still runs after the shell was dropped"
+    );
+    drop(local);
+    drop(rt);
+}
+
 /// `load_config` returns entries that cannot carry `env`, so it refuses a file that sets
 /// one rather than start that server without the variables.
 #[cfg(unix)]

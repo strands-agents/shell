@@ -34,6 +34,22 @@ pub fn set_mcp_clients(clients: Rc<Vec<NamedMcpClient>>) {
     MCP_CLIENTS.with(|c| *c.borrow_mut() = Some(clients));
 }
 
+/// Clear the MCP clients in the thread-local context when they are `clients`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn clear_mcp_clients(clients: &Rc<Vec<NamedMcpClient>>) {
+    // Nothing to clear when the thread is ending and the context is already gone.
+    let set = MCP_CLIENTS.try_with(|c| {
+        let mut c = c.try_borrow_mut().ok()?;
+        if c.as_ref().is_some_and(|set| Rc::ptr_eq(set, clients)) {
+            c.take()
+        } else {
+            None
+        }
+    });
+    // Dropped here, after the borrow has ended.
+    drop(set);
+}
+
 /// Take stdout (fd 1) from the current process.
 pub fn stdout() -> std::io::Result<FdWriter> {
     CURRENT_PROCESS.with(|p| p.borrow_mut().take_writer(STDOUT))

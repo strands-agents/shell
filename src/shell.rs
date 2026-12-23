@@ -328,11 +328,24 @@ pub struct Shell {
     /// shell (see [`Shell::config`]). Never carries secret values.
     config: ShellConfig,
     #[cfg(not(target_arch = "wasm32"))]
-    mcp_clients: Rc<Vec<NamedMcpClient>>,
+    mcp_clients: ShellMcpClients,
     #[cfg(not(target_arch = "wasm32"))]
     mcp_config: Vec<McpServer>,
     /// Aborts the background jobs of `proc` when the shell drops.
     _background_jobs: Tasks,
+}
+
+/// The shell's MCP clients. Dropping them with the shell also takes them out of the
+/// thread's context when they are the ones set there, so their servers stop then and not
+/// only when another shell runs on the thread or the thread ends.
+#[cfg(not(target_arch = "wasm32"))]
+struct ShellMcpClients(Rc<Vec<NamedMcpClient>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ShellMcpClients {
+    fn drop(&mut self) {
+        crate::io::clear_mcp_clients(&self.0);
+    }
 }
 
 impl Shell {
@@ -380,7 +393,7 @@ impl Shell {
             max_file_size: 0,
             config: ShellConfig::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            mcp_clients: Rc::new(Vec::new()),
+            mcp_clients: ShellMcpClients(Rc::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
             mcp_config: Vec::new(),
             _background_jobs: background_jobs,
@@ -426,7 +439,7 @@ impl Shell {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.start_mcp().await;
-            crate::io::set_mcp_clients(self.mcp_clients.clone());
+            crate::io::set_mcp_clients(self.mcp_clients.0.clone());
         }
         let (status, stdout, stderr) =
             exec::execute_capture(self.kernel.clone(), &mut self.proc, input).await;
@@ -461,7 +474,7 @@ impl Shell {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.start_mcp().await;
-            crate::io::set_mcp_clients(self.mcp_clients.clone());
+            crate::io::set_mcp_clients(self.mcp_clients.0.clone());
         }
         let (code, _) = exec::execute(self.kernel.clone(), &mut self.proc, input).await;
         code
@@ -698,6 +711,9 @@ impl Shell {
     /// This is called automatically by [`run()`](Shell::run) and
     /// [`execute()`](Shell::execute), but can be called explicitly
     /// to start servers eagerly (e.g. before an interactive REPL).
+    ///
+    /// The servers stop when the shell is dropped, unless a Lua script that
+    /// is still running holds them.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn start_mcp(&mut self) {
         if self.mcp_config.is_empty() {
@@ -706,8 +722,8 @@ impl Shell {
         let entries = std::mem::take(&mut self.mcp_config);
         match crate::mcp_client::start_servers(&entries).await {
             Ok(clients) => {
-                self.mcp_clients = Rc::new(clients);
-                crate::io::set_mcp_clients(self.mcp_clients.clone());
+                self.mcp_clients = ShellMcpClients(Rc::new(clients));
+                crate::io::set_mcp_clients(self.mcp_clients.0.clone());
             }
             Err(e) => eprintln!("strands-shell: mcp: {e}"),
         }
@@ -1282,7 +1298,7 @@ impl ShellBuilder {
             max_file_size: self.max_file_size,
             config: config_snapshot,
             #[cfg(not(target_arch = "wasm32"))]
-            mcp_clients: Rc::new(Vec::new()),
+            mcp_clients: ShellMcpClients(Rc::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
             mcp_config: self.mcp,
             _background_jobs: background_jobs,
