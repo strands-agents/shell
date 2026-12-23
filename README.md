@@ -263,7 +263,7 @@ command = "/path/to/mcp-server"
 args = ["--stdio"]
 ```
 
-Put a bearer token or a query key in a `[[cred]]` entry rather than in a header given to `curl -H`. Shell attaches a `[[cred]]` credential only to the first request and never on a redirect. With `-L`, `Authorization`, `Cookie` and `Proxy-Authorization` given with `-H` stay on the first origin unless you pass `--location-trusted`, and other headers given with `-H`, such as `X-Api-Key`, follow redirects as in curl. `[[cred]]` has no kind for a custom header, so a request that needs a key in a header such as `X-Api-Key` should not use `-L` when it can be redirected to another host.
+Put a bearer token or a query key in a `[[cred]]` entry rather than in a header given to `curl -H`. Shell attaches a `[[cred]]` credential only to the first request and never on a redirect. With `-L`, `Authorization`, `Cookie` and `Proxy-Authorization` given with `-H` stay on the first origin unless you pass `--location-trusted`, and other headers given with `-H`, such as `X-Api-Key`, follow redirects as in curl. `[[cred]]` has no kind for a custom header, so a request that needs a key in a header such as `X-Api-Key` should not use `-L` when it can be redirected to another origin (another host, port or scheme).
 
 For `[[cred]]` entries with `kind = "query"`, set `param` to the parameter name.
 Supply the original key in `api_key` or in the environment variable named by
