@@ -74,6 +74,10 @@ pub struct VfsConfig {
     pub bind: Vec<BindEntry>,
     #[serde(default)]
     pub cred: Vec<CredEntry>,
+    /// The `[[mcp]]` servers, without their `env` lists: servers started from these
+    /// entries with [`crate::mcp_client::start_clients`] get only the variables in
+    /// [`crate::mcp_client::BASE_ENV`]. [`ShellBuilder::config_file`](crate::ShellBuilder::config_file)
+    /// passes each server the variables its `env` list names.
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(default)]
     pub mcp: Vec<McpConfigEntry>,
@@ -252,6 +256,10 @@ impl std::str::FromStr for UrlAccess {
 }
 
 /// Parse a VFS config from a TOML string.
+///
+/// The [`McpConfigEntry`] values in [`VfsConfig::mcp`] do not carry an `[[mcp]]` table's
+/// `env` list. To start servers with the variables their `env` lists name, load the file
+/// with [`ShellBuilder::config_file`](crate::ShellBuilder::config_file).
 pub fn parse_config(toml_str: &str) -> io::Result<VfsConfig> {
     let config: VfsConfig = toml::from_str(toml_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -375,14 +383,36 @@ pub fn build_vfs(config: &VfsConfig) -> io::Result<Vfs> {
 
 /// Load a VFS config from a TOML file and build the VFS.
 ///
-/// The returned [`McpConfigEntry`] values do not carry each `[[mcp]]` table's `env` list.
-/// Servers started from them with [`crate::mcp_client::start_clients`] get only the
-/// variables in [`crate::mcp_client::BASE_ENV`]; a [`crate::Shell`] built from the same
-/// file passes each server the variables its `env` list names.
+/// The returned [`McpConfigEntry`] values cannot carry an `[[mcp]]` table's `env` list,
+/// so this refuses a file in which any `[[mcp]]` table sets a non-empty `env`, rather
+/// than return a server that would start without those variables. Load such a file with
+/// [`ShellBuilder::config_file`](crate::ShellBuilder::config_file), which passes each
+/// server the variables its `env` list names.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] for a non-empty `[[mcp]]` `env`, as well as
+/// the errors of [`parse_config`], [`resolve_creds`] and [`build_vfs`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_config(path: &Path) -> io::Result<(Vfs, Vec<ResolvedCred>, Vec<McpConfigEntry>)> {
     let content = std::fs::read_to_string(path)?;
     let config = parse_config(&content)?;
+    for (entry, env) in config
+        .mcp
+        .iter()
+        .zip(crate::mcp_client::mcp_env_lists(&content)?)
+    {
+        if !env.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "[[mcp]] {}: load_config cannot pass env to the server; \
+                     load the file with ShellBuilder::config_file",
+                    entry.name
+                ),
+            ));
+        }
+    }
     let creds = resolve_creds(&config.cred)?;
     let mcp = config.mcp.clone();
     let vfs = build_vfs(&config)?;

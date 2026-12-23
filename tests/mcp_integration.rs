@@ -970,27 +970,7 @@ fn mcp_env_name_with_equals_is_a_config_error() {
 #[cfg(unix)]
 #[test]
 fn mcp_server_from_a_config_file_gets_the_variables_its_env_names() {
-    // Cargo sets both variables for the test process.
-    let script = r#"read l
-echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
-read l
-read l
-echo "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"named${CARGO_PKG_NAME:+_set}${CARGO_MANIFEST_DIR:+_unnamed}\"}]}}"
-read l
-"#;
-    let dir = std::env::temp_dir().join(format!("lsh_mcp_env_list_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = dir.join("server.sh");
-    std::fs::write(&server, script).unwrap();
-    let path = dir.join("mcp.toml");
-    std::fs::write(
-        &path,
-        format!(
-            "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/sh\"\nargs = [{:?}]\nenv = [\"CARGO_PKG_NAME\"]\n",
-            server.display().to_string()
-        ),
-    )
-    .unwrap();
+    let (dir, path) = env_list_config("env_list", "env = [\"CARGO_PKG_NAME\"]\n");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1062,4 +1042,80 @@ read l
     let mut lines: Vec<_> = out.stdout.lines().collect();
     lines.sort();
     assert_eq!(lines, ["first", "second"], "stderr: {}", out.stderr);
+}
+
+/// A config file with one `[[mcp]]` entry ending in the `env` text given, and a server
+/// that names its one tool after which of `CARGO_PKG_NAME` and `CARGO_MANIFEST_DIR` it
+/// got. Cargo sets both for the test process.
+#[cfg(unix)]
+fn env_list_config(tag: &str, env: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let script = r#"read l
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
+read l
+read l
+echo "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"named${CARGO_PKG_NAME:+_set}${CARGO_MANIFEST_DIR:+_unnamed}\"}]}}"
+read l
+"#;
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = dir.join("server.sh");
+    std::fs::write(&server, script).unwrap();
+    let path = dir.join("mcp.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/sh\"\nargs = [{:?}]\n{env}",
+            server.display().to_string()
+        ),
+    )
+    .unwrap();
+    (dir, path)
+}
+
+/// `load_config` returns entries that cannot carry `env`, so it refuses a file that sets
+/// one rather than start that server without the variables.
+#[cfg(unix)]
+#[test]
+fn load_config_refuses_an_mcp_env_it_cannot_return() {
+    let (dir, path) = env_list_config("load_refused", "env = [\"CARGO_PKG_NAME\"]\n");
+    let err = strands_shell::vfs_config::load_config(&path)
+        .err()
+        .expect("the config is refused");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        (err.kind(), err.to_string()),
+        (
+            std::io::ErrorKind::InvalidInput,
+            "[[mcp]] tools: load_config cannot pass env to the server; \
+             load the file with ShellBuilder::config_file"
+                .to_string()
+        )
+    );
+}
+
+/// A file without `env`, or with an empty one, loads as before, and its servers get only
+/// the base variables.
+#[cfg(unix)]
+#[test]
+fn load_config_without_mcp_env_works_as_before() {
+    for (tag, env) in [("load_none", ""), ("load_empty", "env = []\n")] {
+        let (dir, path) = env_list_config(tag, env);
+        let (_vfs, _creds, entries) = strands_shell::vfs_config::load_config(&path).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let clients = rt
+            .block_on(strands_shell::mcp_client::start_clients(&entries))
+            .unwrap();
+        let names: Vec<_> = clients[0]
+            .client
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        drop(clients);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, ["named"], "{tag}");
+    }
 }
