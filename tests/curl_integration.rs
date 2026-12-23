@@ -165,7 +165,7 @@ async fn start_redirect_server(location: String) -> String {
     let app = Router::new()
         .route(
             "/redirect",
-            get(move || {
+            any(move || {
                 let location = location.clone();
                 async move { Redirect::temporary(&location) }
             }),
@@ -833,6 +833,80 @@ fn curl_follow_keeps_typed_login_headers_on_a_same_origin_redirect() {
                 env!("CARGO_PKG_VERSION")
             )
         );
+    }));
+}
+
+/// Pins that the typed login headers are matched by name in any letter case.
+#[test]
+fn curl_follow_drops_typed_login_headers_in_any_letter_case() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let target = start_server().await;
+        let source = start_redirect_server(format!("{target}/echo")).await;
+        let mut shell = Shell::builder()
+            .allow_url(&source)
+            .allow_url(&target)
+            .build()
+            .unwrap();
+        let out = shell
+            .run(&format!(
+                "curl -sSL -H 'authorization: Bearer typed' -H 'COOKIE: s=typed' \
+                 -H 'Proxy-authorization: Basic typed' -H 'X-Note: kept' {source}/redirect"
+            ))
+            .await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert_eq!(
+            out.stdout,
+            format!(
+                "method=GET\naccept=*/*\nuser-agent=curl/{} (strands-shell)\nx-note=kept",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }));
+}
+
+/// Pins a `TRACE` request that is redirected: Shell's own credential goes with
+/// no hop, and a typed login header goes only to the first origin unless
+/// `--location-trusted` is given.
+#[test]
+fn curl_trace_redirect_sends_typed_login_headers_by_origin_and_no_credential() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let target = start_server().await;
+        let source = start_redirect_server(format!("{target}/echo")).await;
+        let mut shell = Shell::builder()
+            .allow_url(&source)
+            .allow_url(&target)
+            .credential(
+                format!("{source}/"),
+                strands_shell::CredKind::Bearer,
+                "edition-2026",
+            )
+            .build()
+            .unwrap();
+        // The credential goes with an ordinary request to the first origin.
+        let get = shell.run(&format!("curl -sS {source}/echo")).await;
+        assert!(get.stdout.contains("authorization=Bearer *"), "{}", get.stdout);
+
+        let typed = "-X TRACE -H 'Cookie: s=typed' -H 'X-Note: kept'";
+        for (follow, path, cookie) in [
+            ("", "echo", "cookie=s=typed\n"),
+            ("-L", "redirect", ""),
+            ("--location-trusted", "redirect", "cookie=s=typed\n"),
+        ] {
+            let out = shell
+                .run(&format!("curl -sS {follow} {typed} {source}/{path}"))
+                .await;
+            assert_eq!(out.status, 0, "{follow} {path}: {}", out.stderr);
+            assert_eq!(
+                out.stdout,
+                format!(
+                    "method=TRACE\n{cookie}accept=*/*\nuser-agent=curl/{} (strands-shell)\nx-note=kept",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                "{follow} {path}"
+            );
+        }
     }));
 }
 
