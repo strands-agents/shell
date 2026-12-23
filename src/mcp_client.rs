@@ -111,14 +111,19 @@ async fn write_lines(
 
 /// Read the server's output and hand each reply to the request with its `id`.
 ///
-/// Requests and notifications from the server, and replies to ids no caller waits for,
-/// are skipped. An error reply with a null `id`, which a server sends when it could not
+/// The server's `ping` requests get an empty result and its other requests a "method not
+/// found" error, both through `outgoing`. Notifications from the server, and replies to
+/// ids no caller waits for, are skipped. An error reply with a null `id`, which a server sends when it could not
 /// read a request, cannot name its request, so it ends every request then waiting.
 /// A line that is not UTF-8 or not JSON also ends every waiting request, with an
 /// `InvalidData` error, and reading goes on with the next line. When the output ends,
 /// or reading it fails, every waiting and later request fails, with the read error if
 /// there was one.
-async fn read_replies(stdout: ChildStdout, pending: Arc<std::sync::Mutex<Pending>>) {
+async fn read_replies(
+    stdout: ChildStdout,
+    pending: Arc<std::sync::Mutex<Pending>>,
+    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+) {
     let mut close = CloseOnExit {
         pending,
         error: None,
@@ -157,7 +162,13 @@ async fn read_replies(stdout: ChildStdout, pending: Arc<std::sync::Mutex<Pending
                 continue;
             }
         };
-        if msg.get("method").is_some() {
+        if let Some(method) = msg.get("method") {
+            match msg.get("id") {
+                None | Some(Value::Null) => {}
+                Some(id) => {
+                    let _ = outgoing.send(answer_server_request(id, method));
+                }
+            }
             continue;
         }
         match msg.get("id") {
@@ -174,6 +185,24 @@ async fn read_replies(stdout: ChildStdout, pending: Arc<std::sync::Mutex<Pending
             None => {}
         }
     }
+}
+
+/// The line answering a request from the server: an empty result for `ping`, which every
+/// MCP party must answer, and a "method not found" error for anything else, since this
+/// client offers no capabilities.
+fn answer_server_request(id: &Value, method: &Value) -> Vec<u8> {
+    let answer = if method == "ping" {
+        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "Method not found"},
+        })
+    };
+    let mut line = answer.to_string().into_bytes();
+    line.push(b'\n');
+    line
 }
 
 impl McpClient {
@@ -222,7 +251,7 @@ impl McpClient {
 
         let pending = Arc::new(std::sync::Mutex::new(Pending::default()));
         let (outgoing, lines) = mpsc::unbounded_channel();
-        let reader = tokio::spawn(read_replies(stdout, pending.clone()));
+        let reader = tokio::spawn(read_replies(stdout, pending.clone(), outgoing.clone()));
         let writer = tokio::spawn(write_lines(stdin, lines, pending.clone()));
         let mut client = Self {
             outgoing,
@@ -892,5 +921,61 @@ mod tests {
         .await
         .expect("the second call ended");
         assert_eq!(second.unwrap(), text_result("second"));
+    }
+
+    /// Start a server that sends `request` once the call arrives, saves the line it gets
+    /// back, and only then answers the call. Return the call's result and that line.
+    async fn call_after_server_request(tag: &str, request: &str) -> (Value, Value) {
+        let saved = std::env::temp_dir().join(format!(
+            "lsh_mcp_server_request_{tag}_{}",
+            std::process::id()
+        ));
+        let body = format!(
+            "read l; {}; read l; echo '{request}'; read answer; printf '%s\\n' \"$answer\" > '{}'; {}; read l",
+            list_reply("2", "t"),
+            saved.display(),
+            call_reply("3", "answered"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let called = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the call ended")
+        .unwrap();
+        let answer = std::fs::read_to_string(&saved).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        (called, serde_json::from_str(&answer).unwrap())
+    }
+
+    /// A server may send `ping` before it answers and wait for the answer.
+    #[tokio::test]
+    async fn server_ping_before_the_reply_is_answered() {
+        let (called, answer) =
+            call_after_server_request("ping", r#"{"jsonrpc":"2.0","id":"s1","method":"ping"}"#)
+                .await;
+        assert_eq!(called, text_result("answered"));
+        assert_eq!(answer, json!({"jsonrpc": "2.0", "id": "s1", "result": {}}));
+    }
+
+    /// A request from the server other than `ping` gets a "method not found" error, so a
+    /// server that waits for its answer still answers the call.
+    #[tokio::test]
+    async fn other_server_request_gets_method_not_found() {
+        let (called, answer) = call_after_server_request(
+            "roots",
+            r#"{"jsonrpc":"2.0","id":"s2","method":"roots/list"}"#,
+        )
+        .await;
+        assert_eq!(called, text_result("answered"));
+        assert_eq!(
+            answer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "s2",
+                "error": {"code": -32601, "message": "Method not found"},
+            })
+        );
     }
 }
