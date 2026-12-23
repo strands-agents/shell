@@ -1296,15 +1296,24 @@ impl<'a> ArithParser<'a> {
 
     fn unary(&mut self) -> i64 {
         self.skip_ws();
+        let start = self.pos;
+        if let Some(delta) = self.eat_increment_or_decrement()
+            && matches!(self.peek(), Some('a'..='z' | 'A'..='Z' | '_'))
+        {
+            let name = self.read_name();
+            let val = self.var_val(&name).wrapping_add(delta);
+            self.proc.set_env(&name, val.to_string());
+            return val;
+        }
+
+        // Without a variable, consecutive signs are separate unary operators.
+        self.pos = start;
         match self.peek() {
             Some('-') if self.chars.get(self.pos + 1) != Some(&'=') => {
                 self.pos += 1;
                 -self.unary()
             }
-            Some('+')
-                if self.chars.get(self.pos + 1) != Some(&'=')
-                    && self.chars.get(self.pos + 1) != Some(&'+') =>
-            {
+            Some('+') if self.chars.get(self.pos + 1) != Some(&'=') => {
                 self.pos += 1;
                 self.unary()
             }
@@ -1316,29 +1325,18 @@ impl<'a> ArithParser<'a> {
                 self.pos += 1;
                 !self.unary()
             }
-            _ => self.postfix(),
+            _ => self.primary(),
         }
     }
 
-    fn postfix(&mut self) -> i64 {
-        // Check for pre-increment/decrement
+    fn eat_increment_or_decrement(&mut self) -> Option<i64> {
         if self.eat2('+', '+') {
-            let name = self.read_name();
-            let val = self.var_val(&name) + 1;
-            self.proc.set_env(&name, val.to_string());
-            return val;
+            Some(1)
+        } else if self.eat2('-', '-') {
+            Some(-1)
+        } else {
+            None
         }
-        if self.eat2('-', '-') {
-            let name = self.read_name();
-            let val = self.var_val(&name) - 1;
-            self.proc.set_env(&name, val.to_string());
-            return val;
-        }
-
-        // Post-increment/decrement: only if primary was a variable
-        // We handle this by checking for ++ or -- after primary
-        // but we need the variable name. For simplicity, check the chars.
-        self.primary()
     }
 
     fn read_name(&mut self) -> String {
@@ -1389,7 +1387,12 @@ impl<'a> ArithParser<'a> {
         // Bare variable name
         if ch.is_ascii_alphabetic() || ch == '_' {
             let name = self.read_name();
-            return self.var_val(&name);
+            let val = self.var_val(&name);
+            if let Some(delta) = self.eat_increment_or_decrement() {
+                self.proc
+                    .set_env(&name, val.wrapping_add(delta).to_string());
+            }
+            return val;
         }
 
         0
