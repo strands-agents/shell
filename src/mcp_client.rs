@@ -1311,23 +1311,50 @@ mod tests {
 
     /// A call made after the client is marked closed fails without being sent, even while
     /// the writer task still runs: the mark is set here as the reader sets it, on a server
-    /// that would answer.
+    /// that logs each line it reads and would answer. With the mark taken off again the
+    /// next call is answered, and its request is the only line the server has read.
     #[tokio::test]
     async fn call_on_a_client_marked_closed_is_not_sent() {
+        let log = log_path("marked_closed");
         let body = format!(
-            "read l; {}; while read l; do {}; done",
+            "read l; {}; while read -r l; do printf '%s\\n' \"$l\" >> '{}'; {}; done",
             list_reply("2", "t"),
-            call_reply("3", "sent"),
+            log.display(),
+            call_reply("4", "next"),
         );
         let client = start_fake(&body, &[]).await.unwrap();
         client.pending.lock().unwrap().closed = true;
         let called = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            client.call_tool("t", json!({})),
+            client.call_tool("t", json!({"n": 1})),
         )
         .await
         .expect("the call ended");
         assert_closed(called);
+        client.pending.lock().unwrap().closed = false;
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({"n": 2})),
+        )
+        .await
+        .expect("the next call ended");
+        assert_eq!(next.unwrap(), text_result("next"));
+        // The server logs a line before it answers it, so the log is complete here.
+        let read = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        let read: Vec<Value> = read
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            read,
+            [json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "t", "arguments": {"n": 2}},
+            })]
+        );
     }
 
     /// Read `path` until it holds `done` or five seconds pass.
