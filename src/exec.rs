@@ -1802,23 +1802,28 @@ fn substring(proc: &mut Process, s: &str, spec: &str) -> Option<String> {
 }
 
 /// Expand a here-doc body (like double-quoted context: expand $VAR, $(cmd), `cmd`).
-async fn expand_heredoc_body(os: Arc<dyn Kernel>, proc: &mut Process, body: &str) -> String {
+/// A body nested too deeply is an error; any other `$` that starts no expansion stays literal.
+async fn expand_heredoc_body(
+    os: Arc<dyn Kernel>,
+    proc: &mut Process,
+    body: &str,
+) -> Result<String, String> {
     // Parse the body as if it were inside double quotes
     let mut parts: Vec<WordPart> = Vec::new();
     let mut lit = String::new();
     let mut chars = body.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '$' => {
-                if let Ok(Some(part)) = parser::collect_dollar_pub(&mut chars) {
+            '$' => match parser::collect_dollar_pub(&mut chars) {
+                Ok(Some(part)) => {
                     if !lit.is_empty() {
                         parts.push(WordPart::Literal(std::mem::take(&mut lit)));
                     }
                     parts.push(part);
-                } else {
-                    lit.push('$');
                 }
-            }
+                Err(e) if e == "nesting too deep" => return Err(e),
+                _ => lit.push('$'),
+            },
             '`' => {
                 if !lit.is_empty() {
                     parts.push(WordPart::Literal(std::mem::take(&mut lit)));
@@ -1850,7 +1855,7 @@ async fn expand_heredoc_body(os: Arc<dyn Kernel>, proc: &mut Process, body: &str
     if !lit.is_empty() {
         parts.push(WordPart::Literal(lit));
     }
-    expand_word(os, proc, &parts).await
+    Ok(expand_word(os, proc, &parts).await)
 }
 
 /// Apply expanded redirections to a process. Returns Ok(()) or an error message.
@@ -1938,7 +1943,7 @@ async fn apply_redirects(
                 let content = if *quoted {
                     body.clone()
                 } else {
-                    let content = expand_heredoc_body(os.clone(), proc, body).await;
+                    let content = expand_heredoc_body(os.clone(), proc, body).await?;
                     if let Some(msg) = proc.check_limits() {
                         return Err(msg.trim_start_matches("strands-shell: ").to_string());
                     }
