@@ -766,6 +766,52 @@ fn curl_location_trusted_keeps_typed_login_headers_on_another_origin() {
     }));
 }
 
+/// Pins that each hop is compared with the URL the caller typed: a redirect
+/// that goes to another origin and then back to the first one sends the typed
+/// login headers again on the first origin, as in curl.
+#[test]
+fn curl_follow_sends_typed_login_headers_again_on_a_hop_back_to_the_first_origin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        // `first` redirects to `other`, which redirects back to `first`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = format!("http://{}", listener.local_addr().unwrap());
+        let other = start_redirect_server(format!("{first}/echo")).await;
+        let location = format!("{other}/redirect");
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(move || {
+                    let location = location.clone();
+                    async move { Redirect::temporary(&location) }
+                }),
+            )
+            .route("/echo", any(echo_handler));
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut shell = Shell::builder()
+            .allow_url(&first)
+            .allow_url(&other)
+            .build()
+            .unwrap();
+        let out = shell
+            .run(&format!(
+                "curl -sSL -H 'Authorization: Bearer typed' -H 'Cookie: s=typed' \
+                 -H 'Proxy-Authorization: Basic typed' -H 'X-Note: kept' {first}/redirect"
+            ))
+            .await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert_eq!(
+            out.stdout,
+            format!(
+                "method=GET\nauthorization=Bearer typed\nproxy-authorization=Basic typed\ncookie=s=typed\naccept=*/*\nuser-agent=curl/{} (strands-shell)\nx-note=kept",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }));
+}
+
 /// Pins that a redirect on the same origin still sends the typed login headers.
 #[test]
 fn curl_follow_keeps_typed_login_headers_on_a_same_origin_redirect() {
