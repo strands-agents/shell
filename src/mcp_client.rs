@@ -35,6 +35,11 @@ const QUEUED_ANSWERS: usize = 16;
 /// ends the connection.
 const LINE_BYTES: usize = 64 << 20;
 
+/// How many bytes the `id` of a server request may hold, when it is a string, for the
+/// request to get an answer. An answer repeats the `id`, so this bounds what the waiting
+/// answers hold.
+const ANSWERED_ID_BYTES: usize = 256;
+
 /// One line for the writer task.
 struct Line {
     bytes: Vec<u8>,
@@ -67,12 +72,13 @@ struct Line {
 /// only the one it was meant for, and their queued requests are then skipped. A line from
 /// the server longer than 64 MiB ends the connection.
 ///
-/// The client answers a server request whose `id` is a string or a number: `ping` with an
-/// empty result, and anything else with JSON-RPC error -32601 (method not found). Up to 16
-/// answers wait to be written, before any queued request; when a server sends requests
-/// faster than it reads the answers, the answers beyond those 16 are dropped, so reading
-/// goes on. A server request with a null or missing `id` is a notification and gets no
-/// answer, and neither does one whose `id` is of any other type.
+/// The client answers a server request whose `id` is a number or a string of at most 256
+/// bytes: `ping` with an empty result, and anything else with JSON-RPC error -32601
+/// (method not found). Up to 16 answers wait to be written, before any queued request;
+/// when a server sends requests faster than it reads the answers, the answers beyond those
+/// 16 are dropped, so reading goes on. A server request with a null or missing `id` is a
+/// notification and gets no answer, and neither does one whose `id` is of any other type
+/// or a longer string.
 ///
 /// Dropping the client stops both tasks and closes the server's input at once, without
 /// waiting for the runtime to run again, so the server reads end-of-input and can shut
@@ -417,8 +423,9 @@ async fn write_lines(
 
 /// Read the server's output and hand each reply to the request with its `id`.
 ///
-/// The server's `ping` requests whose `id` is a string or a number get an empty result and
-/// its other requests with such an `id` a "method not found" error, both through `answers`;
+/// The server's `ping` requests whose `id` is a number or a string of at most
+/// [`ANSWERED_ID_BYTES`] get an empty result and its other requests with such an `id` a
+/// "method not found" error, both through `answers`;
 /// an answer that finds that queue full is dropped, so reading never waits on the writer.
 /// Server messages with a method and any other `id`, or none, and replies to ids no caller
 /// waits for, are skipped. An error reply with a null `id`, which a server sends when it
@@ -476,7 +483,7 @@ async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut clos
         if let Some(method) = msg.get("method") {
             drop(pending);
             match msg.get("id") {
-                Some(id) if id.is_string() || id.is_number() => {
+                Some(id) if is_answered_id(id) => {
                     // When the answer queue is full the answer is dropped rather than
                     // waited for: waiting would stop reading, and a server that sends
                     // requests before it reads its input would then block on its output.
@@ -489,7 +496,8 @@ async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut clos
                         break;
                     }
                 }
-                // No `id`, or one that is not a string or a number: nothing to answer.
+                // No `id`, one that is not a string or a number, or a string longer than
+                // the limit: nothing to answer.
                 _ => {}
             }
             continue;
@@ -507,6 +515,16 @@ async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut clos
             }
             None => {}
         }
+    }
+}
+
+/// Whether a server request with this `id` gets an answer: a number, or a string of at
+/// most [`ANSWERED_ID_BYTES`].
+fn is_answered_id(id: &Value) -> bool {
+    match id {
+        Value::Number(_) => true,
+        Value::String(id) => id.len() <= ANSWERED_ID_BYTES,
+        _ => false,
     }
 }
 
@@ -1560,6 +1578,41 @@ mod tests {
         std::fs::remove_file(&saved).unwrap();
         let answer: Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer, json!({"jsonrpc": "2.0", "id": 7, "result": {}}));
+    }
+
+    /// A server request whose `id` is a string longer than [`ANSWERED_ID_BYTES`] gets no
+    /// answer, and one whose `id` has exactly that length does: the first line the server
+    /// reads after sending both is the answer to the second.
+    #[tokio::test]
+    async fn server_request_with_an_id_longer_than_the_limit_gets_no_answer() {
+        let saved = log_path("request_id_length");
+        let longer = "a".repeat(ANSWERED_ID_BYTES + 1);
+        let longest = "b".repeat(ANSWERED_ID_BYTES);
+        let body = format!(
+            "read l; {}; read l; echo '{}'; echo '{}'; read answer; \
+             printf '%s\\n' \"$answer\" > '{}'; {}; read l",
+            list_reply("2", "t"),
+            json!({"jsonrpc": "2.0", "id": longer, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": longest, "method": "ping"}),
+            saved.display(),
+            call_reply("3", "answered"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let called = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the call ended")
+        .unwrap();
+        assert_eq!(called, text_result("answered"));
+        let answer = std::fs::read_to_string(&saved).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            answer,
+            json!({"jsonrpc": "2.0", "id": longest, "result": {}})
+        );
     }
 
     /// Once the server's output has ended the client is marked closed, and a call made
