@@ -1009,3 +1009,57 @@ read l
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(out.stdout, "named_set\n", "stderr: {}", out.stderr);
 }
+
+/// Two `lua` stages of one pipeline share the server, which answers the first call only
+/// after the second arrives.
+#[cfg(unix)]
+#[test]
+fn two_lua_stages_share_one_server_answering_out_of_order() {
+    let script = r#"read l
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
+read l
+read l
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{}}]}}'
+read l
+read l
+echo '{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"second"}]}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"first"}]}}'
+read l
+"#;
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_two_stages_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = dir.join("server.sh");
+    std::fs::write(&server, script).unwrap();
+    let path = dir.join("mcp.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/sh\"\nargs = [{:?}]\n",
+            server.display().to_string()
+        ),
+    )
+    .unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (rt, local) = rt();
+        let out = local.block_on(&rt, async {
+            let mut shell = Shell::builder()
+                .config_file(&path)
+                .unwrap()
+                .build()
+                .unwrap();
+            // `lua` reads all its stdin before it runs, so the second stage reads /dev/null.
+            shell
+                .run(r#"lua -e 'print(require("tools").echo({n = 1}))' | { lua -e 'print(require("tools").echo({n = 2}))' < /dev/null; cat; }"#)
+                .await
+        });
+        let _ = sent.send(out);
+    });
+    let out = received
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("the pipeline ended");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut lines: Vec<_> = out.stdout.lines().collect();
+    lines.sort();
+    assert_eq!(lines, ["first", "second"], "stderr: {}", out.stderr);
+}

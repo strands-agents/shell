@@ -1216,3 +1216,30 @@ print(coroutine.resume(co))"#;
         "events: {events:?}"
     );
 }
+
+/// A call abandoned while its large request is still being written must not stop later
+/// calls to the same server.
+#[cfg(unix)]
+#[test]
+fn call_after_a_call_abandoned_mid_send_ends() {
+    let script = r#"local t = require("tools")
+local co = coroutine.create(function() return t.echo({text = string.rep("a", 300000)}) end)
+coroutine.resume(co)
+print(t.echo({text = "y"}))"#;
+    let (status, out, err, _) =
+        run_lua_with_tools_within(script, 15).expect("the second tool call ended");
+    assert_eq!(status, 0, "stdout: {out} stderr: {err}");
+    assert_eq!(out, "called\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn large_call_not_abandoned_ends() {
+    let script = r#"local t = require("tools")
+print(t.echo({text = string.rep("a", 300000)}))
+print(t.echo({text = "y"}))"#;
+    let (status, out, err, _) =
+        run_lua_with_tools_within(script, 15).expect("both tool calls ended");
+    assert_eq!(status, 0, "stdout: {out} stderr: {err}");
+    assert_eq!(out, "called\ncalled\n");
+}

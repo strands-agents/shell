@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// A tool discovered from an MCP server.
@@ -19,12 +20,14 @@ pub struct McpTool {
 
 /// A running MCP server connection.
 pub struct McpClient {
-    stdin: Mutex<ChildStdin>,
+    /// Whole lines for the task that writes the server's input.
+    outgoing: mpsc::UnboundedSender<Vec<u8>>,
     /// Requests sent and not yet answered, filled by the task that reads the server's output.
     pending: Arc<std::sync::Mutex<Pending>>,
     reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
     _child: Child,
-    next_id: Mutex<u64>,
+    next_id: AtomicU64,
     pub tools: Vec<McpTool>,
 }
 
@@ -32,7 +35,7 @@ pub struct McpClient {
 #[derive(Default)]
 struct Pending {
     waiting: HashMap<u64, oneshot::Sender<io::Result<Value>>>,
-    /// The server's output ended, so no reply will come.
+    /// The connection ended, so no reply will come.
     closed: bool,
 }
 
@@ -53,11 +56,57 @@ impl Drop for Waiting<'_> {
 impl Drop for McpClient {
     fn drop(&mut self) {
         self.reader.abort();
+        self.writer.abort();
     }
 }
 
 fn server_closed() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "MCP server closed")
+}
+
+/// Ends the connection when the task holding it stops, however it stops: every waiting
+/// request fails with `error`, and so does every later one.
+struct CloseOnExit {
+    pending: Arc<std::sync::Mutex<Pending>>,
+    error: Option<io::Error>,
+}
+
+impl Drop for CloseOnExit {
+    fn drop(&mut self) {
+        let error = self.error.take().unwrap_or_else(server_closed);
+        let mut pending = match self.pending.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.closed = true;
+        for (_, waiter) in pending.waiting.drain() {
+            let _ = waiter.send(Err(io::Error::new(error.kind(), error.to_string())));
+        }
+    }
+}
+
+/// Write each line from `lines` to the server's input, whole and in order. Callers only
+/// queue lines, so a caller that stops waiting cannot leave half a line behind. When a
+/// write fails, every waiting and later request fails with that error.
+async fn write_lines(
+    mut stdin: ChildStdin,
+    mut lines: mpsc::UnboundedReceiver<Vec<u8>>,
+    pending: Arc<std::sync::Mutex<Pending>>,
+) {
+    let mut close = CloseOnExit {
+        pending,
+        error: None,
+    };
+    while let Some(line) = lines.recv().await {
+        let written = match stdin.write_all(&line).await {
+            Ok(()) => stdin.flush().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
+            close.error = Some(e);
+            return;
+        }
+    }
 }
 
 /// Read the server's output and hand each reply to the request with its `id`.
@@ -68,6 +117,11 @@ fn server_closed() -> io::Error {
 /// A line that is not JSON also ends every waiting request, with an error. When the
 /// output ends, every waiting and later request fails.
 async fn read_replies(stdout: ChildStdout, pending: Arc<std::sync::Mutex<Pending>>) {
+    let close = CloseOnExit {
+        pending,
+        error: None,
+    };
+    let pending = &close.pending;
     let mut stdout = BufReader::new(stdout);
     let mut line = String::new();
     loop {
@@ -110,12 +164,6 @@ async fn read_replies(stdout: ChildStdout, pending: Arc<std::sync::Mutex<Pending
                 }
             }
             None => {}
-        }
-    }
-    if let Ok(mut pending) = pending.lock() {
-        pending.closed = true;
-        for (_, waiter) in pending.waiting.drain() {
-            let _ = waiter.send(Err(server_closed()));
         }
     }
 }
@@ -165,13 +213,16 @@ impl McpClient {
             .ok_or_else(|| io::Error::other("no stdout"))?;
 
         let pending = Arc::new(std::sync::Mutex::new(Pending::default()));
+        let (outgoing, lines) = mpsc::unbounded_channel();
         let reader = tokio::spawn(read_replies(stdout, pending.clone()));
+        let writer = tokio::spawn(write_lines(stdin, lines, pending.clone()));
         let mut client = Self {
-            stdin: Mutex::new(stdin),
+            outgoing,
             pending,
             reader,
+            writer,
             _child: child,
-            next_id: Mutex::new(1),
+            next_id: AtomicU64::new(1),
             tools: Vec::new(),
         };
 
@@ -188,9 +239,7 @@ impl McpClient {
             .await?;
 
         // Send initialized notification (no response expected)
-        client
-            .notify("notifications/initialized", json!({}))
-            .await?;
+        client.notify("notifications/initialized", json!({}))?;
 
         // List tools
         let result = client.request("tools/list", json!({})).await?;
@@ -218,24 +267,20 @@ impl McpClient {
         Ok(client)
     }
 
-    async fn send(&self, msg: &Value) -> io::Result<()> {
-        let mut stdin = self.stdin.lock().await;
-        let line = serde_json::to_string(msg)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await
+    /// Queue `msg` as one whole line for the writer task. This does not wait, so a caller
+    /// dropped at any point leaves no partial line behind.
+    fn send(&self, msg: &Value) -> io::Result<()> {
+        let mut line =
+            serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        line.push(b'\n');
+        self.outgoing.send(line).map_err(|_| server_closed())
     }
 
-    /// Send a request and wait for its reply. No lock is held while waiting, so other
-    /// requests to the same server go out and get their replies meanwhile.
+    /// Send a request and wait for its reply. The only await is the wait for the reply,
+    /// and no lock is held across it, so other requests to the same server go out and get
+    /// their replies meanwhile, and dropping the call at any point forgets its id.
     async fn request(&self, method: &str, params: Value) -> io::Result<Value> {
-        let id = {
-            let mut next = self.next_id.lock().await;
-            let id = *next;
-            *next += 1;
-            id
-        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, replied) = oneshot::channel();
         {
             let mut pending = self.pending.lock().map_err(|_| server_closed())?;
@@ -253,8 +298,7 @@ impl McpClient {
             "id": id,
             "method": method,
             "params": params,
-        }))
-        .await?;
+        }))?;
 
         let resp = replied.await.map_err(|_| server_closed())??;
         if let Some(err) = resp.get("error") {
@@ -267,13 +311,12 @@ impl McpClient {
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    async fn notify(&self, method: &str, params: Value) -> io::Result<()> {
+    fn notify(&self, method: &str, params: Value) -> io::Result<()> {
         self.send(&json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         }))
-        .await
     }
 
     /// Call a tool by name with the given arguments object.
@@ -656,5 +699,157 @@ mod tests {
         .unwrap();
         assert_eq!(second["content"][0]["text"], "second");
         assert!(client.pending.lock().unwrap().waiting.is_empty());
+    }
+
+    fn call_reply(id: &str, text: &str) -> String {
+        format!(
+            r#"echo "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}""#
+        )
+    }
+
+    /// The result [`call_reply`] sends.
+    fn text_result(text: &str) -> Value {
+        json!({"content": [{"type": "text", "text": text}]})
+    }
+
+    /// Assert that `result` is the error a call gets once the server's connection ended.
+    fn assert_closed(result: io::Result<Value>) {
+        let err = result.expect_err("the call failed");
+        assert_eq!(
+            (err.kind(), err.to_string()),
+            (
+                io::ErrorKind::UnexpectedEof,
+                "MCP server closed".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn call_dropped_mid_write_does_not_corrupt_the_next_request() {
+        // The server waits before it reads, so a 1 MiB request fills the pipe and the call
+        // is dropped part-way through. It answers a line holding two requests, as a glued
+        // partial line would, with a Parse error, and every other request with "ok".
+        let body = format!(
+            r#"read l; {}; sleep 1; while read -r l; do if [ "$(printf '%s\n' "$l" | grep -o '"jsonrpc"' | wc -l)" -ne 1 ]; then echo '{{"jsonrpc":"2.0","id":null,"error":{{"code":-32700,"message":"Parse error"}}}}'; else id=$(printf '%s\n' "$l" | sed 's/^{{"id":\([0-9]*\),.*/\1/'); {}; fi; done"#,
+            list_reply("2", "t"),
+            call_reply("$id", "ok"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.call_tool("t", json!({"text": "a".repeat(1 << 20)})),
+        )
+        .await;
+        assert!(
+            dropped.is_err(),
+            "the first call was dropped before its reply"
+        );
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the next call ended");
+        assert_eq!(next.unwrap(), text_result("ok"));
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
+    }
+
+    /// When the runtime that started the client shuts down, a later call from another
+    /// runtime fails instead of waiting for a reply nobody will route.
+    #[test]
+    fn call_after_the_reader_runtime_shut_down_ends() {
+        let body = format!(
+            "read l; {}; while read l; do {}; done",
+            list_reply("2", "t"),
+            call_reply("3", "x"),
+        );
+        let first = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = first.block_on(start_fake(&body, &[])).unwrap();
+        drop(first);
+        let second = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let called = second.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.call_tool("t", json!({})),
+            )
+            .await
+        });
+        assert_closed(called.expect("the call ended"));
+    }
+
+    #[tokio::test]
+    async fn very_large_reply_arrives() {
+        let body = format!(
+            "read l; {}; read l; printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"'; head -c 8388608 /dev/zero | tr '\\0' a; printf '\"}}]}}}}\\n'; read l",
+            list_reply("2", "t"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let reply = client.call_tool("t", json!({})).await.unwrap();
+        assert_eq!(reply, text_result(&"a".repeat(8 << 20)));
+    }
+
+    /// Replies in reverse order of the requests, mixed with a server request and a
+    /// notification, each reach their own caller.
+    #[tokio::test]
+    async fn out_of_order_replies_with_interleaved_server_messages() {
+        let body = format!(
+            "read l; {}; read l; read l; read l; echo '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}'; {}; echo '{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"}}'; {}; {}; read l",
+            list_reply("2", "t"),
+            call_reply("5", "c"),
+            call_reply("4", "b"),
+            call_reply("3", "a"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let (a, b, c) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                client.call_tool("t", json!({})),
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    client.call_tool("t", json!({})).await
+                },
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    client.call_tool("t", json!({})).await
+                },
+            )
+        })
+        .await
+        .expect("all calls ended");
+        assert_eq!(a.unwrap(), text_result("a"));
+        assert_eq!(b.unwrap(), text_result("b"));
+        assert_eq!(c.unwrap(), text_result("c"));
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
+    }
+
+    /// When the server exits with calls pending, each of them fails, and so does a later
+    /// call.
+    #[tokio::test]
+    async fn server_exit_wakes_every_pending_call() {
+        let body = format!("read l; {}; read l; read l; exit 0", list_reply("2", "t"));
+        let client = start_fake(&body, &[]).await.unwrap();
+        let both = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                client.call_tool("t", json!({})),
+                client.call_tool("t", json!({}))
+            )
+        })
+        .await
+        .expect("both calls ended");
+        assert_closed(both.0);
+        assert_closed(both.1);
+        let later = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the later call ended");
+        assert_closed(later);
     }
 }
