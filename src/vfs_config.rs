@@ -272,7 +272,7 @@ const TRACE_NOTE: &str = "Shell never sends a credential with TRACE or TRACK";
 
 /// Resolve credentials from config, reading env vars as needed.
 pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
-    let mut ignored_methods = false;
+    let mut ignored_methods = Vec::new();
     let resolved = creds
         .iter()
         .map(|c| {
@@ -302,7 +302,9 @@ pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
                     format!("cred {}: {TRACE_NOTE}", c.url),
                 ));
             }
-            ignored_methods |= echoed > 0;
+            if echoed > 0 {
+                ignored_methods.push(c.url.as_str());
+            }
             // Validate that Query credentials have a param
             if matches!(c.kind, CredKind::Query) && c.param.is_none() {
                 return Err(io::Error::new(
@@ -324,10 +326,26 @@ pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    if ignored_methods {
-        eprintln!("strands-shell: cred: ignoring TRACE and TRACK in methods: {TRACE_NOTE}");
+    for url in ignored_methods {
+        if first_trace_warning(url) {
+            eprintln!(
+                "strands-shell: cred {url}: ignoring TRACE and TRACK in methods: {TRACE_NOTE}"
+            );
+        }
     }
     Ok(resolved)
+}
+
+/// Whether this process has not yet warned about `TRACE` or `TRACK` in the
+/// methods of a `[[cred]]` for this URL. An embedder that builds a Shell per
+/// request sees the warning once per URL instead of on every build.
+fn first_trace_warning(url: &str) -> bool {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(url.to_string())
 }
 
 /// Build a VFS from a config.
@@ -396,4 +414,17 @@ pub fn load_config(path: &Path) -> io::Result<(Vfs, Vec<ResolvedCred>, Vec<McpCo
     let mcp = config.mcp.clone();
     let vfs = build_vfs(&config)?;
     Ok((vfs, creds, mcp))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn trace_warning_is_printed_once_per_url() {
+        let url = "https://trace-warning.example/";
+        assert!(super::first_trace_warning(url));
+        assert!(!super::first_trace_warning(url));
+        assert!(super::first_trace_warning(
+            "https://trace-warning.example/v2/"
+        ));
+    }
 }

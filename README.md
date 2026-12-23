@@ -263,7 +263,7 @@ command = "/path/to/mcp-server"
 args = ["--stdio"]
 ```
 
-`methods` limits a `[[cred]]` entry to the listed HTTP methods. Shell never sends a credential with `TRACE` or `TRACK`, whose reply repeats the request. If `methods` lists them next to other methods, Shell ignores them and prints a warning when it loads the config. If it lists nothing else, the config is refused.
+`methods` limits a `[[cred]]` entry to the listed HTTP methods. Shell never sends a credential with `TRACE` or `TRACK`, whose reply repeats the request. If `methods` lists them next to other methods, Shell ignores them and prints a warning naming the entry's URL when it loads the config, once per process for each URL. If it lists nothing else, the config is refused.
 
 For `[[cred]]` entries with `kind = "query"`, set `param` to the parameter name.
 Supply the original key in `api_key` or in the environment variable named by
