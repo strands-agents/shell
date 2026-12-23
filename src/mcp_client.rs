@@ -24,8 +24,8 @@ pub struct McpClient {
     outgoing: mpsc::UnboundedSender<Vec<u8>>,
     /// Requests sent and not yet answered, filled by the task that reads the server's output.
     pending: Arc<std::sync::Mutex<Pending>>,
-    reader: JoinHandle<()>,
-    writer: JoinHandle<()>,
+    _reader: AbortOnDrop,
+    _writer: AbortOnDrop,
     _child: Child,
     next_id: AtomicU64,
     pub tools: Vec<McpTool>,
@@ -53,10 +53,13 @@ impl Drop for Waiting<'_> {
     }
 }
 
-impl Drop for McpClient {
+/// Stops a task when the client that owns it is dropped. Kept in a field rather than in a
+/// `Drop` for [`McpClient`], so callers can still move the public `tools` out of a client.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.reader.abort();
-        self.writer.abort();
+        self.0.abort();
     }
 }
 
@@ -256,8 +259,8 @@ impl McpClient {
         let mut client = Self {
             outgoing,
             pending,
-            reader,
-            writer,
+            _reader: AbortOnDrop(reader),
+            _writer: AbortOnDrop(writer),
             _child: child,
             next_id: AtomicU64::new(1),
             tools: Vec::new(),
