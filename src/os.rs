@@ -1659,7 +1659,8 @@ pub trait Kernel: Send + Sync {
     /// A Lua call to a tool of an `[[mcp]]` server comes here as a command
     /// named after the server's Lua module, with the tool name and the
     /// arguments as JSON for args, so a rule for a command of that name also
-    /// decides the server's tools. An `Err` makes that Lua call fail without
+    /// decides the server's tools. The tool name is the text the server
+    /// listed for it, passed unchanged. An `Err` makes that Lua call fail without
     /// reaching the server. Shell reports the call's result to
     /// [`Kernel::command_finished`] as status 0, or 1 for an error, or to
     /// [`Kernel::command_dropped`] if Lua abandons the call.

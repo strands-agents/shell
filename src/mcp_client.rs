@@ -53,13 +53,14 @@ struct Line {
 /// starts its line sends nothing: the writer skips the line of a caller that no longer
 /// waits. Once the writer has started a line it writes it whole, so a call that fails or
 /// is dropped meanwhile may still have its request run by the server, and its reply, if
-/// one comes, is discarded; the client does not send `notifications/cancelled` for it. When the connection ends, every waiting call fails, including
-/// calls waiting for room, the line being written is cut off, and queued lines are dropped
-/// unwritten. A line from the server that is not UTF-8 or not JSON fails every call
-/// waiting at that moment, not only the one it was meant for, and their queued requests
-/// are then skipped.
-/// The client answers a server request that has a non-null `id`: `ping` with an
-/// empty result, and anything else with JSON-RPC error -32601 (method not found). Up to 16
+/// one comes, is discarded; the client does not send `notifications/cancelled` for it.
+/// When the connection ends, every waiting call fails, including calls waiting for room,
+/// the line being written is cut off, and queued lines are dropped unwritten. A line from
+/// the server that is not UTF-8 or not JSON fails every call waiting at that moment, not
+/// only the one it was meant for, and their queued requests are then skipped.
+///
+/// The client answers a server request that has a non-null `id`: `ping` with an empty
+/// result, and anything else with JSON-RPC error -32601 (method not found). Up to 16
 /// answers wait to be written, before any queued request; when a server sends requests
 /// faster than it reads the answers, the answers beyond those 16 are dropped, so reading
 /// goes on. A server request with a null or missing `id` is a notification and gets no
@@ -129,7 +130,7 @@ struct ServerProcess(Child);
 impl Drop for ServerProcess {
     fn drop(&mut self) {
         // The process is not waited for while the client lives, so its id is still its
-        // own, and its group's, here. `kill_on_drop` then kills it and has it reaped.
+        // own, and its group's, here.
         #[cfg(unix)]
         if let Some(pid) = self.0.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
             // SAFETY: killpg only sends a signal; the group is the one the server leads.
@@ -201,6 +202,10 @@ async fn write_lines(
             let Ok(pending) = close.pending.lock() else {
                 return;
             };
+            // This check and the `closed` arm above overlap: each stops the writer once the
+            // connection has ended. Without them a queued request would still be skipped
+            // below, since its caller has failed by then, and only an answer or a
+            // notification queued before the end could still be written.
             if pending.closed {
                 return;
             }
@@ -230,11 +235,10 @@ async fn write_lines(
 /// answer that finds that queue full is dropped, so reading never waits on the writer.
 /// Notifications from the server, and replies to ids no caller waits for, are skipped. An
 /// error reply with a null `id`, which a server sends when it could not read a request,
-/// cannot name its request, so it ends every request then waiting.
-/// A line that is not UTF-8 or not JSON also ends every waiting request, with an
-/// `InvalidData` error, and reading goes on with the next line. When the output ends,
-/// or reading it fails, every waiting and later request fails, with the read error if
-/// there was one.
+/// cannot name its request, so it ends every request then waiting. A line that is not
+/// UTF-8 or not JSON also ends every waiting request, with an `InvalidData` error, and
+/// reading goes on with the next line. When the output ends, or reading it fails, every
+/// waiting and later request fails, with the read error if there was one.
 async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut close: CloseOnExit) {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -355,6 +359,9 @@ impl McpClient {
         // Its own process group on Unix, so a launcher's children can be stopped with it.
         #[cfg(unix)]
         cmd.process_group(0);
+        // On Unix `ServerProcess` kills the server's whole group when the client drops, so
+        // `kill_on_drop` adds nothing there and no Unix test fails without it. Elsewhere it
+        // is the only kill.
         let mut child = cmd
             .args(args)
             .kill_on_drop(true)
