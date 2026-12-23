@@ -1098,7 +1098,8 @@ impl ShellBuilder {
     /// silently ignored).
     pub fn config_file(mut self, path: impl AsRef<Path>) -> io::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: VfsConfig = crate::vfs_config::parse_config_keeping_mcp_env(&content)?;
+        let (config, mcp_env): (VfsConfig, _) =
+            crate::vfs_config::parse_config_keeping_mcp_env(&content)?;
         self.config.bind.extend(config.bind);
         self.creds.extend(config.cred);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1106,9 +1107,11 @@ impl ShellBuilder {
             config
                 .mcp
                 .into_iter()
-                .zip(crate::mcp_client::mcp_env_lists(&content)?)
+                .zip(mcp_env)
                 .map(|(entry, env)| McpServer { entry, env }),
         );
+        #[cfg(target_arch = "wasm32")]
+        let _ = mcp_env;
         self.config.umask = config.umask;
         self.allowed_url_prefixes.extend(config.allowed_urls);
         if let Some(network) = config.network {

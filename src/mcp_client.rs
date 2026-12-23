@@ -605,72 +605,49 @@ pub struct McpConfigEntry {
     pub args: Vec<String>,
 }
 
-/// An `[[mcp]]` table as written in TOML.
+/// An `[[mcp]]` table as written in TOML, with its `env` list.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct McpConfigToml {
+pub(crate) struct McpConfigToml {
     name: String,
     command: String,
     #[serde(default)]
     args: Vec<String>,
-    /// Read again by [`mcp_env_lists`].
+    /// Names of variables in this process's environment to pass to the server, on top of
+    /// [`BASE_ENV`].
     #[serde(default)]
     env: Vec<String>,
 }
 
-thread_local! {
-    /// Set while [`with_mcp_env_read_separately`] runs.
-    static ENV_READ_SEPARATELY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `parse` with `[[mcp]]` `env` lists accepted, for a caller that reads them itself
-/// with [`mcp_env_lists`]. Anywhere else a non-empty `env` fails to deserialize.
-pub(crate) fn with_mcp_env_read_separately<T>(parse: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ENV_READ_SEPARATELY.with(|flag| flag.set(self.0));
-        }
+impl McpConfigToml {
+    /// The entry and its `env` list, for a caller that passes the list to the server.
+    pub(crate) fn into_entry_and_env(self) -> (McpConfigEntry, Vec<String>) {
+        (
+            McpConfigEntry {
+                name: self.name,
+                command: self.command,
+                args: self.args,
+            },
+            self.env,
+        )
     }
-    let _reset = Reset(ENV_READ_SEPARATELY.with(|flag| flag.replace(true)));
-    parse()
 }
 
+/// An entry cannot carry `env`, so a table that sets a non-empty one is refused rather
+/// than have its variables dropped.
 impl TryFrom<McpConfigToml> for McpConfigEntry {
     type Error = String;
 
     fn try_from(toml: McpConfigToml) -> Result<Self, String> {
-        if !toml.env.is_empty() && !ENV_READ_SEPARATELY.with(|flag| flag.get()) {
+        if !toml.env.is_empty() {
             return Err(format!(
                 "[[mcp]] {}: McpConfigEntry cannot carry env; \
                  load the file with ShellBuilder::config_file",
                 toml.name
             ));
         }
-        Ok(Self {
-            name: toml.name,
-            command: toml.command,
-            args: toml.args,
-        })
+        Ok(toml.into_entry_and_env().0)
     }
-}
-
-/// The `env` list of each `[[mcp]]` table in `toml_str`, in order. Names of variables in
-/// this process's environment to pass to that server, on top of [`BASE_ENV`].
-pub(crate) fn mcp_env_lists(toml_str: &str) -> io::Result<Vec<Vec<String>>> {
-    #[derive(serde::Deserialize)]
-    struct File {
-        #[serde(default)]
-        mcp: Vec<Table>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Table {
-        #[serde(default)]
-        env: Vec<String>,
-    }
-    let file: File = toml::from_str(toml_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    Ok(file.mcp.into_iter().map(|table| table.env).collect())
 }
 
 /// Refuse an `env` name that is empty or contains `=` or NUL, which no variable has.

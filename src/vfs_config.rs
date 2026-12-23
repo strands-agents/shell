@@ -268,21 +268,19 @@ impl std::str::FromStr for UrlAccess {
 /// Returns [`io::ErrorKind::InvalidInput`] for invalid TOML, an unknown key, an invalid
 /// `env` name, or a non-empty `[[mcp]]` `env`.
 pub fn parse_config(toml_str: &str) -> io::Result<VfsConfig> {
-    let config = parse_config_keeping_mcp_env(toml_str)?;
+    let (config, mcp_env) = parse_config_keeping_mcp_env(toml_str)?;
     #[cfg(not(target_arch = "wasm32"))]
-    refuse_mcp_env("parse_config", toml_str, &config)?;
+    refuse_mcp_env("parse_config", &config, &mcp_env)?;
+    #[cfg(target_arch = "wasm32")]
+    let _ = mcp_env;
     Ok(config)
 }
 
-/// Fail when an `[[mcp]]` table in `toml_str` sets a non-empty `env`, which `caller`
-/// cannot pass to the server. The error names the entry and the path that can.
+/// Fail when an `[[mcp]]` table sets a non-empty `env`, which `caller` cannot pass to the
+/// server. The error names the entry and the path that can.
 #[cfg(not(target_arch = "wasm32"))]
-fn refuse_mcp_env(caller: &str, toml_str: &str, config: &VfsConfig) -> io::Result<()> {
-    for (entry, env) in config
-        .mcp
-        .iter()
-        .zip(crate::mcp_client::mcp_env_lists(toml_str)?)
-    {
+fn refuse_mcp_env(caller: &str, config: &VfsConfig, mcp_env: &[Vec<String>]) -> io::Result<()> {
+    for (entry, env) in config.mcp.iter().zip(mcp_env) {
         if !env.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -297,25 +295,79 @@ fn refuse_mcp_env(caller: &str, toml_str: &str, config: &VfsConfig) -> io::Resul
     Ok(())
 }
 
-/// Parse a VFS config from a TOML string, accepting `[[mcp]]` `env` lists. The caller
-/// reads them with [`crate::mcp_client::mcp_env_lists`] and passes them to the servers.
-pub(crate) fn parse_config_keeping_mcp_env(toml_str: &str) -> io::Result<VfsConfig> {
-    let parse = || toml::from_str::<VfsConfig>(toml_str);
+/// [`VfsConfig`] as written in a file: the same fields, with each `[[mcp]]` table's `env`
+/// list kept. Converted by [`split_mcp_env`], whose exhaustive pattern and literal stop
+/// the two structs from drifting apart.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VfsConfigFile {
+    #[serde(default = "default_umask", deserialize_with = "deserialize_octal")]
+    umask: u32,
+    #[serde(default)]
+    bind: Vec<BindEntry>,
+    #[serde(default)]
+    cred: Vec<CredEntry>,
     #[cfg(not(target_arch = "wasm32"))]
-    let parsed = crate::mcp_client::with_mcp_env_read_separately(parse);
+    #[serde(default)]
+    mcp: Vec<crate::mcp_client::McpConfigToml>,
+    #[serde(default)]
+    limits: Option<LimitsConfig>,
+    #[serde(default)]
+    allowed_urls: Vec<String>,
+    #[serde(default)]
+    network: Option<NetworkConfig>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+}
+
+/// The config, and the `env` list of each `[[mcp]]` entry in order.
+fn split_mcp_env(file: VfsConfigFile) -> (VfsConfig, Vec<Vec<String>>) {
+    let VfsConfigFile {
+        umask,
+        bind,
+        cred,
+        #[cfg(not(target_arch = "wasm32"))]
+        mcp,
+        limits,
+        allowed_urls,
+        network,
+        env,
+    } = file;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mcp, mcp_env): (Vec<_>, Vec<_>) = mcp
+        .into_iter()
+        .map(crate::mcp_client::McpConfigToml::into_entry_and_env)
+        .unzip();
     #[cfg(target_arch = "wasm32")]
-    let parsed = parse();
-    let config = parsed.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mcp_env = Vec::new();
+    let config = VfsConfig {
+        umask,
+        bind,
+        cred,
+        #[cfg(not(target_arch = "wasm32"))]
+        mcp,
+        limits,
+        allowed_urls,
+        network,
+        env,
+    };
+    (config, mcp_env)
+}
+
+/// Parse a VFS config from a TOML string, keeping each `[[mcp]]` entry's `env` list, in
+/// order, for a caller that passes the lists to the servers. Each name is checked.
+pub(crate) fn parse_config_keeping_mcp_env(
+    toml_str: &str,
+) -> io::Result<(VfsConfig, Vec<Vec<String>>)> {
+    let file: VfsConfigFile = toml::from_str(toml_str)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let (config, mcp_env) = split_mcp_env(file);
     #[cfg(not(target_arch = "wasm32"))]
-    for (entry, env) in config
-        .mcp
-        .iter()
-        .zip(crate::mcp_client::mcp_env_lists(toml_str)?)
-    {
-        crate::mcp_client::check_env_names(&env)
+    for (entry, env) in config.mcp.iter().zip(&mcp_env) {
+        crate::mcp_client::check_env_names(env)
             .map_err(|e| io::Error::new(e.kind(), format!("[[mcp]] {}: {e}", entry.name)))?;
     }
-    Ok(config)
+    Ok((config, mcp_env))
 }
 
 /// A resolved credential ready for use at runtime.
@@ -440,8 +492,8 @@ pub fn build_vfs(config: &VfsConfig) -> io::Result<Vfs> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_config(path: &Path) -> io::Result<(Vfs, Vec<ResolvedCred>, Vec<McpConfigEntry>)> {
     let content = std::fs::read_to_string(path)?;
-    let config = parse_config_keeping_mcp_env(&content)?;
-    refuse_mcp_env("load_config", &content, &config)?;
+    let (config, mcp_env) = parse_config_keeping_mcp_env(&content)?;
+    refuse_mcp_env("load_config", &config, &mcp_env)?;
     let creds = resolve_creds(&config.cred)?;
     let mcp = config.mcp.clone();
     let vfs = build_vfs(&config)?;

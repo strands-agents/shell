@@ -1181,3 +1181,25 @@ fn deserializing_an_mcp_entry_refuses_an_env_it_cannot_carry() {
         "[[mcp]] tools: McpConfigEntry cannot carry env; load the file with ShellBuilder::config_file"
     );
 }
+
+/// A mistake in an `[[mcp]]` table read by `config_file` keeps its line and column.
+#[test]
+fn config_file_error_in_an_mcp_table_keeps_its_position() {
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_typo_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mcp.toml");
+    std::fs::write(
+        &path,
+        "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/true\"\nenvs = [\"A\"]\n",
+    )
+    .unwrap();
+    let err = Shell::builder()
+        .config_file(&path)
+        .err()
+        .expect("the config is refused");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        err.to_string(),
+        "TOML parse error at line 4, column 1\n  |\n4 | envs = [\"A\"]\n  | ^^^^\nunknown field `envs`, expected one of `name`, `command`, `args`, `env`\n"
+    );
+}
