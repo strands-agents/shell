@@ -23,10 +23,15 @@ pub struct McpTool {
 /// Starting a client spawns two tasks on the current tokio runtime: one writes requests to
 /// the server's stdin, and one reads its stdout and hands each reply to the call with the
 /// same `id`. Calls to one server can therefore be in flight at the same time, and each may
-/// be dropped at any point: its request is still written as one whole line, and its reply,
-/// if one comes, is discarded. The client answers the server's `ping` with an empty result
-/// and any other request from the server with JSON-RPC error -32601 (method not found).
-/// Dropping the client stops both tasks.
+/// be dropped at any point. A dropped call's request, once queued, is still written as one
+/// whole line, so the server may still run it; its reply, if one comes, is discarded.
+/// Requests are written one after another, so a server that reads its input slowly delays
+/// every request queued after the one it is reading. A line from the server that is not
+/// UTF-8 or not JSON fails every call waiting at that moment, not only the one it was
+/// meant for. The client answers a server request that has a non-null `id`: `ping` with an
+/// empty result, and anything else with JSON-RPC error -32601 (method not found). A server
+/// request with a null or missing `id` is a notification and gets no answer. Dropping the
+/// client stops both tasks.
 pub struct McpClient {
     /// Whole lines for the task that writes the server's input.
     outgoing: mpsc::UnboundedSender<Vec<u8>>,
@@ -122,8 +127,8 @@ async fn write_lines(
 
 /// Read the server's output and hand each reply to the request with its `id`.
 ///
-/// The server's `ping` requests get an empty result and its other requests a "method not
-/// found" error, both through `outgoing`. Notifications from the server, and replies to
+/// The server's `ping` requests with a non-null `id` get an empty result and its other
+/// requests with a non-null `id` a "method not found" error, both through `outgoing`. Notifications from the server, and replies to
 /// ids no caller waits for, are skipped. An error reply with a null `id`, which a server sends when it could not
 /// read a request, cannot name its request, so it ends every request then waiting.
 /// A line that is not UTF-8 or not JSON also ends every waiting request, with an
