@@ -1627,6 +1627,15 @@ pub trait Kernel: Send + Sync {
     }
     /// Look up credentials for a URL and HTTP method.
     /// Returns a list of HTTP headers to inject.
+    ///
+    /// `curl` never asks for `TRACE` or `TRACK` and never sends a credential with them,
+    /// because their reply repeats the request. For such a request it instead calls this
+    /// method once for each of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`.
+    /// It uses those values only to mask them in the reply, which may repeat a credential the
+    /// server kept from an earlier request, and does not send them. A kernel that mints a token
+    /// per call or audits lookups therefore sees these calls with no matching request. `curl`
+    /// does not look up a credential that the kernel returns only for another method, so it
+    /// does not mask that credential in a `TRACE` or `TRACK` reply.
     fn resolve_credential(&self, _url: &str, _method: &str) -> Vec<(String, String)> {
         Vec::new()
     }
