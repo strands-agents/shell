@@ -1098,7 +1098,7 @@ impl ShellBuilder {
     /// silently ignored).
     pub fn config_file(mut self, path: impl AsRef<Path>) -> io::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: VfsConfig = crate::vfs_config::parse_config(&content)?;
+        let config: VfsConfig = crate::vfs_config::parse_config_keeping_mcp_env(&content)?;
         self.config.bind.extend(config.bind);
         self.creds.extend(config.cred);
         #[cfg(not(target_arch = "wasm32"))]

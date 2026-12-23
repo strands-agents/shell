@@ -1119,3 +1119,65 @@ fn load_config_without_mcp_env_works_as_before() {
         assert_eq!(names, ["named"], "{tag}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn parse_config_refuses_an_mcp_env_it_cannot_return() {
+    let (dir, path) = env_list_config("parse_refused", "env = [\"CARGO_PKG_NAME\"]\n");
+    let toml = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let err = strands_shell::vfs_config::parse_config(&toml)
+        .err()
+        .expect("the config is refused");
+    assert_eq!(
+        (err.kind(), err.to_string()),
+        (
+            std::io::ErrorKind::InvalidInput,
+            "[[mcp]] tools: parse_config cannot pass env to the server; \
+             load the file with ShellBuilder::config_file"
+                .to_string()
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn parse_config_without_mcp_env_works_as_before() {
+    for (tag, env) in [("parse_none", ""), ("parse_empty", "env = []\n")] {
+        let (dir, path) = env_list_config(tag, env);
+        let toml = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let config = strands_shell::vfs_config::parse_config(&toml).unwrap();
+        let entries: Vec<_> = config
+            .mcp
+            .iter()
+            .map(|e| (e.name.as_str(), e.command.as_str()))
+            .collect();
+        assert_eq!(entries, [("tools", "/bin/sh")], "{tag}");
+    }
+}
+
+/// An entry deserialized on its own cannot carry `env` either, so a non-empty one fails.
+#[test]
+fn deserializing_an_mcp_entry_refuses_an_env_it_cannot_carry() {
+    let entry = |env: serde_json::Value| {
+        serde_json::from_value::<strands_shell::mcp_client::McpConfigEntry>(json!({
+            "name": "tools",
+            "command": "/bin/true",
+            "env": env,
+        }))
+    };
+    assert_eq!(
+        entry(json!(["CARGO_PKG_NAME"])).err().unwrap().to_string(),
+        "[[mcp]] tools: McpConfigEntry cannot carry env; load the file with ShellBuilder::config_file"
+    );
+    assert_eq!(entry(json!([])).unwrap().name, "tools");
+    let config = "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/true\"\nenv = [\"CARGO_PKG_NAME\"]\n";
+    let err = toml::from_str::<strands_shell::vfs_config::VfsConfig>(config)
+        .err()
+        .expect("the config is refused");
+    assert_eq!(
+        err.message(),
+        "[[mcp]] tools: McpConfigEntry cannot carry env; load the file with ShellBuilder::config_file"
+    );
+}

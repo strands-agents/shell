@@ -257,12 +257,55 @@ impl std::str::FromStr for UrlAccess {
 
 /// Parse a VFS config from a TOML string.
 ///
-/// The [`McpConfigEntry`] values in [`VfsConfig::mcp`] do not carry an `[[mcp]]` table's
-/// `env` list. To start servers with the variables their `env` lists name, load the file
-/// with [`ShellBuilder::config_file`](crate::ShellBuilder::config_file).
+/// The [`McpConfigEntry`] values in [`VfsConfig::mcp`] cannot carry an `[[mcp]]` table's
+/// `env` list, so this refuses a config in which any `[[mcp]]` table sets a non-empty
+/// `env`, rather than return a server that would start without those variables. Load such
+/// a file with [`ShellBuilder::config_file`](crate::ShellBuilder::config_file), which
+/// passes each server the variables its `env` list names.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] for invalid TOML, an unknown key, an invalid
+/// `env` name, or a non-empty `[[mcp]]` `env`.
 pub fn parse_config(toml_str: &str) -> io::Result<VfsConfig> {
-    let config: VfsConfig = toml::from_str(toml_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let config = parse_config_keeping_mcp_env(toml_str)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    refuse_mcp_env("parse_config", toml_str, &config)?;
+    Ok(config)
+}
+
+/// Fail when an `[[mcp]]` table in `toml_str` sets a non-empty `env`, which `caller`
+/// cannot pass to the server. The error names the entry and the path that can.
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_mcp_env(caller: &str, toml_str: &str, config: &VfsConfig) -> io::Result<()> {
+    for (entry, env) in config
+        .mcp
+        .iter()
+        .zip(crate::mcp_client::mcp_env_lists(toml_str)?)
+    {
+        if !env.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "[[mcp]] {}: {caller} cannot pass env to the server; \
+                     load the file with ShellBuilder::config_file",
+                    entry.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse a VFS config from a TOML string, accepting `[[mcp]]` `env` lists. The caller
+/// reads them with [`crate::mcp_client::mcp_env_lists`] and passes them to the servers.
+pub(crate) fn parse_config_keeping_mcp_env(toml_str: &str) -> io::Result<VfsConfig> {
+    let parse = || toml::from_str::<VfsConfig>(toml_str);
+    #[cfg(not(target_arch = "wasm32"))]
+    let parsed = crate::mcp_client::with_mcp_env_read_separately(parse);
+    #[cfg(target_arch = "wasm32")]
+    let parsed = parse();
+    let config = parsed.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     #[cfg(not(target_arch = "wasm32"))]
     for (entry, env) in config
         .mcp
@@ -391,28 +434,14 @@ pub fn build_vfs(config: &VfsConfig) -> io::Result<Vfs> {
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::InvalidInput`] for a non-empty `[[mcp]]` `env`, as well as
-/// the errors of [`parse_config`], [`resolve_creds`] and [`build_vfs`].
+/// Returns [`io::ErrorKind::InvalidInput`] for a non-empty `[[mcp]]` `env`, naming
+/// `load_config`, as well as the errors of [`parse_config`], [`resolve_creds`] and
+/// [`build_vfs`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_config(path: &Path) -> io::Result<(Vfs, Vec<ResolvedCred>, Vec<McpConfigEntry>)> {
     let content = std::fs::read_to_string(path)?;
-    let config = parse_config(&content)?;
-    for (entry, env) in config
-        .mcp
-        .iter()
-        .zip(crate::mcp_client::mcp_env_lists(&content)?)
-    {
-        if !env.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "[[mcp]] {}: load_config cannot pass env to the server; \
-                     load the file with ShellBuilder::config_file",
-                    entry.name
-                ),
-            ));
-        }
-    }
+    let config = parse_config_keeping_mcp_env(&content)?;
+    refuse_mcp_env("load_config", &content, &config)?;
     let creds = resolve_creds(&config.cred)?;
     let mcp = config.mcp.clone();
     let vfs = build_vfs(&config)?;

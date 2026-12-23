@@ -475,8 +475,10 @@ pub(crate) async fn start_servers(servers: &[McpServer]) -> io::Result<Vec<Named
 
 /// Config entry for an MCP server (parsed from TOML).
 ///
-/// The entry's `env` list is read from the config file separately (see
-/// [`crate::vfs_config::parse_config`]), so this struct keeps its fields:
+/// The entry's `env` list is read from the config file separately by
+/// [`ShellBuilder::config_file`](crate::ShellBuilder::config_file), so this struct keeps
+/// its fields. Deserializing an entry, or a [`crate::vfs_config::VfsConfig`], any other way
+/// fails for a table with a non-empty `env`, since the entry could not carry it:
 ///
 /// ```
 /// let entry = strands_shell::mcp_client::McpConfigEntry {
@@ -487,7 +489,7 @@ pub(crate) async fn start_servers(servers: &[McpServer]) -> io::Result<Vec<Named
 /// # let _ = entry;
 /// ```
 #[derive(Clone, serde::Deserialize)]
-#[serde(from = "McpConfigToml")]
+#[serde(try_from = "McpConfigToml")]
 pub struct McpConfigEntry {
     pub name: String,
     pub command: String,
@@ -503,17 +505,44 @@ struct McpConfigToml {
     #[serde(default)]
     args: Vec<String>,
     /// Read again by [`mcp_env_lists`].
-    #[serde(default, rename = "env")]
-    _env: Vec<String>,
+    #[serde(default)]
+    env: Vec<String>,
 }
 
-impl From<McpConfigToml> for McpConfigEntry {
-    fn from(toml: McpConfigToml) -> Self {
-        Self {
+thread_local! {
+    /// Set while [`with_mcp_env_read_separately`] runs.
+    static ENV_READ_SEPARATELY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `parse` with `[[mcp]]` `env` lists accepted, for a caller that reads them itself
+/// with [`mcp_env_lists`]. Anywhere else a non-empty `env` fails to deserialize.
+pub(crate) fn with_mcp_env_read_separately<T>(parse: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ENV_READ_SEPARATELY.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(ENV_READ_SEPARATELY.with(|flag| flag.replace(true)));
+    parse()
+}
+
+impl TryFrom<McpConfigToml> for McpConfigEntry {
+    type Error = String;
+
+    fn try_from(toml: McpConfigToml) -> Result<Self, String> {
+        if !toml.env.is_empty() && !ENV_READ_SEPARATELY.with(|flag| flag.get()) {
+            return Err(format!(
+                "[[mcp]] {}: McpConfigEntry cannot carry env; \
+                 load the file with ShellBuilder::config_file",
+                toml.name
+            ));
+        }
+        Ok(Self {
             name: toml.name,
             command: toml.command,
             args: toml.args,
-        }
+        })
     }
 }
 
