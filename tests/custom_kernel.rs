@@ -990,9 +990,10 @@ fn curl_adds_no_kernel_credential_to_trace_or_track() {
     let with_credential: Vec<_> = sent
         .iter()
         .map(|(method, headers)| {
-            let has = headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+            // Check every header, so the credential fails under any name.
+            let has = headers.iter().any(|(name, value)| {
+                name.contains("edition-2026") || value.contains("edition-2026")
+            });
             (method.as_str(), has)
         })
         .collect();

@@ -1314,10 +1314,14 @@ fn curl_sends_no_credential_with_trace_or_track() {
             for method in ["TRACE", "trace", "TRACK"] {
                 let out = shell.run(&format!("curl -sS -X {method} {base}/echo")).await;
                 assert_eq!(out.status, 0, "{kind} {method}: {}", out.stderr);
-                assert!(
-                    out.stdout.contains(&format!("method={method}")),
-                    "{kind} {method}: {}",
-                    out.stdout
+                // The whole echoed request, so a credential under any name fails.
+                assert_eq!(
+                    out.stdout,
+                    format!(
+                        "method={method}\naccept=*/*\nuser-agent=curl/{} (strands-shell)",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    "{kind} {method}"
                 );
                 assert!(!out.stdout.contains(field), "{kind} {method}: {}", out.stdout);
                 assert!(out.stderr.is_empty(), "{kind} {method}: {}", out.stderr);
