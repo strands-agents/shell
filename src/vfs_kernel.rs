@@ -969,6 +969,10 @@ impl Kernel for VfsKernel {
         }
     }
 
+    /// Expand a glob pattern relative to the process cwd. Returns sorted matches.
+    ///
+    /// The list can be incomplete once a limit is reached, so call [`Process::check_limits`]
+    /// before using the matches.
     async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
         let Ok(abs_pattern) = vfs::absolute(&proc.cwd, pattern) else {
             return Vec::new();
