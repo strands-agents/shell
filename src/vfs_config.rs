@@ -267,10 +267,10 @@ pub struct ResolvedCred {
     pub param: Option<String>,
 }
 
-/// Resolve credentials from config, reading env vars as needed.
 /// Why a `[[cred]]` `methods` entry of `TRACE` or `TRACK` never applies.
 const TRACE_NOTE: &str = "Shell never sends a credential with TRACE or TRACK";
 
+/// Resolve credentials from config, reading env vars as needed.
 pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
     let mut ignored_methods = false;
     let resolved = creds
