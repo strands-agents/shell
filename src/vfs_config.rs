@@ -489,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_warning_is_printed_once_per_url() {
+    fn trace_warning_is_printed_once_per_entry_name() {
         let url = "https://trace-warning.example/";
         assert!(super::first_trace_warning(url));
         assert!(!super::first_trace_warning(url));
