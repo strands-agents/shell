@@ -382,16 +382,32 @@ fn build_perl_regex(opts: &mut Opts) -> Result<regex::bytes::Regex, String> {
 }
 
 fn glob_matches(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], t: &[u8]) -> bool {
-        match (p.first(), t.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], t) || (!t.is_empty() && go(p, &t[1..])),
-            (Some(b'?'), Some(_)) => go(&p[1..], &t[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &t[1..]),
-            _ => false,
+    let (p, t) = (pattern.as_bytes(), name.as_bytes());
+    let (mut pi, mut ti) = (0, 0);
+    // Pattern index after the last `*`, and the text index where its run ends.
+    let mut star = None;
+    while ti < t.len() {
+        match p.get(pi) {
+            Some(b'*') => {
+                pi += 1;
+                star = Some((pi, ti));
+            }
+            Some(&c) if c == b'?' || c == t[ti] => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => {
+                // Let the last `*` take one more byte and try again from there.
+                let Some((after, end)) = star else {
+                    return false;
+                };
+                pi = after;
+                ti = end + 1;
+                star = Some((pi, ti));
+            }
         }
     }
-    go(pattern.as_bytes(), name.as_bytes())
+    p[pi..].iter().all(|&c| c == b'*')
 }
 
 fn filename_from_path(path: &str) -> &str {
@@ -758,4 +774,53 @@ async fn cmd_egrep(os: &dyn Kernel, args: &[String]) -> CommandResult {
         .chain(args.iter().cloned())
         .collect();
     cmd_grep(os, &grep_args).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_matches;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn glob_many_stars_without_a_match_is_fast() {
+        let pattern = format!("{}b", "*?".repeat(10));
+        let start = Instant::now();
+        assert!(!glob_matches(&pattern, &"a".repeat(36)));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn glob_matching_rules() {
+        // (pattern, name, matches)
+        let cases = [
+            ("", "", true),
+            ("", "a", false),
+            ("*", "", true),
+            ("?", "", false),
+            ("*ab", "ababab", true),
+            ("*ab", "ababa", false),
+            ("*a?c", "abababc", true),
+            ("a*b*c", "a-b-b-c", true),
+            ("a*b*c", "a-c-b", false),
+            ("ab**", "ab", true),
+            ("ab**?", "ab", false),
+            ("*", ".hidden", true),
+            ("[ab]1", "[ab]1", true),
+            ("[ab]1", "a1", false),
+            (r"\*", r"\x", true),
+            (r"\*", "*", false),
+            ("A*", "abc", false),
+            ("?", "é", false),
+            ("??", "é", true),
+        ];
+        for (pattern, name, expected) in cases {
+            assert_eq!(glob_matches(pattern, name), expected, "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn glob_long_run_of_stars_matches() {
+        assert!(glob_matches(&"*".repeat(100_000), "a"));
+    }
 }

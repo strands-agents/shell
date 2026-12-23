@@ -12973,6 +12973,31 @@ fn vfs_glob_nested_dir() {
     }));
 }
 
+#[test]
+fn vfs_glob_many_stars_without_a_match() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let name = "a".repeat(36);
+        let pattern = format!("{}b", "*?".repeat(10));
+        shell
+            .run(&format!("mkdir /tmp/gs && touch /tmp/gs/{name}"))
+            .await;
+        let start = std::time::Instant::now();
+        let out = shell
+            .run(&format!("cd /tmp/gs; p='{pattern}'; echo $p"))
+            .await;
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(out.stdout, format!("{pattern}\n"));
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 0);
+    }));
+}
+
 // ── exec.rs: remaining uncovered areas ──────────────────────────────
 
 // Nested $(()) in word expansion (lines 457-460)
@@ -13836,6 +13861,31 @@ expect!(
     "mkdir /tmp/ge && echo x > /tmp/ge/a.txt && echo x > /tmp/ge/b.log && grep -r --exclude '*.log' x /tmp/ge",
     "/tmp/ge/a.txt:x"
 );
+
+#[test]
+fn grep_include_glob_many_stars_without_a_match() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let name = "a".repeat(36);
+        let pattern = format!("{}b", "*?".repeat(10));
+        shell
+            .run(&format!("mkdir /tmp/gm && echo x > /tmp/gm/{name}"))
+            .await;
+        let start = std::time::Instant::now();
+        let out = shell
+            .run(&format!("grep -r --include '{pattern}' x /tmp/gm"))
+            .await;
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, 1);
+    }));
+}
 
 // ── ls coverage ─────────────────────────────────────────────────────
 

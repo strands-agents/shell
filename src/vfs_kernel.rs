@@ -969,13 +969,17 @@ impl Kernel for VfsKernel {
         }
     }
 
+    /// Expand a glob pattern relative to the process cwd. Returns sorted matches.
+    ///
+    /// The list can be incomplete once a limit is reached, so call [`Process::check_limits`]
+    /// before using the matches.
     async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
         let Ok(abs_pattern) = vfs::absolute(&proc.cwd, pattern) else {
             return Vec::new();
         };
         let vfs = self.vfs.lock().await;
         let mut results = Vec::new();
-        glob_vfs(&vfs, &abs_pattern, &mut results);
+        glob_vfs(proc, &vfs, &abs_pattern, &mut results);
         // Convert back to relative if pattern was relative
         if !pattern.starts_with('/') {
             let cwd = format!("{}/", proc.cwd.display());
@@ -1824,12 +1828,13 @@ fn make_dev_urandom_fd(proc: &mut Process, flags: &OpenFlags) -> io::Result<Fd> 
 
 // --- glob matching for VFS ---
 
-fn glob_vfs(vfs: &Vfs, pattern: &str, results: &mut Vec<String>) {
+fn glob_vfs(proc: &Process, vfs: &Vfs, pattern: &str, results: &mut Vec<String>) {
     let parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    glob_recurse(vfs, vfs::Ino::from(1u64), "/", &parts, 0, results);
+    glob_recurse(proc, vfs, vfs::Ino::from(1u64), "/", &parts, 0, results);
 }
 
 fn glob_recurse(
+    proc: &Process,
     vfs: &Vfs,
     dir_ino: vfs::Ino,
     dir_path: &str,
@@ -1850,6 +1855,10 @@ fn glob_recurse(
     };
 
     for (name, child_ino) in &entries {
+        // The executor checks the limits again before it uses the results.
+        if proc.check_limits().is_some() {
+            return;
+        }
         if !glob_match_simple(pat, name) {
             continue;
         }
@@ -1865,7 +1874,7 @@ fn glob_recurse(
             if let Ok(inode) = vfs.get(*child_ino)
                 && matches!(inode.data, InodeData::Dir(_))
             {
-                glob_recurse(vfs, *child_ino, &child_path, parts, idx + 1, results);
+                glob_recurse(proc, vfs, *child_ino, &child_path, parts, idx + 1, results);
             }
         }
     }
@@ -1879,15 +1888,31 @@ fn glob_match_simple(pattern: &str, text: &str) -> bool {
 }
 
 fn glob_match_chars(p: &[char], t: &[char]) -> bool {
-    match (p.first(), t.first()) {
-        (None, None) => true,
-        (Some('*'), _) => {
-            glob_match_chars(&p[1..], t) || (!t.is_empty() && glob_match_chars(p, &t[1..]))
+    let (mut pi, mut ti) = (0, 0);
+    // Pattern index after the last `*`, and the text index where its run ends.
+    let mut star = None;
+    while ti < t.len() {
+        match p.get(pi) {
+            Some('*') => {
+                pi += 1;
+                star = Some((pi, ti));
+            }
+            Some(&c) if c == '?' || c == t[ti] => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => {
+                // Let the last `*` take one more character and try again from there.
+                let Some((after, end)) = star else {
+                    return false;
+                };
+                pi = after;
+                ti = end + 1;
+                star = Some((pi, ti));
+            }
         }
-        (Some('?'), Some(_)) => glob_match_chars(&p[1..], &t[1..]),
-        (Some(a), Some(b)) if a == b => glob_match_chars(&p[1..], &t[1..]),
-        _ => false,
     }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 /// Whether a parsed request URL is covered by a `prefix` entry: an allowlist
@@ -2954,5 +2979,76 @@ mod url_access_tests {
         for bad in ["off", "open", "guarded", "Deny", ""] {
             assert!(bad.parse::<UrlAccess>().is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::{Vfs, VfsKernel, glob_match_simple};
+    use crate::os::{Kernel, Process};
+    use crate::vfs::{ROOT_GID, ROOT_UID};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn glob_many_stars_without_a_match_is_fast() {
+        let pattern = format!("{}b", "*?".repeat(10));
+        let start = Instant::now();
+        assert!(!glob_match_simple(&pattern, &"a".repeat(36)));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn glob_matching_rules() {
+        // (pattern, name, matches)
+        let cases = [
+            ("", "", true),
+            ("", "a", false),
+            ("*", "", true),
+            ("?", "", false),
+            ("*ab", "ababab", true),
+            ("*ab", "ababa", false),
+            ("*a?c", "abababc", true),
+            ("a*b*c", "a-b-b-c", true),
+            ("a*b*c", "a-c-b", false),
+            ("ab**", "ab", true),
+            ("ab**?", "ab", false),
+            ("*", ".hidden", true),
+            ("[ab]1", "[ab]1", true),
+            ("[ab]1", "a1", false),
+            (r"\*", r"\x", true),
+            (r"\*", "*", false),
+            ("A*", "abc", false),
+            ("?", "é", true),
+            ("??", "é", false),
+        ];
+        for (pattern, name, expected) in cases {
+            assert_eq!(
+                glob_match_simple(pattern, name),
+                expected,
+                "{pattern} {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_long_run_of_stars_matches() {
+        assert!(glob_match_simple(&"*".repeat(100_000), "a"));
+    }
+
+    #[tokio::test]
+    async fn glob_stops_at_the_deadline() {
+        let mut vfs = Vfs::new();
+        for path in ["/b.txt", "/a.txt", "/c.log"] {
+            vfs.create_file(path, 0o644, ROOT_UID, ROOT_GID).unwrap();
+        }
+        let kernel = VfsKernel::new(vfs, Vec::new());
+        let mut proc = Process::new(PathBuf::from("/"), HashMap::new());
+        assert_eq!(kernel.glob(&proc, "/*.txt").await, ["/a.txt", "/b.txt"]);
+
+        proc.deadline = Some(tokio::time::Instant::now());
+        assert!(kernel.glob(&proc, "/*.txt").await.is_empty());
     }
 }
