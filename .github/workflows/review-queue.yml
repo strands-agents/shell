@@ -13,6 +13,9 @@ on:
       - scripts/review_publication.py
       - scripts/test_collect_review_queue.py
       - .github/strands/pr-risk.*
+      - .github/strands/reviewer-system-prompt.md
+      - .github/strands/review-prompt.cjs
+      - .github/strands/review-components/*.md
       - .github/workflows/auto-strandly-review.yml
       - scripts/test_pr_risk.cjs
       - .github/workflows/bot-pr-review-gate.yml
