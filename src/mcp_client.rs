@@ -114,30 +114,38 @@ async fn write_lines(
 /// Requests and notifications from the server, and replies to ids no caller waits for,
 /// are skipped. An error reply with a null `id`, which a server sends when it could not
 /// read a request, cannot name its request, so it ends every request then waiting.
-/// A line that is not JSON also ends every waiting request, with an error. When the
-/// output ends, every waiting and later request fails.
+/// A line that is not UTF-8 or not JSON also ends every waiting request, with an
+/// `InvalidData` error, and reading goes on with the next line. When the output ends,
+/// or reading it fails, every waiting and later request fails, with the read error if
+/// there was one.
 async fn read_replies(stdout: ChildStdout, pending: Arc<std::sync::Mutex<Pending>>) {
-    let close = CloseOnExit {
+    let mut close = CloseOnExit {
         pending,
         error: None,
     };
-    let pending = &close.pending;
     let mut stdout = BufReader::new(stdout);
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match stdout.read_line(&mut line).await {
-            Ok(0) | Err(_) => break,
+        match stdout.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
             Ok(_) => {}
+            Err(e) => {
+                close.error = Some(io::Error::new(
+                    e.kind(),
+                    format!("reading from the MCP server failed: {e}"),
+                ));
+                break;
+            }
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(mut pending) = pending.lock() else {
+        let Ok(mut pending) = close.pending.lock() else {
             break;
         };
-        let msg: Value = match serde_json::from_str(trimmed) {
+        let msg: Value = match serde_json::from_slice(trimmed) {
             Ok(msg) => msg,
             Err(e) => {
                 for (_, waiter) in pending.waiting.drain() {
@@ -851,5 +859,38 @@ mod tests {
         .await
         .expect("the later call ended");
         assert_closed(later);
+    }
+
+    /// A line that is not UTF-8 fails the waiting call, as a line that is not JSON does,
+    /// and the next call still gets its reply.
+    #[tokio::test]
+    async fn line_that_is_not_utf8_does_not_end_the_connection() {
+        let body = format!(
+            "read l; {}; read l; printf '\\377\\376\\n'; read l; {}; read l",
+            list_reply("2", "t"),
+            call_reply("4", "second"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the first call ended");
+        let err = first.expect_err("the first call failed");
+        assert_eq!(
+            (err.kind(), err.to_string()),
+            (
+                io::ErrorKind::InvalidData,
+                "expected value at line 1 column 1".to_string()
+            )
+        );
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the second call ended");
+        assert_eq!(second.unwrap(), text_result("second"));
     }
 }
