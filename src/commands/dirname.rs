@@ -19,9 +19,15 @@ async fn cmd_dirname(_os: &dyn Kernel, args: &[String]) -> CommandResult {
         }
     }
     let name = name.ok_or("dirname: missing operand")?;
-    let dir = match name.rfind('/') {
-        Some(0) => "/",
-        Some(i) => &name[..i],
+    // POSIX dirname: trailing slashes are ignored, then the last component
+    // and the slashes before it are dropped. Only slashes means the root.
+    let path = name.trim_end_matches('/');
+    let dir = match path.rfind('/') {
+        Some(i) => match path[..i].trim_end_matches('/') {
+            "" => "/",
+            parent => parent,
+        },
+        None if path.is_empty() && !name.is_empty() => "/",
         None => ".",
     };
     let mut w = io::stdout()?;
