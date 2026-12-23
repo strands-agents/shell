@@ -472,6 +472,12 @@ expect!(
     "echo /nonexistent/zzz*",
     "/nonexistent/zzz*"
 );
+expect!(
+    glob_trailing_slash_matches_only_dirs,
+    "mkdir -p /tmp/gts/d /tmp/gts/e; touch /tmp/gts/f; ln -s d /tmp/gts/ld; \
+     ln -s f /tmp/gts/lf; cd /tmp/gts; echo */ d*/ /tmp/gts/e*/ f*/",
+    "d/ e/ ld/ d/ /tmp/gts/e/ f*/"
+);
 
 // ── File operations ─────────────────────────────────────────────────
 
