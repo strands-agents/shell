@@ -7,6 +7,9 @@ use crate::commands::CommandResult;
 use crate::os::{Kernel, Process};
 use crate::prelude::*;
 
+/// Each word adds at most one level to the expression tree, so this bounds its depth.
+const MAX_EXPRESSION_WORDS: usize = 256;
+
 fn exec_fork(proc: &mut Process) -> Process {
     let mut sub = proc.fork();
     sub.depth += 1;
@@ -517,6 +520,10 @@ pub fn builtin_find<'a>(
             paths.push(".".into());
         }
 
+        if filtered.len() > MAX_EXPRESSION_WORDS {
+            proc.err_msg("find: expression too long");
+            return Ok(1);
+        }
         let mut pos = 0;
         let mut expr = match parse_expr(&filtered, &mut pos) {
             Ok(e) => e,

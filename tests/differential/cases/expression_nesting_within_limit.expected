@@ -1,0 +1,20 @@
+status: 0
+stderr: empty
+--- stdout
+7
+7
+1
+7
+1
+7
+7
+7
+cdef
+0
+0
+0
+0
+0
+1
+./hit
+./hit

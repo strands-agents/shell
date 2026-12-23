@@ -15,6 +15,9 @@ use crate::os::{
 };
 use crate::parser::{self, CondTerm, Connector, Item, Redirect, Word, WordPart};
 
+/// How deeply an arithmetic, `[[ ]]` or `test` expression may be nested.
+pub(crate) const MAX_EXPRESSION_NESTING: usize = 32;
+
 /// Foreground tasks that abort on drop when the kernel has a command fallback or the
 /// process is a background job.
 struct ForegroundTasks {
@@ -810,12 +813,18 @@ async fn glob_expand(os: &dyn Kernel, proc: &Process, field: &str, result: &mut 
 
 /// Pre-expand $-prefixed references in an arithmetic expression.
 /// Bare variable names (without $) are left for ArithParser to resolve.
+/// `nesting` is how many `$(( ))` enclose this one.
 fn expand_arith_expr<'a>(
     os: Arc<dyn Kernel>,
     proc: &'a mut Process,
     expr: &'a str,
+    nesting: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + 'a>> {
     Box::pin(async move {
+        if nesting > MAX_EXPRESSION_NESTING {
+            arith_too_deep(proc);
+            return String::new();
+        }
         let mut result = String::new();
         let mut chars = expr.chars().peekable();
         while let Some(&c) = chars.peek() {
@@ -848,7 +857,8 @@ fn expand_arith_expr<'a>(
                                     None => break,
                                 }
                             }
-                            let expanded = expand_arith_expr(os.clone(), proc, &inner).await;
+                            let expanded =
+                                expand_arith_expr(os.clone(), proc, &inner, nesting + 1).await;
                             let val = eval_arith(proc, &expanded);
                             result.push_str(&val.to_string());
                         } else {
@@ -932,6 +942,14 @@ fn expand_arith_expr<'a>(
     })
 }
 
+/// Report arithmetic nested too deeply, once, and fail the expansion.
+fn arith_too_deep(proc: &mut Process) {
+    if !proc.nounset_error {
+        proc.err_msg("strands-shell: arithmetic: nesting too deep");
+        proc.nounset_error = true;
+    }
+}
+
 /// Arithmetic expression evaluator for $((expr)).
 /// Supports: + - * / % ** parentheses, comparison, bitwise, logical, ternary,
 /// assignment operators, comma. Bare variable names resolve to their integer value.
@@ -944,6 +962,7 @@ fn eval_arith(proc: &mut Process, expr: &str) -> i64 {
 struct ArithParser<'a> {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
     proc: &'a mut Process,
 }
 
@@ -952,8 +971,22 @@ impl<'a> ArithParser<'a> {
         Self {
             chars: expr.chars().collect(),
             pos: 0,
+            depth: 0,
             proc,
         }
+    }
+
+    /// Run `f` one level deeper. At the limit, report it and skip the rest of the expression.
+    fn nested(&mut self, f: fn(&mut Self) -> i64) -> i64 {
+        if self.depth == MAX_EXPRESSION_NESTING {
+            arith_too_deep(self.proc);
+            self.pos = self.chars.len();
+            return 0;
+        }
+        self.depth += 1;
+        let val = f(self);
+        self.depth -= 1;
+        val
     }
 
     fn skip_ws(&mut self) {
@@ -1029,7 +1062,7 @@ impl<'a> ArithParser<'a> {
 
             // Check for assignment operators
             if let Some(op) = self.try_assign_op() {
-                let rhs = self.assign();
+                let rhs = self.nested(Self::assign);
                 let val = match op {
                     '=' => rhs,
                     '+' => self.var_val(&name) + rhs,
@@ -1056,7 +1089,10 @@ impl<'a> ArithParser<'a> {
                     'R' => self.var_val(&name) >> rhs, // >>= encoded as 'R'
                     _ => rhs,
                 };
-                self.proc.set_env(&name, val.to_string());
+                // After an expansion error `rhs` is not a real value.
+                if !self.proc.nounset_error {
+                    self.proc.set_env(&name, val.to_string());
+                }
                 return val;
             }
             // Not an assignment — backtrack
@@ -1101,9 +1137,9 @@ impl<'a> ArithParser<'a> {
     fn ternary(&mut self) -> i64 {
         let cond = self.logor();
         if self.eat('?') {
-            let then_val = self.assign();
+            let then_val = self.nested(Self::assign);
             let _ = self.eat(':');
-            let else_val = self.assign();
+            let else_val = self.nested(Self::assign);
             if cond != 0 { then_val } else { else_val }
         } else {
             cond
@@ -1283,7 +1319,7 @@ impl<'a> ArithParser<'a> {
     fn exponent(&mut self) -> i64 {
         let val = self.unary();
         if self.eat2('*', '*') {
-            let exp = self.exponent(); // right-associative
+            let exp = self.nested(Self::exponent); // right-associative
             if exp < 0 {
                 0
             } else {
@@ -1299,22 +1335,22 @@ impl<'a> ArithParser<'a> {
         match self.peek() {
             Some('-') if self.chars.get(self.pos + 1) != Some(&'=') => {
                 self.pos += 1;
-                -self.unary()
+                -self.nested(Self::unary)
             }
             Some('+')
                 if self.chars.get(self.pos + 1) != Some(&'=')
                     && self.chars.get(self.pos + 1) != Some(&'+') =>
             {
                 self.pos += 1;
-                self.unary()
+                self.nested(Self::unary)
             }
             Some('!') if self.chars.get(self.pos + 1) != Some(&'=') => {
                 self.pos += 1;
-                if self.unary() == 0 { 1 } else { 0 }
+                if self.nested(Self::unary) == 0 { 1 } else { 0 }
             }
             Some('~') => {
                 self.pos += 1;
-                !self.unary()
+                !self.nested(Self::unary)
             }
             _ => self.postfix(),
         }
@@ -1363,7 +1399,7 @@ impl<'a> ArithParser<'a> {
         // Parenthesized expression
         if ch == '(' {
             self.pos += 1;
-            let val = self.comma();
+            let val = self.nested(Self::comma);
             let _ = self.eat(')');
             return val;
         }
@@ -1611,6 +1647,7 @@ fn expand_part<'a>(
                         let spec = expand_word(os, proc, word).await;
                         let s = val.as_deref().unwrap_or("");
                         match substring(proc, s, &spec) {
+                            Some(_) if proc.nounset_error => {}
                             Some(sub) => out.push_str(&sub),
                             None => {
                                 let length = spec.split_once(':').map_or(spec.as_str(), |(_, l)| l);
@@ -1636,9 +1673,12 @@ fn expand_part<'a>(
                 out.push_str(output.trim_end_matches('\n'));
             }
             WordPart::Arith(expr) => {
-                let expanded = expand_arith_expr(os, proc, expr).await;
+                let expanded = expand_arith_expr(os, proc, expr, 0).await;
                 let val = eval_arith(proc, &expanded);
-                out.push_str(&val.to_string());
+                // After an expansion error `val` is not a real value.
+                if !proc.nounset_error {
+                    out.push_str(&val.to_string());
+                }
             }
             WordPart::Tilde(user) => {
                 if user.is_empty() {
@@ -1939,6 +1979,9 @@ async fn apply_redirects(
                     body.clone()
                 } else {
                     let content = expand_heredoc_body(os.clone(), proc, body).await;
+                    if proc.nounset_error {
+                        return Err("here-document: expansion failed".to_string());
+                    }
                     if let Some(msg) = proc.check_limits() {
                         return Err(msg.trim_start_matches("strands-shell: ").to_string());
                     }
@@ -2430,6 +2473,10 @@ async fn run_capturing_status(
                                 format!("strands-shell: {msg}\n"),
                             ))
                             .await;
+                            // A failed expansion in the here-document stops this script too.
+                            if sub.nounset_error {
+                                flow = Some(ControlFlow::Exit(2));
+                            }
                             (1, String::new())
                         } else {
                             let inner_cl = vec![(*item.clone(), None)];
@@ -2637,7 +2684,13 @@ async fn execute_item(
         }
         Item::For { var, words, body } => Box::pin(execute_for(os, proc, var, words, body)).await,
         Item::Case { word, arms } => Box::pin(execute_case(os, proc, word, arms)).await,
-        Item::Conditional(terms) => Ok(Box::pin(execute_conditional(os, proc, terms)).await),
+        Item::Conditional(terms) => {
+            let exit = Box::pin(execute_conditional(os, proc, terms)).await;
+            if std::mem::take(&mut proc.nounset_error) {
+                return Err(ControlFlow::Exit(exit));
+            }
+            Ok(exit)
+        }
         Item::Function { name, body } => {
             proc.set_function(name, body.clone());
             Ok(0)
@@ -2741,6 +2794,10 @@ async fn execute_item(
                     drop(aside);
                     let msg = format!("strands-shell: {msg}\n");
                     Box::pin(write_caller(proc, STDERR, msg)).await;
+                    // The here-document is expanded in this shell, so its error stops the script.
+                    if std::mem::take(&mut proc.nounset_error) {
+                        return Err(ControlFlow::Exit(2));
+                    }
                     return Ok(1);
                 }
             }
@@ -2979,8 +3036,19 @@ async fn execute_conditional(os: Arc<dyn Kernel>, proc: &mut Process, terms: &[C
         proc.err_msg("strands-shell: [[: `=~` is not supported");
         return 2;
     }
+    let parens = terms
+        .iter()
+        .filter(|term| is_cond_operator(Some(term), "("));
+    if parens.count() > MAX_EXPRESSION_NESTING {
+        proc.err_msg("strands-shell: [[: too many parentheses");
+        return 2;
+    }
     let mut pos = 0;
-    match conditional_or(os, proc, terms, &mut pos).await {
+    let result = conditional_or(os, proc, terms, &mut pos).await;
+    if proc.nounset_error {
+        return 2;
+    }
+    match result {
         Ok(_) if pos < terms.len() => {
             proc.err_msg(&format!(
                 "strands-shell: [[: unexpected `{}`",
@@ -3102,11 +3170,12 @@ fn conditional_not<'a>(
     pos: &'a mut usize,
 ) -> ConditionalResult<'a> {
     Box::pin(async move {
-        if is_cond_operator(terms.get(*pos), "!") {
+        let mut negated = false;
+        while is_cond_operator(terms.get(*pos), "!") {
             *pos += 1;
-            return Ok(!conditional_not(os, proc, terms, pos).await?);
+            negated = !negated;
         }
-        conditional_primary(os, proc, terms, pos).await
+        Ok(conditional_primary(os, proc, terms, pos).await? != negated)
     })
 }
 
@@ -3146,6 +3215,10 @@ fn conditional_primary<'a>(
         let Some(first) = terms.get(*pos) else {
             return Err(ConditionalSyntax("expected an operand".into()));
         };
+        // After an expansion error the result so far is not real, so evaluate no more.
+        if proc.nounset_error {
+            return Err(ConditionalSyntax(String::new()));
+        }
         if is_cond_operator(Some(first), "(") {
             *pos += 1;
             let result = conditional_or(os, proc, terms, pos).await?;
@@ -3535,12 +3608,14 @@ where
         }
     }
     if let Err(msg) = apply_redirects(&os, &mut io_proc, &redirects).await {
+        // Messages from expanding a here-document come first.
+        let pending = std::mem::take(&mut io_proc.captured_stderr);
         drop(io_proc);
         tokio::task::yield_now().await;
         Box::pin(write_caller(
             proc,
             STDERR,
-            format!("strands-shell: {msg}\n"),
+            format!("{pending}strands-shell: {msg}\n"),
         ))
         .await;
         return None;
@@ -3771,6 +3846,10 @@ async fn execute_pipeline_checked(
                     } else {
                         proc.last_exit
                     };
+                    // An expansion error in the argument stops the shell, as in any other command.
+                    if std::mem::take(&mut proc.nounset_error) {
+                        return Err(ControlFlow::Exit(2));
+                    }
                     return Err(ControlFlow::Exit(n));
                 }
                 "return" => {
@@ -3827,6 +3906,9 @@ async fn execute_pipeline_checked(
                         });
                         if let Err(msg) = apply_redirects(&os, proc, &redirs).await {
                             proc.err_msg(&format!("strands-shell: exec: {msg}"));
+                            if std::mem::take(&mut proc.nounset_error) {
+                                return Err(ControlFlow::Exit(2));
+                            }
                             return Ok(1);
                         }
                         return Ok(0);
@@ -4310,7 +4392,9 @@ async fn run_pipeline(
                 if caller_stderr && let Some(tx) = shell_proc.stderr_channel() {
                     shell_proc.set_err_tx(tx);
                 }
-                shell_proc.err_msg(&format!("strands-shell: {e}"));
+                // Messages from expanding a here-document come first.
+                let pending = &io_proc.captured_stderr;
+                shell_proc.write_stderr(&format!("{pending}strands-shell: {e}\n"));
                 shell_proc.clear_err_tx();
                 give_stdin(shell_proc, kept_stdin);
                 shell_proc.pop_prefix_scope();
@@ -4545,6 +4629,9 @@ async fn run_pipeline(
     // Apply redirections to each stage
     for (i, redirs) in expanded_redirects.iter().enumerate() {
         if let Err(e) = apply_redirects(&os, &mut procs[i], redirs).await {
+            while let Ok(text) = stderr_rxs[i].try_recv() {
+                shell_proc.write_stderr(&String::from_utf8_lossy(&text));
+            }
             shell_proc.err_msg(&format!("strands-shell: {e}"));
             if redirects_stdin {
                 give_stdin(shell_proc, kept_stdin);
