@@ -264,6 +264,11 @@ def test_negative_or_nonfinite_timeout_raises_value_error(bad):
         strands_shell.Shell(timeout=bad)
 
 
+def test_too_large_timeout_raises_value_error():
+    with pytest.raises(ValueError, match="not too large"):
+        strands_shell.Shell(timeout=1e300)
+
+
 def test_omitted_and_positive_timeout_allowed():
     # Omitted timeout => no limit; a positive value => bounded. Both build.
     assert strands_shell.Shell().run("echo ok").stdout.strip() == "ok"

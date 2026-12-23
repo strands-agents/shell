@@ -401,8 +401,8 @@ class Shell:
         if timeout is not None:
             # Reject non-positive / non-finite up front: zero would expire every
             # command immediately (there is no "unlimited" sentinel — omit
-            # timeout instead), and a negative/NaN/inf value would panic the
-            # native Duration::from_secs_f64 across the FFI boundary.
+            # timeout instead), and a negative/NaN/inf value is not a length
+            # of time. The native builder rejects a value that is too large.
             if not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError(
                     "timeout must be a positive, finite number of seconds "

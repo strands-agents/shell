@@ -22,7 +22,7 @@
 use std::sync::Mutex;
 use std::sync::mpsc as std_mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::*;
 use napi::tokio::sync::oneshot;
@@ -333,7 +333,17 @@ impl ShellBuilder {
     /// Set timeout in seconds.
     #[napi]
     pub fn timeout(&self, seconds: f64) -> Result<&Self> {
-        self.chain(|b| b.timeout(Duration::from_secs_f64(seconds)))
+        // The deadline is the current time plus this, so the sum must fit too.
+        let duration = Duration::try_from_secs_f64(seconds)
+            .ok()
+            .filter(|d| Instant::now().checked_add(*d).is_some())
+            .ok_or_else(|| {
+                Error::new(
+                    Status::InvalidArg,
+                    "timeout must be a non-negative number of seconds and not too large",
+                )
+            })?;
+        self.chain(|b| b.timeout(duration))
     }
 
     /// Set max recursion depth for functions/subshells.
