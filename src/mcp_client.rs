@@ -1130,17 +1130,19 @@ mod tests {
         assert_eq!(reply, text_result(&"a".repeat(8 << 20)));
     }
 
-    /// A line from the server longer than [`LINE_BYTES`] ends the connection: the call
-    /// waiting then fails with an error that says so, and a later call fails as closed.
+    /// A line from the server longer than [`LINE_BYTES`] ends the connection as soon as
+    /// that many bytes have come, without waiting for the line's end: the call waiting
+    /// then fails with an error that says so, and a later call fails as closed.
     #[tokio::test]
     async fn line_longer_than_the_limit_ends_the_connection() {
+        // The server sends more than the limit with no newline and then waits.
         let body = format!(
-            "read l; {}; read l; printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"'; head -c {LINE_BYTES} /dev/zero | tr '\\0' a; printf '\"}}]}}}}\\n'; read l",
+            "read l; {}; read l; printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"'; head -c {LINE_BYTES} /dev/zero | tr '\\0' a; read l",
             list_reply("2", "t"),
         );
         let client = start_fake(&body, &[]).await.unwrap();
         let err = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(20),
             client.call_tool("t", json!({})),
         )
         .await
