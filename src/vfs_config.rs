@@ -267,11 +267,16 @@ pub struct ResolvedCred {
     pub param: Option<String>,
 }
 
+/// Why a `[[cred]]` `methods` entry of `TRACE` or `TRACK` never applies.
+const TRACE_NOTE: &str = "Shell never sends a credential with TRACE or TRACK";
+
 /// Resolve credentials from config, reading env vars as needed.
 pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
-    creds
+    let mut ignored_methods = Vec::new();
+    let resolved = creds
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(index, c)| {
             let api_key = if let Some(ref key) = c.api_key {
                 key.clone()
             } else if let Some(ref env_var) = c.api_key_env {
@@ -287,6 +292,20 @@ pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
                     "cred: must specify api_key or api_key_env",
                 ));
             };
+            let echoed = c
+                .methods
+                .iter()
+                .filter(|m| crate::http_credentials::echoes_request(m))
+                .count();
+            if echoed > 0 && echoed == c.methods.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("cred {}: {TRACE_NOTE}", cred_label(index, &c.url)),
+                ));
+            }
+            if echoed > 0 {
+                ignored_methods.push(cred_label(index, &c.url));
+            }
             // Validate that Query credentials have a param
             if matches!(c.kind, CredKind::Query) && c.param.is_none() {
                 return Err(io::Error::new(
@@ -296,13 +315,73 @@ pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
             }
             Ok(ResolvedCred {
                 url: c.url.clone(),
-                methods: c.methods.iter().map(|m| m.to_uppercase()).collect(),
+                methods: c
+                    .methods
+                    .iter()
+                    .filter(|m| !crate::http_credentials::echoes_request(m))
+                    .map(|m| m.to_uppercase())
+                    .collect(),
                 kind: c.kind,
                 api_key,
                 param: c.param.clone(),
             })
         })
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    for label in ignored_methods {
+        if first_trace_warning(&label) {
+            eprintln!(
+                "strands-shell: cred {label}: ignoring TRACE and TRACK in methods: {TRACE_NOTE}"
+            );
+        }
+    }
+    Ok(resolved)
+}
+
+/// How a message names a `[[cred]]` entry: the scheme, host, port and path of its URL.
+/// A URL's user name, password, query and fragment are left out of messages. An entry
+/// whose URL does not parse is named by its position among the Shell's credentials, counted
+/// from 1: those added with `.credential(...)` and those from a config file, in the order added.
+fn cred_label(index: usize, url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) if parsed.has_host() => {
+            let host = parsed.host_str().unwrap_or_default();
+            let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{}://{host}{port}{}", parsed.scheme(), parsed.path())
+        }
+        _ => format!("#{}", index + 1),
+    }
+}
+
+/// Whether this process has not yet warned about `TRACE` or `TRACK` in the
+/// methods of the `[[cred]]` that messages name `label`. An embedder that builds a
+/// Shell per request sees the warning once per entry instead of on every build.
+/// Entries with the same name share one warning. That includes two entries whose
+/// URLs do not parse and that sit at the same position in different configs.
+fn first_trace_warning(label: &str) -> bool {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    record_trace_warning(
+        &mut WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        label,
+    )
+}
+
+/// How many entry names the process remembers having warned about.
+const WARNED_LIMIT: usize = 1024;
+
+/// Whether `label` is not in `warned` yet. It is added while `warned` holds fewer
+/// than [`WARNED_LIMIT`] names, so the set stays small in a process that keeps
+/// loading new entries. A name that no longer fits is warned about on every load.
+fn record_trace_warning(warned: &mut std::collections::BTreeSet<String>, label: &str) -> bool {
+    if warned.contains(label) {
+        return false;
+    }
+    if warned.len() < WARNED_LIMIT {
+        warned.insert(label.to_string());
+    }
+    true
 }
 
 /// Build a VFS from a config.
@@ -371,4 +450,98 @@ pub fn load_config(path: &Path) -> io::Result<(Vfs, Vec<ResolvedCred>, Vec<McpCo
     let mcp = config.mcp.clone();
     let vfs = build_vfs(&config)?;
     Ok((vfs, creds, mcp))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Pins that TRACE and TRACK leave a credential's methods at load, so the
+    /// kernel's own TRACE check is not the only thing keeping them out.
+    #[test]
+    fn trace_and_track_are_removed_from_credential_methods() {
+        let entry = super::CredEntry {
+            url: "https://trace-methods.example/".into(),
+            methods: vec![
+                "get".into(),
+                " Trace ".into(),
+                "TRACK".into(),
+                "post".into(),
+            ],
+            kind: super::CredKind::Bearer,
+            api_key: Some("catalog-fixture".into()),
+            api_key_env: None,
+            param: None,
+        };
+        let resolved = super::resolve_creds(&[entry]).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].methods, ["GET", "POST"]);
+    }
+
+    #[test]
+    fn a_message_names_a_cred_without_its_user_password_or_query() {
+        assert_eq!(
+            super::cred_label(0, "https://user:pw@api.example.com:8443/v1/?key=abc#frag"),
+            "https://api.example.com:8443/v1/"
+        );
+        assert_eq!(
+            super::cred_label(0, "https://api.example.com"),
+            "https://api.example.com/"
+        );
+        assert_eq!(super::cred_label(2, "user:pw@no scheme?key=abc"), "#3");
+        assert_eq!(super::cred_label(0, "mailto:someone?key=abc"), "#1");
+    }
+
+    #[test]
+    fn a_trace_only_cred_is_refused_without_its_user_password_or_query() {
+        let entry = super::CredEntry {
+            url: "https://user:pw@trace-only.example/v1/?key=abc".into(),
+            methods: vec!["TRACE".into()],
+            kind: super::CredKind::Bearer,
+            api_key: Some("catalog-fixture".into()),
+            api_key_env: None,
+            param: None,
+        };
+        let Err(error) = super::resolve_creds(&[entry]) else {
+            panic!("a TRACE-only cred resolved");
+        };
+        assert_eq!(
+            error.to_string(),
+            "cred https://trace-only.example/v1/: Shell never sends a credential with TRACE or TRACK"
+        );
+    }
+
+    #[test]
+    fn trace_warning_is_printed_once_per_entry_name() {
+        let url = "https://trace-warning.example/";
+        assert!(super::first_trace_warning(url));
+        assert!(!super::first_trace_warning(url));
+        assert!(super::first_trace_warning(
+            "https://trace-warning.example/v2/"
+        ));
+    }
+
+    #[test]
+    fn trace_warning_names_are_remembered_up_to_a_limit() {
+        let mut warned = std::collections::BTreeSet::new();
+        for n in 0..super::WARNED_LIMIT {
+            assert!(super::record_trace_warning(
+                &mut warned,
+                &format!("https://{n}.example/")
+            ));
+        }
+        // A name past the limit is not remembered, so it is reported each time.
+        assert!(super::record_trace_warning(
+            &mut warned,
+            "https://later.example/"
+        ));
+        assert!(super::record_trace_warning(
+            &mut warned,
+            "https://later.example/"
+        ));
+        assert_eq!(warned.len(), super::WARNED_LIMIT);
+        // The names that fit are still reported once.
+        assert!(!super::record_trace_warning(
+            &mut warned,
+            "https://0.example/"
+        ));
+    }
 }

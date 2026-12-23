@@ -1322,6 +1322,11 @@ impl Kernel for VfsKernel {
         let Ok(parsed) = url::Url::parse(url) else {
             return Vec::new();
         };
+        // The reply to TRACE or TRACK is the request itself, so a credential
+        // on it reaches the caller. RFC 9110 9.3.8 forbids sending one.
+        if crate::http_credentials::echoes_request(method) {
+            return Vec::new();
+        }
         let method_upper = method.to_uppercase();
         for cred in &self.creds {
             if !url_matches_prefix(&parsed, &cred.url) {
@@ -2571,6 +2576,40 @@ mod url_safety_tests {
             "http://h.example.com/v1",
             "http://h.example.com/v1"
         ));
+    }
+
+    #[test]
+    fn no_credential_for_a_method_that_repeats_the_request() {
+        use crate::os::Kernel;
+        use crate::vfs_config::{CredKind, ResolvedCred};
+
+        let credential = |methods: Vec<String>| ResolvedCred {
+            url: "http://127.0.0.1/".into(),
+            methods,
+            kind: CredKind::Bearer,
+            api_key: "test-value".into(),
+            param: None,
+        };
+        // A credential listed for TRACE is withheld as well.
+        for methods in [Vec::new(), vec!["TRACE".into(), "TRACK".into()]] {
+            let kernel = super::VfsKernel::new(super::Vfs::new(), vec![credential(methods)]);
+            let url = "http://127.0.0.1/v1/";
+            for method in ["TRACE", "trace", "Trace", "TRACK", "track", " TRACE "] {
+                assert!(
+                    kernel.resolve_credential(url, method).is_empty(),
+                    "{method}"
+                );
+            }
+        }
+        let kernel = super::VfsKernel::new(super::Vfs::new(), vec![credential(Vec::new())]);
+        for method in ["GET", "POST", "OPTIONS", "TRACES"] {
+            assert!(
+                !kernel
+                    .resolve_credential("http://127.0.0.1/v1/", method)
+                    .is_empty(),
+                "{method}"
+            );
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use axum::{
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 use strands_shell::os::{
     DirEntry, Fd, FileStat, HttpRequest, HttpResponse, Kernel, OpenFlags, Process,
@@ -1459,6 +1460,241 @@ param = "api_key"
             "stdout: {}",
             out.stdout
         );
+    }));
+}
+
+/// Pins that a request whose reply repeats it carries no credential, so the
+/// server never receives one to send back.
+#[test]
+fn curl_sends_no_credential_with_trace_or_track() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_server().await;
+        let dir = TestDir::new("lsh_trace_cred_test");
+        for (kind, extra, ordinary) in [
+            ("bearer", "", "authorization=Bearer *"),
+            ("query", "param = \"api_key\"", "query_api_key=*"),
+        ] {
+            let config_path = dir.join(format!("{kind}.toml"));
+            std::fs::write(
+                &config_path,
+                format!(
+                    "[[cred]]\nurl = \"{base}/\"\nkind = \"{kind}\"\napi_key = \"edition-2026\"\n{extra}\n"
+                ),
+            )
+            .unwrap();
+            let mut shell = Shell::builder()
+                .allow_url(&base)
+                .config_file(&config_path)
+                .unwrap()
+                .build()
+                .unwrap();
+            for method in ["TRACE", "trace", "TRACK"] {
+                let out = shell.run(&format!("curl -sS -X {method} {base}/echo")).await;
+                assert_eq!(out.status, 0, "{kind} {method}: {}", out.stderr);
+                // Everything the echo route prints: the method, the query, the body
+                // and the headers it lists, `Authorization` among them.
+                assert_eq!(
+                    out.stdout,
+                    format!(
+                        "method={method}\naccept=*/*\nuser-agent=curl/{} (strands-shell)",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    "{kind} {method}"
+                );
+                assert!(out.stderr.is_empty(), "{kind} {method}: {}", out.stderr);
+            }
+            // The credential still goes with an ordinary request.
+            let out = shell.run(&format!("curl -sS {base}/echo")).await;
+            assert!(out.stdout.contains(ordinary), "{kind}: {}", out.stdout);
+        }
+    }));
+}
+
+#[test]
+fn credential_listing_only_trace_or_track_is_a_config_error() {
+    let dir = TestDir::new("lsh_trace_methods_test");
+    for methods in [r#"["TRACE"]"#, r#"["track", " Trace "]"#] {
+        let config_path = dir.join("cred.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[[cred]]\nurl = \"https://api.example.com/\"\nmethods = {methods}\nkind = \"bearer\"\napi_key = \"edition-2026\"\n"
+            ),
+        )
+        .unwrap();
+        let err = Shell::builder()
+            .config_file(&config_path)
+            .unwrap()
+            .build()
+            .err()
+            .expect("the config is refused");
+        assert!(
+            err.to_string()
+                .contains("Shell never sends a credential with TRACE or TRACK"),
+            "{methods}: {err}"
+        );
+    }
+}
+
+/// Pins that a credential listing TRACE next to other methods still loads and
+/// applies to those methods, and never to TRACE.
+#[test]
+fn credential_listing_trace_with_other_methods_loads_without_trace() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let base = start_server().await;
+        let dir = TestDir::new("lsh_trace_and_get_test");
+        let config_path = dir.join("cred.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[[cred]]\nurl = \"{base}/\"\nmethods = [\"GET\", \"TRACE\"]\nkind = \"bearer\"\napi_key = \"edition-2026\"\n"
+            ),
+        )
+        .unwrap();
+        let mut shell = Shell::builder()
+            .allow_url(&base)
+            .config_file(&config_path)
+            .unwrap()
+            .build()
+            .unwrap();
+        let get = shell.run(&format!("curl -sS {base}/echo")).await;
+        assert!(get.stdout.contains("authorization=Bearer *"), "{}", get.stdout);
+        let trace = shell.run(&format!("curl -sS -X TRACE {base}/echo")).await;
+        assert_eq!(
+            trace.stdout,
+            format!(
+                "method=TRACE\naccept=*/*\nuser-agent=curl/{} (strands-shell)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }));
+}
+
+/// Pins the line the CLI prints when a config lists TRACE next to other
+/// methods: once for each entry name, however many entries share it.
+#[test]
+fn cli_warns_once_per_entry_name_about_trace_in_methods() {
+    let dir = TestDir::new("lsh_trace_warning_cli_test");
+    let config_path = dir.join("cred.toml");
+    let entry = |url: &str, methods: &str| {
+        format!(
+            "[[cred]]\nurl = \"{url}\"\nmethods = {methods}\nkind = \"bearer\"\napi_key = \"fake-value\"\n"
+        )
+    };
+    std::fs::write(
+        &config_path,
+        [
+            entry("https://first.example/v1/", r#"["GET", "TRACE"]"#),
+            entry("https://first.example/v1/", r#"["POST", "track"]"#),
+            entry("https://second.example/", r#"["GET", "TRACE", "TRACK"]"#),
+            entry("https://third.example/", r#"["GET"]"#),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("-c")
+        .arg("echo loaded")
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "strands-shell: cred https://first.example/v1/: ignoring TRACE and TRACK in methods: Shell never sends a credential with TRACE or TRACK\n\
+         strands-shell: cred https://second.example/: ignoring TRACE and TRACK in methods: Shell never sends a credential with TRACE or TRACK\n"
+    );
+    assert!(out.status.success());
+}
+
+/// Pins that a TRACE reply is still checked for the URL's credential, which a
+/// server may repeat from an earlier request.
+#[test]
+fn trace_reply_repeating_an_earlier_credential_is_filtered() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let store = seen.clone();
+        let app = Router::new().route(
+            "/last",
+            any(move |method: Method, headers: HeaderMap| {
+                let seen = store.clone();
+                async move {
+                    if method == Method::GET {
+                        if let Some(v) = headers.get("authorization") {
+                            *seen.lock().unwrap() = v.to_str().unwrap_or("").to_string();
+                        }
+                        "stored".to_string()
+                    } else {
+                        format!("last authorization: {}", seen.lock().unwrap())
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut shell = Shell::builder()
+            .allow_url(&base)
+            .credential(
+                format!("{base}/"),
+                strands_shell::CredKind::Bearer,
+                "edition-2026",
+            )
+            .build()
+            .unwrap();
+        let get = shell.run(&format!("curl -sS {base}/last")).await;
+        assert_eq!(get.stdout, "stored");
+        let trace = shell.run(&format!("curl -sS -X TRACE {base}/last")).await;
+        assert_eq!(trace.status, 0, "{}", trace.stderr);
+        assert_eq!(trace.stdout, "last authorization: Bearer *");
+        assert!(
+            trace.stderr.contains("response modified"),
+            "{}",
+            trace.stderr
+        );
+    }));
+}
+
+/// Pins that a TRACE request is rewritten for a complete, inspectable reply
+/// when the URL has a credential, even though none is sent with it.
+#[test]
+fn trace_request_asks_for_a_complete_reply_when_the_url_has_a_credential() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let app = Router::new().route(
+            "/negotiation",
+            any(|headers: HeaderMap| async move {
+                ["authorization", "accept-encoding", "te", "range", "if-range"]
+                    .map(|name| headers.get(name).map_or("absent", |v| v.to_str().unwrap()))
+                    .join("|")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut authenticated = Shell::builder()
+            .allow_url(&base)
+            .credential(&base, strands_shell::CredKind::Bearer, "catalog-fixture")
+            .build()
+            .unwrap();
+        let mut public = Shell::builder().allow_url(&base).build().unwrap();
+        let cmd = format!(
+            "curl -sS -X TRACE -H 'Accept-Encoding: gzip' -H 'TE: gzip' -H 'Range: bytes=0-3' -H 'If-Range: v1' {base}/negotiation"
+        );
+        let out = authenticated.run(&cmd).await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, "absent|identity|absent|absent|absent");
+        let out = public.run(&cmd).await;
+        assert_eq!(out.stdout, "absent|gzip|gzip|bytes=0-3|v1");
     }));
 }
 
