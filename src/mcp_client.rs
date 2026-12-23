@@ -848,11 +848,17 @@ mod tests {
         );
     }
 
+    /// The server gets this process's values for the base variables, not a default that
+    /// `sh` would fill in for a missing `PATH`.
     #[tokio::test]
-    async fn server_keeps_path() {
-        let body = format!("read l; {}; read l", list_reply("2", "${PATH:+has-path}"));
+    async fn server_gets_the_callers_path_and_home() {
+        let body = format!("read l; {}; read l", list_reply("2", "$PATH $HOME"));
         let client = start_fake(&body, &[]).await.unwrap();
-        assert_eq!(tool_names(&client), ["has-path"]);
+        let here = |name| std::env::var(name).unwrap_or_default();
+        assert_eq!(
+            tool_names(&client),
+            [format!("{} {}", here("PATH"), here("HOME"))]
+        );
     }
 
     #[tokio::test]
@@ -1243,6 +1249,85 @@ mod tests {
                 "error": {"code": -32601, "message": "Method not found"},
             })
         );
+    }
+
+    /// A server message with a method and a null or missing `id` is a notification: the
+    /// next line the server reads is the next request, not an answer.
+    #[tokio::test]
+    async fn server_notification_gets_no_answer() {
+        let saved = std::env::temp_dir().join(format!(
+            "lsh_mcp_server_notification_{}",
+            std::process::id()
+        ));
+        let body = format!(
+            "read l; {}; read l; echo '{}'; echo '{}'; {}; read next; \
+             printf '%s\\n' \"$next\" > '{}'; {}; read l",
+            list_reply("2", "t"),
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/message"}"#,
+            call_reply("3", "first"),
+            saved.display(),
+            call_reply("4", "second"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        for text in ["first", "second"] {
+            let called = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.call_tool("t", json!({})),
+            )
+            .await
+            .expect("the call ended")
+            .unwrap();
+            assert_eq!(called, text_result(text));
+        }
+        let next = std::fs::read_to_string(&saved).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        let next: Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(
+            (&next["method"], &next["id"]),
+            (&json!("tools/call"), &json!(4)),
+            "the server read: {next}"
+        );
+    }
+
+    /// Once the server's output has ended the client is marked closed, and a call made
+    /// then fails.
+    #[tokio::test]
+    async fn output_ending_marks_the_client_closed() {
+        let body = format!(
+            "read l; {}; exec 1>&-; cat > /dev/null",
+            list_reply("2", "t")
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !client.pending.lock().unwrap().closed {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the client was marked closed");
+        assert_closed(client.call_tool("t", json!({})).await);
+    }
+
+    /// A call made after the client is marked closed fails without being sent, even while
+    /// the writer task still runs: the mark is set here as the reader sets it, on a server
+    /// that would answer.
+    #[tokio::test]
+    async fn call_on_a_client_marked_closed_is_not_sent() {
+        let body = format!(
+            "read l; {}; while read l; do {}; done",
+            list_reply("2", "t"),
+            call_reply("3", "sent"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        client.pending.lock().unwrap().closed = true;
+        let called = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the call ended");
+        assert_closed(called);
     }
 
     /// Read `path` until it holds `done` or five seconds pass.
