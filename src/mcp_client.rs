@@ -508,22 +508,87 @@ pub(crate) fn check_env_names(env: &[String]) -> io::Result<()> {
 #[cfg(not(windows))]
 pub const BASE_ENV: &[&str] = &["PATH", "HOME"];
 
-/// Variables every MCP server gets from this process's environment, when set: what a
-/// launcher such as `npx` or `uvx` needs to find programs and its cache, and what Windows
-/// programs need to start.
-#[cfg(windows)]
-pub const BASE_ENV: &[&str] = &[
+/// Variables every MCP server gets from this process's environment on Windows, when set:
+/// what Windows programs need to start, and what a launcher such as `npx` (Node.js) or
+/// `uvx` (uv) reads to find programs, the user's home, cache and configuration folders,
+/// and the machine's processor. None of them holds a credential or a proxy setting.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_BASE_ENV: &[&str] = &[
     "PATH",
     "PATHEXT",
     "SYSTEMROOT",
+    "SYSTEMDRIVE",
     "WINDIR",
     "COMSPEC",
     "TEMP",
     "TMP",
     "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "APPDATA",
     "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
 ];
+
+/// Variables every MCP server gets from this process's environment, when set: what a
+/// launcher such as `npx` or `uvx` needs to find programs and its cache, and what Windows
+/// programs need to start.
+#[cfg(windows)]
+pub const BASE_ENV: &[&str] = WINDOWS_BASE_ENV;
+
+#[cfg(test)]
+mod base_env_tests {
+    use super::*;
+
+    #[test]
+    fn windows_base_env_is_exactly_this_list() {
+        assert_eq!(
+            WINDOWS_BASE_ENV,
+            [
+                "PATH",
+                "PATHEXT",
+                "SYSTEMROOT",
+                "SYSTEMDRIVE",
+                "WINDIR",
+                "COMSPEC",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "USERNAME",
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "PROGRAMDATA",
+                "PROGRAMFILES",
+                "PROGRAMFILES(X86)",
+                "PROGRAMW6432",
+                "COMMONPROGRAMFILES",
+                "PROCESSOR_ARCHITECTURE",
+                "NUMBER_OF_PROCESSORS",
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn base_env_is_the_windows_list_on_windows() {
+        assert_eq!(BASE_ENV, WINDOWS_BASE_ENV);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn base_env_is_path_and_home_elsewhere() {
+        assert_eq!(BASE_ENV, ["PATH", "HOME"]);
+    }
+}
 
 #[cfg(all(test, unix))]
 mod tests {
