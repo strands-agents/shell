@@ -194,7 +194,7 @@ async fn echo_handler(
         "accept",
         "user-agent",
     ] {
-        if let Some(v) = headers.get(name) {
+        for v in headers.get_all(name) {
             parts.push(format!("{}={}", name, v.to_str().unwrap_or("")));
         }
     }
