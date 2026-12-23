@@ -1301,3 +1301,56 @@ fn config_file_error_in_an_mcp_table_keeps_its_position() {
         "TOML parse error at line 4, column 1\n  |\n4 | envs = [\"A\"]\n  | ^^^^\nunknown field `envs`, expected one of `name`, `command`, `args`, `env`\n"
     );
 }
+
+/// An `env` that is not a list of strings is refused in a message that names the entry
+/// and, for a table, its keys, and shows no value from the file.
+#[test]
+fn mcp_env_that_is_not_a_list_of_names_is_a_config_error_that_shows_no_value() {
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_env_type_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mcp.toml");
+    for (env, found) in [
+        (
+            r#"{ MY_TOOLS_TOKEN = "placeholder-value", OTHER_NAME = "placeholder-value" }"#,
+            "a table with the keys MY_TOOLS_TOKEN, OTHER_NAME",
+        ),
+        (r#""MY_TOOLS_TOKEN=placeholder-value""#, "a string"),
+        (
+            r#"["PATH", { MY_TOOLS_TOKEN = "placeholder-value" }]"#,
+            "a list with an entry that is not a string",
+        ),
+        (
+            r#"["PATH", ["placeholder-value"]]"#,
+            "a list with an entry that is not a string",
+        ),
+        ("5", "a value that is not a list"),
+        ("true", "a value that is not a list"),
+    ] {
+        let config = format!("[[mcp]]\nname = \"tools\"\ncommand = \"/bin/true\"\nenv = {env}\n");
+        let expected = format!(
+            "[[mcp]] tools: env must be a list of variable names, such as env = [\"NAME\"]; \
+             each value is read from this process's environment; found {found}"
+        );
+        std::fs::write(&path, &config).unwrap();
+        let from_file = Shell::builder()
+            .config_file(&path)
+            .err()
+            .expect("the config is refused");
+        let parsed = strands_shell::vfs_config::parse_config(&config)
+            .err()
+            .expect("the config is refused");
+        for err in [from_file, parsed] {
+            assert_eq!(
+                (err.kind(), err.to_string()),
+                (std::io::ErrorKind::InvalidInput, expected.clone()),
+                "{env}"
+            );
+        }
+        let plain = toml::from_str::<strands_shell::vfs_config::VfsConfig>(&config)
+            .err()
+            .expect("the config is refused");
+        assert_eq!(plain.message(), expected, "{env}");
+        assert!(!plain.to_string().contains("placeholder-value"), "{plain}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

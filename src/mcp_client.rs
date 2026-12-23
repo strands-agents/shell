@@ -849,20 +849,117 @@ pub(crate) struct McpConfigToml {
     /// Names of variables in this process's environment to pass to the server, on top of
     /// [`BASE_ENV`].
     #[serde(default)]
-    env: Vec<String>,
+    env: EnvValue,
+}
+
+/// What an `[[mcp]]` table's `env` key holds. A value of any type is read, and one that is
+/// not a list of strings is refused afterwards by [`McpConfigToml::into_entry_and_env`],
+/// in a message that shows nothing the file holds but the keys of a table. The TOML
+/// parser's own error for a wrong type would show the source line, and for a string the
+/// string.
+enum EnvValue {
+    Text(String),
+    List(Vec<EnvValue>),
+    /// A table, as its keys.
+    Table(Vec<String>),
+    /// A boolean, a number or a date.
+    Other,
+}
+
+impl Default for EnvValue {
+    fn default() -> Self {
+        EnvValue::List(Vec::new())
+    }
+}
+
+impl EnvValue {
+    /// The names, when this is a list of strings; otherwise what it is instead.
+    fn into_names(self) -> Result<Vec<String>, String> {
+        match self {
+            EnvValue::List(entries) => entries
+                .into_iter()
+                .map(|entry| match entry {
+                    EnvValue::Text(name) => Ok(name),
+                    _ => Err("a list with an entry that is not a string".to_string()),
+                })
+                .collect(),
+            EnvValue::Table(keys) => Err(format!("a table with the keys {}", keys.join(", "))),
+            EnvValue::Text(_) => Err("a string".to_string()),
+            EnvValue::Other => Err("a value that is not a list".to_string()),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EnvValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+        struct AnyValue;
+
+        impl<'de> Visitor<'de> for AnyValue {
+            type Value = EnvValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of variable names")
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<EnvValue, E> {
+                Ok(EnvValue::Text(text.to_string()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<EnvValue, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = seq.next_element()? {
+                    entries.push(entry);
+                }
+                Ok(EnvValue::List(entries))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<EnvValue, A::Error> {
+                let mut keys = Vec::new();
+                while let Some((key, _value)) = map.next_entry::<String, IgnoredAny>()? {
+                    keys.push(key);
+                }
+                Ok(EnvValue::Table(keys))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<EnvValue, E> {
+                Ok(EnvValue::Other)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<EnvValue, E> {
+                Ok(EnvValue::Other)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<EnvValue, E> {
+                Ok(EnvValue::Other)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<EnvValue, E> {
+                Ok(EnvValue::Other)
+            }
+        }
+        d.deserialize_any(AnyValue)
+    }
 }
 
 impl McpConfigToml {
-    /// The entry and its `env` list, for a caller that passes the list to the server.
-    pub(crate) fn into_entry_and_env(self) -> (McpConfigEntry, Vec<String>) {
-        (
-            McpConfigEntry {
-                name: self.name,
-                command: self.command,
-                args: self.args,
-            },
-            self.env,
-        )
+    /// The entry and its `env` list, for a caller that passes the list to the server, or
+    /// an error naming the entry when `env` is not a list of strings.
+    pub(crate) fn into_entry_and_env(self) -> Result<(McpConfigEntry, Vec<String>), String> {
+        let env = self.env.into_names().map_err(|found| {
+            format!(
+                "[[mcp]] {}: env must be a list of variable names, such as env = [\"NAME\"]; \
+                 each value is read from this process's environment; found {found}",
+                self.name
+            )
+        })?;
+        let entry = McpConfigEntry {
+            name: self.name,
+            command: self.command,
+            args: self.args,
+        };
+        Ok((entry, env))
     }
 }
 
@@ -872,14 +969,15 @@ impl TryFrom<McpConfigToml> for McpConfigEntry {
     type Error = String;
 
     fn try_from(toml: McpConfigToml) -> Result<Self, String> {
-        if !toml.env.is_empty() {
+        let (entry, env) = toml.into_entry_and_env()?;
+        if !env.is_empty() {
             return Err(format!(
                 "[[mcp]] {}: McpConfigEntry cannot carry env; \
                  load the file with ShellBuilder::config_file",
-                toml.name
+                entry.name
             ));
         }
-        Ok(toml.into_entry_and_env().0)
+        Ok(entry)
     }
 }
 

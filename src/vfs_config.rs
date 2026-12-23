@@ -320,8 +320,9 @@ struct VfsConfigFile {
     env: std::collections::BTreeMap<String, String>,
 }
 
-/// The config, and the `env` list of each `[[mcp]]` entry in order.
-fn split_mcp_env(file: VfsConfigFile) -> (VfsConfig, Vec<Vec<String>>) {
+/// The config, and the `env` list of each `[[mcp]]` entry in order, or an error for an
+/// `env` that is not a list of strings.
+fn split_mcp_env(file: VfsConfigFile) -> io::Result<(VfsConfig, Vec<Vec<String>>)> {
     let VfsConfigFile {
         umask,
         bind,
@@ -337,6 +338,9 @@ fn split_mcp_env(file: VfsConfigFile) -> (VfsConfig, Vec<Vec<String>>) {
     let (mcp, mcp_env): (Vec<_>, Vec<_>) = mcp
         .into_iter()
         .map(crate::mcp_client::McpConfigToml::into_entry_and_env)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+        .into_iter()
         .unzip();
     #[cfg(target_arch = "wasm32")]
     let mcp_env = Vec::new();
@@ -351,7 +355,7 @@ fn split_mcp_env(file: VfsConfigFile) -> (VfsConfig, Vec<Vec<String>>) {
         network,
         env,
     };
-    (config, mcp_env)
+    Ok((config, mcp_env))
 }
 
 /// Parse a VFS config from a TOML string, keeping each `[[mcp]]` entry's `env` list, in
@@ -361,7 +365,7 @@ pub(crate) fn parse_config_keeping_mcp_env(
 ) -> io::Result<(VfsConfig, Vec<Vec<String>>)> {
     let file: VfsConfigFile = toml::from_str(toml_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let (config, mcp_env) = split_mcp_env(file);
+    let (config, mcp_env) = split_mcp_env(file)?;
     #[cfg(not(target_arch = "wasm32"))]
     for (entry, env) in config.mcp.iter().zip(&mcp_env) {
         crate::mcp_client::check_env_names(env)
