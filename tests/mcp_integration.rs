@@ -1354,3 +1354,148 @@ fn mcp_env_that_is_not_a_list_of_names_is_a_config_error_that_shows_no_value() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Every field of a [`VfsConfig`](strands_shell::vfs_config::VfsConfig), as text.
+#[cfg(not(target_arch = "wasm32"))]
+fn config_fields(config: &strands_shell::vfs_config::VfsConfig) -> String {
+    use strands_shell::mcp_client::McpConfigEntry;
+    use strands_shell::vfs_config::{BindEntry, CredEntry, LimitsConfig, NetworkConfig, VfsConfig};
+    // Each pattern names every field, so a new field has to be added here.
+    let VfsConfig {
+        umask,
+        bind,
+        cred,
+        mcp,
+        limits,
+        allowed_urls,
+        network,
+        env,
+    } = config;
+    let bind: Vec<_> = bind
+        .iter()
+        .map(|entry| {
+            let BindEntry {
+                mode,
+                source,
+                destination,
+                readonly,
+            } = entry;
+            (mode, source, destination, readonly)
+        })
+        .collect();
+    let cred: Vec<_> = cred
+        .iter()
+        .map(|entry| {
+            let CredEntry {
+                url,
+                methods,
+                kind,
+                api_key,
+                api_key_env,
+                param,
+            } = entry;
+            (url, methods, kind, api_key, api_key_env, param)
+        })
+        .collect();
+    let mcp: Vec<_> = mcp
+        .iter()
+        .map(|entry| {
+            let McpConfigEntry {
+                name,
+                command,
+                args,
+            } = entry;
+            (name, command, args)
+        })
+        .collect();
+    let limits = limits.as_ref().map(|limits| {
+        let LimitsConfig {
+            max_depth,
+            max_output,
+            max_fds,
+            max_bg_jobs,
+            max_pipeline,
+            max_input,
+            timeout,
+            max_file_size,
+            max_inodes,
+        } = limits;
+        (
+            (max_depth, max_output, max_fds, max_bg_jobs, max_pipeline),
+            (max_input, timeout, max_file_size, max_inodes),
+        )
+    });
+    let network = network.as_ref().map(|network| {
+        let NetworkConfig {
+            access,
+            allowed_urls,
+        } = network;
+        (access, allowed_urls)
+    });
+    format!("{umask:o} {bind:?} {cred:?} {mcp:?} {limits:?} {allowed_urls:?} {network:?} {env:?}")
+}
+
+/// `parse_config` reads a config through a private copy of `VfsConfig`'s fields. A file
+/// with every key set, and an empty one, give the same config through it as through a
+/// plain deserialize of `VfsConfig`, so the two sets of serde attributes agree.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parse_config_and_a_plain_deserialize_read_every_field_alike() {
+    let every_key = r#"
+umask = "027"
+allowed_urls = ["https://one.example/"]
+
+[[bind]]
+mode = "direct"
+source = "/tmp/from"
+destination = "/home/lash/to"
+readonly = true
+
+[[cred]]
+url = "https://two.example/"
+methods = ["GET"]
+kind = "query"
+api_key = "placeholder-value"
+api_key_env = "PLACEHOLDER_NAME"
+param = "key"
+
+[[mcp]]
+name = "tools"
+command = "/bin/true"
+args = ["--flag"]
+env = []
+
+[limits]
+max_depth = 1
+max_output = 2
+max_fds = 3
+max_bg_jobs = 4
+max_pipeline = 5
+max_input = 6
+timeout = 7
+max_file_size = 8
+max_inodes = 9
+
+[network]
+access = "deny"
+allowed_urls = ["https://three.example/"]
+
+[env]
+NAME = "text"
+"#;
+    let expected = concat!(
+        r#"27 [(Direct, "/tmp/from", "/home/lash/to", true)] "#,
+        r#"[("https://two.example/", ["GET"], Query, Some("placeholder-value"), "#,
+        r#"Some("PLACEHOLDER_NAME"), Some("key"))] "#,
+        r#"[("tools", "/bin/true", ["--flag"])] "#,
+        r#"Some(((Some(1), Some(2), Some(3), Some(4), Some(5)), (Some(6), Some(7s), Some(8), Some(9)))) "#,
+        r#"["https://one.example/"] Some((Some(Deny), ["https://three.example/"])) "#,
+        r#"{"NAME": "text"}"#,
+    );
+    for (config, expected) in [(every_key, expected), ("", "22 [] [] [] None [] None {}")] {
+        let parsed = strands_shell::vfs_config::parse_config(config).unwrap();
+        let plain: strands_shell::vfs_config::VfsConfig = toml::from_str(config).unwrap();
+        assert_eq!(config_fields(&parsed), expected);
+        assert_eq!(config_fields(&plain), expected);
+    }
+}

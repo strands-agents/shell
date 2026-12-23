@@ -65,6 +65,9 @@ fn deserialize_opt_timeout<'de, D: serde::Deserializer<'de>>(
 /// command = "/path/to/mcp-server"
 /// args = ["--flag", "value"]
 /// ```
+// `parse_config` reads a file through `VfsConfigFile`, which repeats these fields and
+// their serde attributes: change both together. The test
+// `parse_config_and_a_plain_deserialize_read_every_field_alike` compares the two.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VfsConfig {
