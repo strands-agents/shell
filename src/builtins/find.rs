@@ -825,7 +825,7 @@ fn do_actions<'a>(
                         .join(" ");
                     let os_arc = io::kernel();
                     let mut sub = exec_fork(proc);
-                    sub.depth += level;
+                    sub.depth = sub.depth.saturating_add(level);
                     let _ = Box::pin(crate::exec::execute(os_arc, &mut sub, &line)).await;
                     w.write_all(sub.captured_output.as_bytes()).await?;
                     if let Some(ew) = ew.as_mut() {

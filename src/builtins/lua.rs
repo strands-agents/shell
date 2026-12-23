@@ -665,7 +665,9 @@ fn setup_sandbox(
     let max_output = proc.max_output;
     let popen_deadline = proc.deadline;
     let popen_max_depth = proc.max_depth;
-    let popen_depth = proc.depth + 1;
+    // A Lua script can hold many calls open around the command it starts, so each start uses a
+    // fifth of the limit.
+    let popen_depth = proc.depth.saturating_add((proc.max_depth / 5).max(1));
     let popen_nesting = proc.nesting;
     let popen_max_fds = proc.max_fds;
     let popen_max_bg = proc.max_bg_jobs;
@@ -821,7 +823,9 @@ fn setup_sandbox(
     let max_output = proc.max_output;
     let exec_deadline = proc.deadline;
     let exec_max_depth = proc.max_depth;
-    let exec_depth = proc.depth + 1;
+    // A Lua script can hold many calls open around the command it starts, so each start uses a
+    // fifth of the limit.
+    let exec_depth = proc.depth.saturating_add((proc.max_depth / 5).max(1));
     let exec_nesting = proc.nesting;
     let exec_max_fds = proc.max_fds;
     let exec_max_bg = proc.max_bg_jobs;

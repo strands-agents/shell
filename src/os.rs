@@ -902,7 +902,7 @@ impl Process {
                 return Some("strands-shell: execution timeout exceeded");
             }
         }
-        if self.max_depth > 0 && self.depth + self.nesting / 2 >= self.max_depth {
+        if self.max_depth > 0 && self.depth.saturating_add(self.nesting / 2) >= self.max_depth {
             return Some("strands-shell: maximum recursion depth exceeded");
         }
         None
