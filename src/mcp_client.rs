@@ -544,8 +544,48 @@ const WINDOWS_BASE_ENV: &[&str] = &[
 pub const BASE_ENV: &[&str] = WINDOWS_BASE_ENV;
 
 #[cfg(test)]
-mod base_env_tests {
+/// Tests that run on every OS.
+mod portable_tests {
     use super::*;
+
+    /// A bad `env` name is refused before the server is spawned or any variable is read:
+    /// the command does not exist, so a later check would fail with `NotFound` instead.
+    #[test]
+    fn env_name_that_is_not_a_plain_name_is_refused_before_the_server_starts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let missing = "/nonexistent/mcp-server".to_string();
+        for (name, shown) in [
+            ("NAME=value", r#""NAME=value""#),
+            ("", r#""""#),
+            ("A\0B", r#""A\0B""#),
+        ] {
+            let env = ["PATH".to_string(), name.to_string()];
+            let err = rt
+                .block_on(McpClient::start_with_env(&missing, &[], &env))
+                .err()
+                .expect("start must fail");
+            assert_eq!(
+                (err.kind(), err.to_string()),
+                (
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid variable name in env: {shown}")
+                ),
+                "{name:?}"
+            );
+        }
+        let err = rt
+            .block_on(McpClient::start_with_env(
+                &missing,
+                &[],
+                &["PATH".to_string()],
+            ))
+            .err()
+            .expect("start must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+    }
 
     #[test]
     fn windows_base_env_is_exactly_this_list() {
@@ -742,23 +782,6 @@ mod tests {
         );
         let client = start_fake(&format!("{body}; read l"), &[]).await.unwrap();
         assert_eq!(tool_names(&client), ["listed"]);
-    }
-
-    #[tokio::test]
-    async fn env_name_that_is_not_a_plain_name_is_an_error() {
-        // SAFETY: a variable that no other test reads.
-        unsafe { std::env::set_var("MCP_EQ_VAR", "sub=value") };
-        let body = format!(
-            "read l; {}; read l",
-            list_reply("2", "${MCP_EQ_VAR:-unset}")
-        );
-        for name in ["MCP_EQ_VAR=sub", "", "A\0B"] {
-            let err = start_fake(&body, &[name.to_string()])
-                .await
-                .err()
-                .expect("start must fail");
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}");
-        }
     }
 
     #[tokio::test]
