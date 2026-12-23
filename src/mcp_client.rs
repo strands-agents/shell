@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -27,6 +27,10 @@ const QUEUED_BYTES: usize = 1 << 20;
 /// queue, written before any queued request, so they wait only for the line being written.
 /// An answer that finds this queue full is dropped.
 const QUEUED_ANSWERS: usize = 16;
+
+/// How many bytes one line from the server may hold, counting its newline. A longer line
+/// ends the connection.
+const LINE_BYTES: usize = 64 << 20;
 
 /// One line for the writer task.
 struct Line {
@@ -57,7 +61,8 @@ struct Line {
 /// When the connection ends, every waiting call fails, including calls waiting for room,
 /// the line being written is cut off, and queued lines are dropped unwritten. A line from
 /// the server that is not UTF-8 or not JSON fails every call waiting at that moment, not
-/// only the one it was meant for, and their queued requests are then skipped.
+/// only the one it was meant for, and their queued requests are then skipped. A line from
+/// the server longer than 64 MiB ends the connection.
 ///
 /// The client answers a server request whose `id` is a string or a number: `ping` with an
 /// empty result, and anything else with JSON-RPC error -32601 (method not found). Up to 16
@@ -237,16 +242,27 @@ async fn write_lines(
 /// waits for, are skipped. An error reply with a null `id`, which a server sends when it
 /// could not read a request, cannot name its request, so it ends every request then
 /// waiting. A line that is not UTF-8 or not JSON also ends every waiting request, with an
-/// `InvalidData` error, and reading goes on with the next line. When the output ends, or
-/// reading it fails, every waiting and later request fails, with the read error if there
-/// was one.
+/// `InvalidData` error, and reading goes on with the next line. When the output ends, a
+/// line is longer than [`LINE_BYTES`], or reading fails, every waiting and later request
+/// fails, the waiting ones with the read error if there was one.
 async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut close: CloseOnExit) {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
         line.clear();
-        match stdout.read_until(b'\n', &mut line).await {
+        let read = (&mut stdout)
+            .take(LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await;
+        match read {
             Ok(0) => break,
+            Ok(_) if line.len() > LINE_BYTES => {
+                close.error = Some(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a line from the MCP server is longer than 64 MiB",
+                ));
+                break;
+            }
             Ok(_) => {}
             Err(e) => {
                 close.error = Some(io::Error::new(
@@ -533,8 +549,9 @@ impl McpClient {
     /// The call fails with the server's message when the server answers with an error,
     /// including an error with a null `id`, which fails every call then waiting. It fails
     /// with [`io::ErrorKind::InvalidData`] when a line that is not UTF-8 or not JSON
-    /// arrives while it waits; later calls go on. Once the server's output has ended, or
-    /// reading from or writing to the server has failed, this and every later call fails.
+    /// arrives while it waits; later calls go on. Once the server's output has ended, the
+    /// server has sent a line longer than 64 MiB, or reading from or writing to the server
+    /// has failed, this and every later call fails.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> io::Result<Value> {
         self.request(
             "tools/call",
@@ -1111,6 +1128,32 @@ mod tests {
         let client = start_fake(&body, &[]).await.unwrap();
         let reply = client.call_tool("t", json!({})).await.unwrap();
         assert_eq!(reply, text_result(&"a".repeat(8 << 20)));
+    }
+
+    /// A line from the server longer than [`LINE_BYTES`] ends the connection: the call
+    /// waiting then fails with an error that says so, and a later call fails as closed.
+    #[tokio::test]
+    async fn line_longer_than_the_limit_ends_the_connection() {
+        let body = format!(
+            "read l; {}; read l; printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"'; head -c {LINE_BYTES} /dev/zero | tr '\\0' a; printf '\"}}]}}}}\\n'; read l",
+            list_reply("2", "t"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the call ended")
+        .expect_err("the call failed");
+        assert_eq!(
+            (err.kind(), err.to_string()),
+            (
+                io::ErrorKind::InvalidData,
+                "a line from the MCP server is longer than 64 MiB".to_string()
+            )
+        );
+        assert_closed(client.call_tool("t", json!({})).await);
     }
 
     /// Replies in reverse order of the requests, mixed with a server request and a
