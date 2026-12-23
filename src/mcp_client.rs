@@ -59,12 +59,12 @@ struct Line {
 /// the server that is not UTF-8 or not JSON fails every call waiting at that moment, not
 /// only the one it was meant for, and their queued requests are then skipped.
 ///
-/// The client answers a server request that has a non-null `id`: `ping` with an empty
-/// result, and anything else with JSON-RPC error -32601 (method not found). Up to 16
+/// The client answers a server request whose `id` is a string or a number: `ping` with an
+/// empty result, and anything else with JSON-RPC error -32601 (method not found). Up to 16
 /// answers wait to be written, before any queued request; when a server sends requests
 /// faster than it reads the answers, the answers beyond those 16 are dropped, so reading
 /// goes on. A server request with a null or missing `id` is a notification and gets no
-/// answer.
+/// answer, and neither does one whose `id` is of any other type.
 ///
 /// Dropping the client stops both tasks and kills the server at once, without waiting
 /// for the runtime to run again. On Unix the server runs in its own process group and the
@@ -230,15 +230,16 @@ async fn write_lines(
 
 /// Read the server's output and hand each reply to the request with its `id`.
 ///
-/// The server's `ping` requests with a non-null `id` get an empty result and its other
-/// requests with a non-null `id` a "method not found" error, both through `answers`; an
-/// answer that finds that queue full is dropped, so reading never waits on the writer.
-/// Notifications from the server, and replies to ids no caller waits for, are skipped. An
-/// error reply with a null `id`, which a server sends when it could not read a request,
-/// cannot name its request, so it ends every request then waiting. A line that is not
-/// UTF-8 or not JSON also ends every waiting request, with an `InvalidData` error, and
-/// reading goes on with the next line. When the output ends, or reading it fails, every
-/// waiting and later request fails, with the read error if there was one.
+/// The server's `ping` requests whose `id` is a string or a number get an empty result and
+/// its other requests with such an `id` a "method not found" error, both through `answers`;
+/// an answer that finds that queue full is dropped, so reading never waits on the writer.
+/// Server messages with a method and any other `id`, or none, and replies to ids no caller
+/// waits for, are skipped. An error reply with a null `id`, which a server sends when it
+/// could not read a request, cannot name its request, so it ends every request then
+/// waiting. A line that is not UTF-8 or not JSON also ends every waiting request, with an
+/// `InvalidData` error, and reading goes on with the next line. When the output ends, or
+/// reading it fails, every waiting and later request fails, with the read error if there
+/// was one.
 async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut close: CloseOnExit) {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -277,8 +278,7 @@ async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut clos
         if let Some(method) = msg.get("method") {
             drop(pending);
             match msg.get("id") {
-                None | Some(Value::Null) => {}
-                Some(id) => {
+                Some(id) if id.is_string() || id.is_number() => {
                     // When the answer queue is full the answer is dropped rather than
                     // waited for: waiting would stop reading, and a server that sends
                     // requests before it reads its input would then block on its output.
@@ -291,6 +291,8 @@ async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut clos
                         break;
                     }
                 }
+                // No `id`, or one that is not a string or a number: nothing to answer.
+                _ => {}
             }
             continue;
         }
@@ -1295,6 +1297,38 @@ mod tests {
             (&json!("tools/call"), &json!(4)),
             "the server read: {next}"
         );
+    }
+
+    /// A server request whose `id` is an object, an array or a boolean gets no answer, and
+    /// one whose `id` is a number does: the first line the server reads after sending them
+    /// is the answer to the number.
+    #[tokio::test]
+    async fn server_request_gets_an_answer_only_for_a_string_or_number_id() {
+        let saved = log_path("request_id_types");
+        let body = format!(
+            "read l; {}; read l; echo '{}'; echo '{}'; echo '{}'; echo '{}'; read answer; \
+             printf '%s\\n' \"$answer\" > '{}'; {}; read l",
+            list_reply("2", "t"),
+            r#"{"jsonrpc":"2.0","id":{"n":1},"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"roots/list"}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+            saved.display(),
+            call_reply("3", "answered"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let called = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the call ended")
+        .unwrap();
+        assert_eq!(called, text_result("answered"));
+        let answer = std::fs::read_to_string(&saved).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer, json!({"jsonrpc": "2.0", "id": 7, "result": {}}));
     }
 
     /// Once the server's output has ended the client is marked closed, and a call made
