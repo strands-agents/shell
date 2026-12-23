@@ -4118,6 +4118,19 @@ shell_test!(
 
 expect!(shift_basic, "f() { shift; echo $1; }; f a b c", "b");
 expect!(shift_n, "f() { shift 2; echo $1; }; f a b c d", "c");
+expect_streams!(
+    shift_rejects_a_bad_count_and_shifts_nothing,
+    "set -- a b c; shift abc; echo \"$? $#\"; shift 1x; echo \"$? $#\"; shift -1; echo \"$? $#\"",
+    "1 3\n1 3\n1 3\n",
+    "strands-shell: shift: abc: numeric argument required\n\
+     strands-shell: shift: 1x: numeric argument required\n\
+     strands-shell: shift: -1: shift count out of range\n"
+);
+expect!(
+    shift_count_allows_blanks_a_sign_and_double_dash,
+    "set -- a b c d e f; shift ' 1'; shift '+1 '; shift -- 1; shift -0; echo $# $1",
+    "3 d"
+);
 
 // ── type builtin ────────────────────────────────────────────────────
 
