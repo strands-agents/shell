@@ -359,7 +359,7 @@ impl ShellBuilder {
             .filter(|d| Instant::now().checked_add(*d).is_some())
             .ok_or_else(|| {
                 PyValueError::new_err(
-                    "timeout must be a non-negative number of seconds and not too large",
+                    "timeout must be a positive, finite number of seconds small enough for the system clock (omit it for no timeout)",
                 )
             })?;
         chain(slf, |b| b.timeout(duration))

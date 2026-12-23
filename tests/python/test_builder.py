@@ -86,7 +86,7 @@ def test_invalid_timeout_raises_and_builder_stays_usable(bad):
     b = _native.Shell.builder()
     with pytest.raises(ValueError) as err:
         b.timeout(bad)
-    assert str(err.value) == "timeout must be a non-negative number of seconds and not too large"
+    assert str(err.value) == "timeout must be a positive, finite number of seconds small enough for the system clock (omit it for no timeout)"
     shell = b.timeout(1.0).build()
     assert shell.config().timeout == 1.0
     assert shell.run("echo ok").stdout == "ok\n"

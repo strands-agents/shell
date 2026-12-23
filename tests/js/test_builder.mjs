@@ -70,7 +70,7 @@ for (const bad of [NaN, -1, Infinity, 1e300, ...(process.platform === 'win32' ? 
   test(`timeout(${bad}) throws and the builder stays usable`, async () => {
     const b = native.Shell.builder()
     assert.throws(() => b.timeout(bad), {
-      message: 'timeout must be a non-negative number of seconds and not too large',
+      message: 'timeout must be a positive, finite number of seconds small enough for the system clock (omit it for no timeout)',
     })
     const shell = await b.timeout(1).build()
     assert.equal((await shell.config()).timeout, 1)

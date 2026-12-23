@@ -340,7 +340,7 @@ impl ShellBuilder {
             .ok_or_else(|| {
                 Error::new(
                     Status::InvalidArg,
-                    "timeout must be a non-negative number of seconds and not too large",
+                    "timeout must be a positive, finite number of seconds small enough for the system clock (omit it for no timeout)",
                 )
             })?;
         self.chain(|b| b.timeout(duration))

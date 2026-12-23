@@ -265,7 +265,7 @@ def test_negative_or_nonfinite_timeout_raises_value_error(bad):
 
 
 def test_too_large_timeout_raises_value_error():
-    with pytest.raises(ValueError, match="not too large"):
+    with pytest.raises(ValueError, match="small enough for the system clock"):
         strands_shell.Shell(timeout=1e300)
 
 
