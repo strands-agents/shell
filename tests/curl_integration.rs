@@ -1440,6 +1440,42 @@ fn trace_reply_repeating_an_earlier_credential_is_filtered() {
     }));
 }
 
+/// Pins that a TRACE request is rewritten for a complete, inspectable reply
+/// when the URL has a credential, even though none is sent with it.
+#[test]
+fn trace_request_asks_for_a_complete_reply_when_the_url_has_a_credential() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let app = Router::new().route(
+            "/negotiation",
+            any(|headers: HeaderMap| async move {
+                ["authorization", "accept-encoding", "te", "range", "if-range"]
+                    .map(|name| headers.get(name).map_or("absent", |v| v.to_str().unwrap()))
+                    .join("|")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut authenticated = Shell::builder()
+            .allow_url(&base)
+            .credential(&base, strands_shell::CredKind::Bearer, "catalog-fixture")
+            .build()
+            .unwrap();
+        let mut public = Shell::builder().allow_url(&base).build().unwrap();
+        let cmd = format!(
+            "curl -sS -X TRACE -H 'Accept-Encoding: gzip' -H 'TE: gzip' -H 'Range: bytes=0-3' -H 'If-Range: v1' {base}/negotiation"
+        );
+        let out = authenticated.run(&cmd).await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, "absent|identity|absent|absent|absent");
+        let out = public.run(&cmd).await;
+        assert_eq!(out.stdout, "absent|gzip|gzip|bytes=0-3|v1");
+    }));
+}
+
 #[test]
 fn curl_query_credential_appends_to_existing_query() {
     let (rt, local) = rt();
