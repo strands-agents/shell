@@ -356,7 +356,8 @@ impl ShellBuilder {
         chain(slf, |b| b.timeout(Duration::from_secs_f64(seconds)))
     }
 
-    /// Set max recursion depth for functions/subshells.
+    /// Set max recursion depth for functions/subshells. Two nested compound
+    /// commands, such as `if` or a loop, count as one level.
     fn max_depth(slf: PyRefMut<'_, Self>, n: u32) -> PyResult<PyRefMut<'_, Self>> {
         chain(slf, |b| b.max_depth(n))
     }

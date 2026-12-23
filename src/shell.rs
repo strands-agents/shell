@@ -159,7 +159,8 @@ pub struct CredInfo {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct LimitsInfo {
-    /// Max recursion depth for functions/subshells.
+    /// Max recursion depth for functions/subshells. Two nested compound
+    /// commands, such as `if` or a loop, count as one level.
     pub max_depth: u32,
     /// Max size in bytes for any single output accumulation.
     pub max_output: usize,
@@ -977,7 +978,8 @@ impl ShellBuilder {
     }
 
     /// Set the maximum recursion depth for shell functions, subshells,
-    /// and command substitutions (default: unlimited).
+    /// and command substitutions (default: unlimited). Two nested compound
+    /// commands, such as `if` or a loop, count as one level.
     pub fn max_depth(mut self, n: u32) -> Self {
         self.max_depth = n;
         self

@@ -282,6 +282,9 @@ pub struct Process {
     err_tx: Option<mpsc::Sender<Bytes>>,
     /// Current recursion depth (incremented on function calls, subshells, eval, source, command substitution).
     pub depth: u32,
+    /// Compound commands, and expansions that can hold a command, open around the running
+    /// command. Two count as one level of `depth` toward `max_depth`.
+    pub(crate) nesting: u32,
     /// Maximum allowed recursion depth (0 = unlimited).
     pub max_depth: u32,
     /// Deadline for script execution (None = no timeout).
@@ -521,6 +524,7 @@ impl Process {
             hash_table: Arc::new(HashMap::new()),
             err_tx: None,
             depth: 0,
+            nesting: 0,
             max_depth: 0,
             deadline: None,
             max_output: 0,
@@ -577,6 +581,7 @@ impl Process {
             hash_table: Arc::new(HashMap::new()),
             err_tx: None,
             depth: 0,
+            nesting: 0,
             max_depth: 0,
             deadline: None,
             max_output: 0,
@@ -693,6 +698,7 @@ impl Process {
             hash_table: self.hash_table.clone(),
             err_tx: self.err_tx.clone(),
             depth: self.depth,
+            nesting: self.nesting,
             max_depth: self.max_depth,
             deadline: self.deadline,
             max_output: self.max_output,
@@ -896,7 +902,7 @@ impl Process {
                 return Some("strands-shell: execution timeout exceeded");
             }
         }
-        if self.max_depth > 0 && self.depth >= self.max_depth {
+        if self.max_depth > 0 && self.depth + self.nesting / 2 >= self.max_depth {
             return Some("strands-shell: maximum recursion depth exceeded");
         }
         None

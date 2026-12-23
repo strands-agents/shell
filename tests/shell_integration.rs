@@ -16074,6 +16074,257 @@ fn cmd_subst_depth_limit_blocks_output() {
     }));
 }
 
+// ── nested commands count toward max_depth ─────────────────────────
+
+const TOO_DEEP: &str = "strands-shell: maximum recursion depth exceeded\n";
+
+/// Run `body` on a thread with room for nesting in an unoptimized build.
+fn on_large_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    let thread = std::thread::Builder::new().stack_size(64 << 20);
+    thread.spawn(body).unwrap().join().unwrap()
+}
+
+/// Run each script in turn in one shell.
+fn run_nested(max_depth: u32, scripts: Vec<String>) -> Vec<strands_shell::Output> {
+    on_large_stack(move || {
+        let (rt, local) = rt();
+        rt.block_on(local.run_until(async {
+            let mut shell = Shell::builder().max_depth(max_depth).build().unwrap();
+            let mut outputs = Vec::new();
+            for script in &scripts {
+                outputs.push(shell.run(script).await);
+            }
+            outputs
+        }))
+    })
+}
+
+/// `body` with `open` and `close` around it `levels` times.
+fn nest(open: &str, body: &str, close: &str, levels: usize) -> String {
+    format!("{}{body}{}", open.repeat(levels), close.repeat(levels))
+}
+
+#[test]
+fn nesting_counts_groups() {
+    let within = nest("{ ", "echo deep", "; }", 7);
+    let over = nest("{ ", "echo deep", "; }", 8);
+    let out = run_nested(4, vec![within.clone(), over, within]);
+    assert_eq!((out[0].status, out[0].stdout.as_str()), (0, "deep\n"));
+    assert_eq!(
+        (
+            out[1].status,
+            out[1].stdout.as_str(),
+            out[1].stderr.as_str()
+        ),
+        (1, "", TOO_DEEP)
+    );
+    assert_eq!((out[2].status, out[2].stdout.as_str()), (0, "deep\n"));
+}
+
+/// The compound commands that count, as the text before and after a body.
+const COMPOUND: [(&str, &str); 6] = [
+    ("{ ", "; }"),
+    ("if :; then ", "; fi"),
+    ("while :; do ", "; break; done"),
+    ("until false; do ", "; break; done"),
+    ("for i in 1; do ", "; done"),
+    ("case x in (x) ", ";; esac"),
+];
+
+/// Check that `script(levels)` prints `deep` and that `script(levels + 1)` stops at a
+/// `max_depth` of 4.
+fn assert_nesting_limit(levels: usize, script: impl Fn(usize) -> String) {
+    let (within, over) = (script(levels), script(levels + 1));
+    let out = run_nested(4, vec![within.clone(), over.clone()]);
+    assert_eq!(
+        (out[0].stdout.as_str(), out[0].stderr.as_str()),
+        ("deep\n", ""),
+        "{within}"
+    );
+    assert_eq!(out[1].stdout.trim(), "", "{over}");
+    assert!(out[1].stderr.starts_with(TOO_DEEP), "{over}");
+}
+
+#[test]
+fn nesting_counts_each_compound_command() {
+    for (open, close) in COMPOUND {
+        assert_nesting_limit(7, |levels| nest(open, "echo deep", close, levels));
+    }
+}
+
+#[test]
+fn nesting_counts_compound_commands_whose_output_is_captured() {
+    for (open, close) in COMPOUND {
+        // The substitution is one level of depth, as much as two compound commands.
+        assert_nesting_limit(5, |levels| {
+            format!("echo \"$({})\"", nest(open, "echo deep", close, levels))
+        });
+        assert_nesting_limit(7, |levels| {
+            let body = nest(open, "echo deep", close, levels);
+            format!("{body} >/tmp/out; cat /tmp/out")
+        });
+        assert_nesting_limit(7, |levels| {
+            format!("{} | cat", nest(open, "echo deep", close, levels))
+        });
+    }
+}
+
+#[test]
+fn nesting_counts_words_around_a_command_substitution() {
+    assert_nesting_limit(5, |levels| {
+        format!("echo {}", nest("${v:-", "$(echo deep)", "}", levels))
+    });
+    assert_nesting_limit(5, |levels| {
+        format!("echo \"{}\"", nest("${v:-", "$(echo deep)", "}", levels))
+    });
+    assert_nesting_limit(5, |levels| {
+        format!("x={}; echo $x", nest("${v:-", "$(echo deep)", "}", levels))
+    });
+}
+
+#[test]
+fn nesting_counts_expressions_around_a_command_substitution() {
+    let arithmetic = |levels| format!("echo $(( {} ))", nest("$(( ", "$(echo 5)", " ))", levels));
+    let out = run_nested(4, vec![arithmetic(5), arithmetic(6)]);
+    assert_eq!(
+        (out[0].stdout.as_str(), out[0].stderr.as_str()),
+        ("5\n", "")
+    );
+    assert_ne!(out[1].stdout, "5\n");
+    assert!(out[1].stderr.starts_with(TOO_DEEP));
+
+    assert_nesting_limit(5, |levels| {
+        let expression = nest("( ", "-n $(echo x)", " )", levels);
+        format!("[[ {expression} ]] && echo deep")
+    });
+}
+
+#[test]
+fn nesting_counts_the_find_expression_around_exec() {
+    let setup = "mkdir -p /tmp/d; find /tmp/d";
+    let out = run_nested(
+        4,
+        vec![
+            format!("{setup} -name d -exec echo deep \\;"),
+            format!("{setup} ! ! -exec echo deep \\;"),
+            format!("{setup} -name d ! ! -exec echo deep \\;"),
+            format!("{setup} -exec echo deep \\; -name d -name d"),
+            format!("{setup} -exec echo deep \\; -name d -name d -name d"),
+        ],
+    );
+    let found: Vec<_> = out
+        .iter()
+        .map(|o| (o.stdout.as_str(), o.stderr.as_str()))
+        .collect();
+    let (within, over) = (("deep\n", ""), ("", TOO_DEEP));
+    assert_eq!(found, [within, within, over, within, over]);
+}
+
+#[test]
+fn nesting_counts_at_the_default_limit() {
+    // Each function calls itself until its argument is 1.
+    let call = |body: &str, calls: usize| format!("f() {{ {body}; }}; f {calls}");
+    let plain = "[ $1 -le 1 ] || f $(($1 - 1))";
+    let one = "if [ $1 -gt 1 ]; then f $(($1 - 1)); fi";
+    let three = format!("for i in 1; do case x in x) {one};; esac; done");
+    for (body, calls) in [(plain, 63), (one, 42), (&three, 25)] {
+        let limit = strands_shell::LimitsInfo::default().max_depth;
+        let out = run_nested(limit, vec![call(body, calls), call(body, calls + 1)]);
+        assert_eq!((out[0].status, out[0].stderr.as_str()), (0, ""), "{body}");
+        assert_eq!(
+            (out[1].status, out[1].stderr.as_str()),
+            (1, TOO_DEEP),
+            "{body}"
+        );
+    }
+}
+
+/// Seven groups, the most that run at a `max_depth` of 4, so one level not given back shows.
+fn deepest_groups() -> String {
+    nest("{ ", "echo deep", "; }", 7)
+}
+
+#[test]
+fn nesting_counts_are_given_back_after_control_flow() {
+    let repeat =
+        |body: &str| format!("n=0; while [ $n -lt 200 ]; do n=$((n + 1)); {body}; done; echo $n");
+    let returns = repeat("f");
+    let breaks = repeat("while :; do { if :; then break; fi; }; done");
+    let continues = repeat("for i in 1 2; do { if :; then continue; fi; }; done");
+    for script in [returns, breaks, continues] {
+        let script = format!("f() {{ for i in 1 2; do if :; then return; fi; done; }}; {script}");
+        // Redirected, the same commands run with their output captured.
+        let redirected = format!("{{ {script}; }} >/tmp/out; cat /tmp/out");
+        let out = run_nested(
+            4,
+            vec![
+                script.clone(),
+                deepest_groups(),
+                redirected,
+                deepest_groups(),
+            ],
+        );
+        let printed: Vec<_> = out.iter().map(|o| o.stdout.as_str()).collect();
+        assert_eq!(printed, ["200\n", "deep\n", "200\n", "deep\n"], "{script}");
+    }
+}
+
+#[test]
+fn nesting_counts_are_given_back_after_an_exit_or_an_error() {
+    for (body, status) in [("exit 3", 3), (": ${gone?not set}", 2)] {
+        let group = nest("{ ", body, "; }", 2);
+        for script in [group.clone(), format!("{group} >/tmp/out")] {
+            let out = run_nested(4, vec![script.clone(), deepest_groups()]);
+            assert_eq!(out[0].status, status, "{script}");
+            assert_eq!(out[1].stdout, "deep\n", "{script}");
+        }
+    }
+}
+
+#[test]
+fn nesting_counts_are_given_back_when_a_call_is_cancelled() {
+    on_large_stack(|| {
+        let (rt, local) = rt();
+        rt.block_on(local.run_until(async {
+            for script in [
+                "{ { sleep 5; }; }",
+                "{ { sleep 5; }; } >/tmp/out",
+                "echo ${v:-${v:-$(sleep 5)}}",
+                "x=${v:-$(sleep 5)}",
+                "echo $(( $(( $(sleep 5) )) ))",
+                "[[ ( -n $(sleep 5) ) ]]",
+                "find /tmp -maxdepth 0 ! ! -exec sleep 5 \\;",
+            ] {
+                let mut shell = Shell::builder().max_depth(4).build().unwrap();
+                let limit = std::time::Duration::from_millis(100);
+                let cancelled = tokio::time::timeout(limit, shell.run(script)).await;
+                assert!(cancelled.is_err(), "{script} finished before cancellation");
+                let out = shell.run(&deepest_groups()).await;
+                assert_eq!(out.stdout, "deep\n", "{script}");
+            }
+        }));
+    });
+}
+
+#[test]
+fn nesting_counts_are_given_back_after_the_time_limit() {
+    on_large_stack(|| {
+        let (rt, local) = rt();
+        rt.block_on(local.run_until(async {
+            let mut shell = Shell::builder()
+                .max_depth(4)
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .unwrap();
+            let out = shell.run("{ { while :; do :; done; }; }").await;
+            assert_eq!(out.status, 1);
+            assert!(out.stderr.contains("timeout"), "{}", out.stderr);
+            let out = shell.run(&deepest_groups()).await;
+            assert_eq!(out.stdout, "deep\n");
+        }));
+    });
+}
+
 // ── resource limits report errors ─────────────────────────────────
 
 #[test]

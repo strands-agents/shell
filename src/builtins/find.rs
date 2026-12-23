@@ -744,6 +744,7 @@ async fn visit(
                 w,
                 ew,
                 expr,
+                0,
                 path,
                 exec_plus_matches,
                 exec_plus_cmd,
@@ -777,6 +778,7 @@ async fn visit(
     Ok(())
 }
 
+/// Run the actions in `expr`, which is `level` levels below the top of the expression.
 #[allow(clippy::too_many_arguments)]
 fn do_actions<'a>(
     os: &'a dyn Kernel,
@@ -784,6 +786,7 @@ fn do_actions<'a>(
     w: &'a mut crate::os::FdWriter,
     ew: &'a mut Option<crate::os::FdWriter>,
     expr: &'a Expr,
+    level: u32,
     path: &'a str,
     exec_plus_matches: &'a mut Vec<String>,
     exec_plus_cmd: &'a mut Option<Vec<String>>,
@@ -820,6 +823,7 @@ fn do_actions<'a>(
                         .join(" ");
                     let os_arc = io::kernel();
                     let mut sub = exec_fork(proc);
+                    sub.depth += level;
                     let _ = Box::pin(crate::exec::execute(os_arc, &mut sub, &line)).await;
                     w.write_all(sub.captured_output.as_bytes()).await?;
                     if let Some(ew) = ew.as_mut() {
@@ -828,8 +832,30 @@ fn do_actions<'a>(
                 }
             }
             Expr::And(a, b) | Expr::Or(a, b) => {
-                do_actions(os, proc, w, ew, a, path, exec_plus_matches, exec_plus_cmd).await?;
-                do_actions(os, proc, w, ew, b, path, exec_plus_matches, exec_plus_cmd).await?;
+                do_actions(
+                    os,
+                    proc,
+                    w,
+                    ew,
+                    a,
+                    level + 1,
+                    path,
+                    exec_plus_matches,
+                    exec_plus_cmd,
+                )
+                .await?;
+                do_actions(
+                    os,
+                    proc,
+                    w,
+                    ew,
+                    b,
+                    level + 1,
+                    path,
+                    exec_plus_matches,
+                    exec_plus_cmd,
+                )
+                .await?;
             }
             Expr::Not(inner) => {
                 do_actions(
@@ -838,6 +864,7 @@ fn do_actions<'a>(
                     w,
                     ew,
                     inner,
+                    level + 1,
                     path,
                     exec_plus_matches,
                     exec_plus_cmd,

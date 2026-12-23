@@ -665,7 +665,8 @@ fn setup_sandbox(
     let max_output = proc.max_output;
     let popen_deadline = proc.deadline;
     let popen_max_depth = proc.max_depth;
-    let popen_depth = proc.depth;
+    let popen_depth = proc.depth + 1;
+    let popen_nesting = proc.nesting;
     let popen_max_fds = proc.max_fds;
     let popen_max_bg = proc.max_bg_jobs;
     let popen_max_pipe = proc.max_pipeline;
@@ -693,6 +694,7 @@ fn setup_sandbox(
                 sub_proc.deadline = popen_deadline;
                 sub_proc.max_depth = popen_max_depth;
                 sub_proc.depth = popen_depth;
+                sub_proc.nesting = popen_nesting;
                 sub_proc.max_fds = popen_max_fds;
                 sub_proc.max_bg_jobs = popen_max_bg;
                 sub_proc.max_pipeline = popen_max_pipe;
@@ -819,7 +821,8 @@ fn setup_sandbox(
     let max_output = proc.max_output;
     let exec_deadline = proc.deadline;
     let exec_max_depth = proc.max_depth;
-    let exec_depth = proc.depth;
+    let exec_depth = proc.depth + 1;
+    let exec_nesting = proc.nesting;
     let exec_max_fds = proc.max_fds;
     let exec_max_bg = proc.max_bg_jobs;
     let exec_max_pipe = proc.max_pipeline;
@@ -854,6 +857,7 @@ fn setup_sandbox(
                 sub_proc.deadline = exec_deadline;
                 sub_proc.max_depth = exec_max_depth;
                 sub_proc.depth = exec_depth;
+                sub_proc.nesting = exec_nesting;
                 sub_proc.max_fds = exec_max_fds;
                 sub_proc.max_bg_jobs = exec_max_bg;
                 sub_proc.max_pipeline = exec_max_pipe;
