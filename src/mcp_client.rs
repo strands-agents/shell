@@ -19,6 +19,14 @@ pub struct McpTool {
 }
 
 /// A running MCP server connection.
+///
+/// Starting a client spawns two tasks on the current tokio runtime: one writes requests to
+/// the server's stdin, and one reads its stdout and hands each reply to the call with the
+/// same `id`. Calls to one server can therefore be in flight at the same time, and each may
+/// be dropped at any point: its request is still written as one whole line, and its reply,
+/// if one comes, is discarded. The client answers the server's `ping` with an empty result
+/// and any other request from the server with JSON-RPC error -32601 (method not found).
+/// Dropping the client stops both tasks.
 pub struct McpClient {
     /// Whole lines for the task that writes the server's input.
     outgoing: mpsc::UnboundedSender<Vec<u8>>,
@@ -360,6 +368,12 @@ impl McpClient {
     }
 
     /// Call a tool by name with the given arguments object.
+    ///
+    /// The call fails with the server's message when the server answers with an error,
+    /// including an error with a null `id`, which fails every call then waiting. It fails
+    /// with [`io::ErrorKind::InvalidData`] when a line that is not UTF-8 or not JSON
+    /// arrives while it waits; later calls go on. Once the server's output has ended, or
+    /// reading from or writing to the server has failed, this and every later call fails.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> io::Result<Value> {
         self.request(
             "tools/call",

@@ -374,6 +374,11 @@ pub fn build_vfs(config: &VfsConfig) -> io::Result<Vfs> {
 }
 
 /// Load a VFS config from a TOML file and build the VFS.
+///
+/// The returned [`McpConfigEntry`] values do not carry each `[[mcp]]` table's `env` list.
+/// Servers started from them with [`crate::mcp_client::start_clients`] get only the
+/// variables in [`crate::mcp_client::BASE_ENV`]; a [`crate::Shell`] built from the same
+/// file passes each server the variables its `env` list names.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_config(path: &Path) -> io::Result<(Vfs, Vec<ResolvedCred>, Vec<McpConfigEntry>)> {
     let content = std::fs::read_to_string(path)?;
