@@ -465,10 +465,12 @@ async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut clos
         if trimmed.is_empty() {
             continue;
         }
+        // Parsed before the lock is taken, so callers are not kept out meanwhile.
+        let parsed = serde_json::from_slice::<Value>(trimmed);
         let Ok(mut pending) = close.pending.lock() else {
             break;
         };
-        let msg: Value = match serde_json::from_slice(trimmed) {
+        let msg = match parsed {
             Ok(msg) => msg,
             Err(e) => {
                 for (_, waiter) in pending.waiting.drain() {
