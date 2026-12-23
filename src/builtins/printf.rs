@@ -9,7 +9,7 @@ use crate::prelude::*;
 
 pub fn builtin_printf<'a>(
     _os: &'a dyn Kernel,
-    _proc: &'a mut Process,
+    proc: &'a mut Process,
     args: &'a [String],
 ) -> Pin<Box<dyn Future<Output = CommandResult> + 'a>> {
     Box::pin(async move {
@@ -19,9 +19,19 @@ pub fn builtin_printf<'a>(
         let fmt = &args[0];
         let params = &args[1..];
         let mut w = io::stdout()?;
-        let output = format_string(fmt, params);
+        let mut diags = Diagnostics::default();
+        let output = format_string(fmt, params, &mut diags);
         w.write_all(&output).await?;
-        Ok(0)
+        if !diags.messages.is_empty() {
+            // One write: stderr is a bounded channel that drops writes past 64.
+            let msgs: Vec<String> = diags
+                .messages
+                .iter()
+                .map(|m| format!("strands-shell: printf: {m}"))
+                .collect();
+            proc.err_msg(&msgs.join("\n"));
+        }
+        Ok(diags.failed as i32)
     })
 }
 
@@ -40,7 +50,15 @@ impl Out {
     }
 }
 
-fn format_string(fmt: &str, params: &[String]) -> Vec<u8> {
+/// What `format_string` reports about its arguments besides the output.
+#[derive(Default)]
+struct Diagnostics {
+    messages: Vec<String>,
+    /// Set by an invalid number, which makes printf exit 1; a range warning does not.
+    failed: bool,
+}
+
+fn format_string(fmt: &str, params: &[String], diags: &mut Diagnostics) -> Vec<u8> {
     let mut out = Out::default();
     let mut pi = 0; // parameter index across all iterations
 
@@ -146,12 +164,12 @@ fn format_string(fmt: &str, params: &[String]) -> Vec<u8> {
                                 }
                             }
                             'd' | 'i' => {
-                                let n: i64 = param.parse().unwrap_or(0);
+                                let n = parse_int(param, true, diags) as i64;
                                 out.push_str(&format_signed(&parse_spec(&spec), n));
                             }
                             'u' | 'o' | 'x' | 'X' => {
-                                let n: i64 = param.parse().unwrap_or(0);
-                                out.push_str(&format_unsigned(&parse_spec(&spec), conv, n as u64));
+                                let n = parse_int(param, false, diags);
+                                out.push_str(&format_unsigned(&parse_spec(&spec), conv, n));
                             }
                             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
                                 let x: f64 = param.trim().parse().unwrap_or(0.0);
@@ -166,6 +184,8 @@ fn format_string(fmt: &str, params: &[String]) -> Vec<u8> {
                                 // %b — interpret backslash escapes in the argument;
                                 // `\c` stops all further output.
                                 if escape_all(param, Escapes::B, &mut out) {
+                                    // bash exits 0 after `\c`, even past an invalid number.
+                                    diags.failed = false;
                                     return out.0;
                                 }
                             }
@@ -186,6 +206,68 @@ fn format_string(fmt: &str, params: &[String]) -> Vec<u8> {
         }
     }
     out.0
+}
+
+/// Reads an integer argument as bash does, returning its two's-complement
+/// bits: `'c` or `"c` is the code point of `c`, anything else goes through C's
+/// `strtoimax` (`strtoumax` when not `signed`) with base 0, so `0x` and a
+/// leading `0` select hex and octal. Trailing junk still yields the value of
+/// the valid prefix, and an out-of-range value is clamped.
+fn parse_int(arg: &str, signed: bool, diags: &mut Diagnostics) -> u64 {
+    if let Some(rest) = arg.strip_prefix(['\'', '"']) {
+        return rest.chars().next().map_or(0, |c| c as u64);
+    }
+    // C's isspace, which `is_ascii_whitespace` differs from on `\v`.
+    let s = arg.trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'));
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    // `0x` with no hex digit after it is just the octal number 0.
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_hexdigit()));
+    let (radix, s) = match hex {
+        Some(rest) => (16, rest),
+        None if s.starts_with('0') => (8, s),
+        None => (10, s),
+    };
+    let len = s.find(|c: char| !c.is_digit(radix)).unwrap_or(s.len());
+    // With no digits strtoimax consumes nothing, not even the whitespace or sign.
+    let invalid = if len == 0 {
+        !arg.is_empty()
+    } else {
+        len < s.len()
+    };
+    let limit = match (signed, neg) {
+        (false, _) => u64::MAX,
+        (true, true) => 1 << 63,
+        (true, false) => i64::MAX as u64,
+    };
+    // The digits are already checked, so a failed parse means overflow.
+    let magnitude = if len == 0 {
+        Some(0)
+    } else {
+        u64::from_str_radix(&s[..len], radix)
+            .ok()
+            .filter(|&n| n <= limit)
+    };
+    if invalid {
+        diags.messages.push(format!("{arg}: invalid number"));
+        diags.failed = true;
+    } else if magnitude.is_none() {
+        diags
+            .messages
+            .push(format!("warning: {arg}: Numerical result out of range"));
+    }
+    match magnitude {
+        Some(n) if neg => n.wrapping_neg(),
+        Some(n) => n,
+        // Clamped: as bits, 1 << 63 is already i64::MIN, and strtoumax does
+        // not negate its maximum.
+        None => limit,
+    }
 }
 
 /// Largest width or precision honoured; larger values are clamped so a huge
@@ -473,11 +555,11 @@ fn escape(chars: &mut Peekable<Chars<'_>>, mode: Escapes, out: &mut Out) -> bool
 
 #[cfg(test)]
 mod tests {
-    use super::format_string;
+    use super::{Diagnostics, format_string};
 
     fn fmt(f: &str, args: &[&str]) -> Vec<u8> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        format_string(f, &args)
+        format_string(f, &args, &mut Default::default())
     }
 
     #[test]
@@ -489,5 +571,25 @@ mod tests {
     #[test]
     fn unicode_escapes_skip_invalid_code_points() {
         assert_eq!(fmt(r"\u0041\uD800\U110000\u00e9", &[]), "Aé".as_bytes());
+    }
+
+    #[test]
+    fn int_args_follow_strtoimax() {
+        let args = ["18446744073709551616", "-18446744073709551616", "'é", "1e3"];
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let mut diags = Diagnostics::default();
+        let out = format_string("%u %d %d %d", &args, &mut diags);
+        assert_eq!(out, b"18446744073709551615 -9223372036854775808 233 1");
+        assert_eq!(diags.messages.len(), 3);
+        assert!(diags.failed);
+        // Diagnostics gathered before `\c` stops output are kept, but bash exits 0.
+        let mut diags = Diagnostics::default();
+        format_string(
+            "%d%b%d",
+            &["x".into(), r"\c".into(), "y".into()],
+            &mut diags,
+        );
+        assert_eq!(diags.messages, ["x: invalid number"]);
+        assert!(!diags.failed);
     }
 }
