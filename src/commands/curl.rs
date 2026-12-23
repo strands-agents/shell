@@ -711,6 +711,7 @@ mod tests {
         assert!(same_origin("http://a.test/x", "http://A.TEST:80/y?q"));
         assert!(same_origin("https://a.test/", "https://a.test:443/z"));
         assert!(!same_origin("https://a.test/", "http://a.test/"));
+        assert!(!same_origin("https://a.test:8443/", "http://a.test:8443/"));
         assert!(!same_origin("http://a.test/", "http://a.test:8080/"));
         assert!(!same_origin("http://a.test/", "http://b.test/"));
         assert!(!same_origin("http://a.test/", "http://a.test./"));
