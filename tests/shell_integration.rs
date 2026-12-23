@@ -8304,6 +8304,81 @@ fn max_depth_blocks_deep_eval() {
     }));
 }
 
+// ── nesting limit ─────────────────────────────────────────────────
+
+/// `{ }` groups around `echo in`, using `levels` levels of nesting. The command line is the first.
+fn nesting_groups(levels: usize) -> String {
+    let groups = levels - 1;
+    format!("{}echo in{}", "{ ".repeat(groups), "; }".repeat(groups))
+}
+
+/// The most levels one command may use.
+const NESTING_LIMIT: usize = 32;
+
+#[test]
+fn nesting_at_the_limit_runs() {
+    // Runs on its own thread, so the result does not depend on the size of the test harness's thread.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let (rt, local) = rt();
+            rt.block_on(local.run_until(async {
+                let mut shell = Shell::builder().build().unwrap();
+                let out = shell.run(&nesting_groups(NESTING_LIMIT)).await;
+                assert_eq!(out.stdout, "in\n");
+                assert_eq!(out.status, 0);
+            }));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn nesting_over_the_limit_is_an_error_and_the_shell_goes_on() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run(&nesting_groups(NESTING_LIMIT + 1)).await;
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.stderr, "strands-shell: nesting too deep\n");
+        assert_eq!(out.status, 1);
+        let out = shell.run("echo next").await;
+        assert_eq!(out.stdout, "next\n");
+        assert_eq!(out.status, 0);
+    }));
+}
+
+shell_test!(
+    nesting_over_the_limit_names_the_line,
+    &format!("echo first\n{}", nesting_groups(NESTING_LIMIT + 1)),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "first\n");
+        assert_eq!(out.stderr, "strands-shell: line 2: nesting too deep\n");
+        assert_eq!(out.status, 1);
+    }
+);
+
+shell_test!(
+    nesting_over_the_limit_in_a_substitution_is_empty,
+    &format!("echo \"[$({})]\"", nesting_groups(NESTING_LIMIT + 1)),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "[]\n");
+    }
+);
+
+shell_test!(
+    nesting_over_the_limit_in_eval_is_an_error,
+    &format!(
+        "eval '{}'; echo \"status $?\"",
+        nesting_groups(NESTING_LIMIT + 1)
+    ),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "status 1\n");
+        assert_eq!(out.stderr, "strands-shell: nesting too deep\n");
+    }
+);
+
 // ── sort from multiple files ──────────────────────────────────────
 expect!(
     sort_multi_file,

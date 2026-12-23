@@ -4,6 +4,36 @@
 //! context in the AST. Expansion happens at execution time, not parse
 //! time — matching how dash/ash work.
 
+use std::cell::Cell;
+
+/// How many levels of nesting one command may use. The command line itself is the first level.
+const MAX_NESTING: usize = 32;
+
+thread_local! {
+    /// Levels of nesting the parser is inside on this thread. Parsing never awaits.
+    static NESTING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One level of nesting, left on drop.
+struct NestingGuard;
+
+impl NestingGuard {
+    fn enter() -> Result<Self, String> {
+        let level = NESTING.get();
+        if level >= MAX_NESTING {
+            return Err("nesting too deep".into());
+        }
+        NESTING.set(level + 1);
+        Ok(Self)
+    }
+}
+
+impl Drop for NestingGuard {
+    fn drop(&mut self) {
+        NESTING.set(NESTING.get() - 1);
+    }
+}
+
 /// A part of a word, preserving quoting context for the expander.
 #[derive(Debug, PartialEq, Clone)]
 pub enum WordPart {
@@ -179,6 +209,7 @@ pub(crate) fn is_definite_error(err: &str) -> bool {
         || err == "expected command before '|'"
         || err == "empty group"
         || err == "Opened parentheses without closing"
+        || err == "nesting too deep"
 }
 
 /// Parse with a line reader for here-documents.
@@ -867,6 +898,7 @@ fn collect_double_quoted(
 fn collect_dollar(
     chars: &mut std::iter::Peekable<std::str::Chars>,
 ) -> Result<Option<WordPart>, String> {
+    let _level = NestingGuard::enter()?;
     if chars.peek() == Some(&'(') {
         chars.next();
         if chars.peek() == Some(&'(') {
@@ -1509,6 +1541,7 @@ fn parse_command_line<'a>(
     tokens: &'a [Token],
     stop: &[&str],
 ) -> Result<(CommandLine, &'a [Token]), String> {
+    let _level = NestingGuard::enter()?;
     let mut result: CommandLine = Vec::new();
     let mut pipeline_tokens: Vec<&Token> = Vec::new();
     let mut negated = false;
@@ -1794,6 +1827,7 @@ fn pipe_compound_into_compound<'a>(
     compound: Item,
     negated: bool,
 ) -> Result<Item, String> {
+    let _level = NestingGuard::enter()?;
     let rest = if tail_tokens.pop().is_some() {
         parse_pipeline_into_compound(tokens, i, &mut tail_tokens, false)?
     } else {
@@ -2707,6 +2741,55 @@ mod tests {
             let err = p(input).unwrap_err();
             assert!(!is_definite_error(&err), "{input:?}: {err}");
         }
+    }
+
+    /// Each nestable form, written so that it uses `levels` levels of nesting.
+    fn nesting_forms(levels: usize) -> Vec<String> {
+        // (opening, innermost, closing, levels used besides the repeated ones)
+        [
+            ("( ", ":", " )", 1),
+            ("{ ", ":", "; }", 1),
+            ("if :; then ", ":", "; fi", 1),
+            ("while :; do ", ":", "; done", 1),
+            ("for v in a; do ", ":", "; done", 1),
+            ("case a in a) ", ":", " ;; esac", 1),
+            ("f() { ", ":", "; }", 1),
+            // The last group's body is one more level.
+            ("{ :; } | ", "{ :; }", "", 2),
+            // Words are read before the command line is entered.
+            ("${v:-", "x", "}", 0),
+        ]
+        .into_iter()
+        .map(|(open, inner, close, other)| {
+            let repeat = levels - other;
+            format!("{}{inner}{}", open.repeat(repeat), close.repeat(repeat))
+        })
+        .collect()
+    }
+
+    #[test]
+    fn nesting_over_the_limit_is_a_definite_error() {
+        for input in nesting_forms(MAX_NESTING + 1) {
+            let err = p(&input).map(|_| "Ok").unwrap_err();
+            assert_eq!(err, "nesting too deep", "{input}");
+            assert!(is_definite_error(&err), "{input}");
+        }
+    }
+
+    #[test]
+    fn nesting_at_the_limit_parses_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                for input in nesting_forms(MAX_NESTING) {
+                    if let Err(err) = p(&input) {
+                        panic!("{input}: {err}");
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn lit(s: &str) -> WordPart {
