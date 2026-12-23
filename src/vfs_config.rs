@@ -339,7 +339,8 @@ pub fn resolve_creds(creds: &[CredEntry]) -> io::Result<Vec<ResolvedCred>> {
 
 /// How a message names a `[[cred]]` entry: the scheme, host, port and path of its URL.
 /// A URL's user name, password, query and fragment are left out of messages. An entry
-/// whose URL does not parse is named by its position in the config, counted from 1.
+/// whose URL does not parse is named by its position among the Shell's credentials, counted
+/// from 1: those added with `.credential(...)` and those from a config file, in the order added.
 fn cred_label(index: usize, url: &str) -> String {
     match url::Url::parse(url) {
         Ok(parsed) if parsed.has_host() => {
