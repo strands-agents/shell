@@ -8317,7 +8317,7 @@ const NESTING_LIMIT: usize = 32;
 
 #[test]
 fn nesting_at_the_limit_runs() {
-    // Runs on its own thread, so the result does not depend on the size of the test harness's thread.
+    // Running a level takes more stack than parsing it, so this test uses its own larger thread.
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
@@ -8377,6 +8377,38 @@ shell_test!(
         assert_eq!(out.stdout, "status 1\n");
         assert_eq!(out.stderr, "strands-shell: nesting too deep\n");
     }
+);
+
+/// `command` with a here-document whose body nests `${v:-x}` to `levels` levels.
+fn nesting_heredoc(command: &str, levels: usize) -> String {
+    format!(
+        "{command} <<E\n{}x{}\nE\n",
+        "${v:-".repeat(levels),
+        "}".repeat(levels)
+    )
+}
+
+#[test]
+fn nesting_over_the_limit_in_a_heredoc_stops_the_command() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run(&nesting_heredoc("echo ran", NESTING_LIMIT + 1))
+            .await;
+        assert_eq!(out.stderr, "strands-shell: nesting too deep\n");
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.status, 1);
+        let out = shell.run("echo next").await;
+        assert_eq!(out.stdout, "next\n");
+        assert_eq!(out.status, 0);
+    }));
+}
+
+expect!(
+    nesting_at_the_limit_in_a_heredoc_expands,
+    &nesting_heredoc("cat", NESTING_LIMIT),
+    "x"
 );
 
 // ── sort from multiple files ──────────────────────────────────────
