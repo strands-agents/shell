@@ -216,12 +216,12 @@ const STOP_POLL: Duration = Duration::from_millis(10);
 /// [`AbortOnDrop`].
 struct ServerProcess {
     child: Option<Child>,
-    input: ServerInput,
+    /// Closed when this is dropped (see [`ServerInput`]).
+    _input: ServerInput,
 }
 
 impl Drop for ServerProcess {
     fn drop(&mut self) {
-        self.input.close();
         let Some(child) = self.child.take() else {
             return;
         };
@@ -621,7 +621,7 @@ impl McpClient {
             _writer: AbortOnDrop(writer),
             _server: ServerProcess {
                 child: Some(child),
-                input,
+                _input: input,
             },
             next_id: AtomicU64::new(1),
             tools: Vec::new(),
@@ -2069,7 +2069,7 @@ mod tests {
     }
 
     /// How long it takes until process `pid` no longer runs, or `None` when it still runs
-    /// after ten seconds.
+    /// after ten seconds. It is then killed here, so a failing test leaves nothing behind.
     fn gone_after(pid: &str) -> Option<Duration> {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
@@ -2078,6 +2078,9 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", pid])
+            .status();
         None
     }
 
@@ -2159,12 +2162,15 @@ mod tests {
     }
 
     /// The signals go to the server's whole process group: a server that a launcher runs
-    /// as a child, and that ignores the end of its input and `SIGTERM`, is killed too.
+    /// as a child, and that ignores the end of its input and `SIGTERM`, is killed too. The
+    /// launcher has a command left to run after the server, so that the shell does not
+    /// replace itself with the server.
     #[test]
     fn grandchild_server_that_ignores_end_of_input_and_sigterm_is_killed() {
         let pid_file = log_path("gc_ignores_pid");
         let body = format!(
-            "read l; {}; sh -c 'trap \"\" TERM; echo $$ > {}; while :; do sleep 0.05; done'",
+            "read l; {}; sh -c 'trap \"\" TERM; echo $$ > {}; while :; do sleep 0.05; done'; \
+             exit 0",
             list_reply("2", "t"),
             pid_file.display(),
         );
