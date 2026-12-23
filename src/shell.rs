@@ -979,7 +979,8 @@ impl ShellBuilder {
 
     /// Set the maximum recursion depth for shell functions, subshells,
     /// and command substitutions (default: 64). Two nested compound
-    /// commands, such as `if` or a loop, count as one level.
+    /// commands, such as `if` or a loop, count as one level. Each command that Lua starts uses a
+    /// fifth of the limit, and at least one level.
     pub fn max_depth(mut self, n: u32) -> Self {
         self.max_depth = n;
         self

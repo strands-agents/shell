@@ -107,7 +107,8 @@ class Limits:
     max_input: int = 1 << 20  # 1 MiB
     max_inodes: int = 10_000
     #: Function calls, subshells and command substitutions inside each other. Two nested
-    #: compound commands, such as ``if`` or a loop, count as one level.
+    #: compound commands, such as ``if`` or a loop, count as one level. Each command that
+    #: Lua starts uses a fifth of the limit, and at least one level.
     max_depth: int = 64
 
 
