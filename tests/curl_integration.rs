@@ -1293,9 +1293,9 @@ fn curl_sends_no_credential_with_trace_or_track() {
     rt.block_on(local.run_until(async {
         let base = start_server().await;
         let dir = TestDir::new("lsh_trace_cred_test");
-        for (kind, extra, field, ordinary) in [
-            ("bearer", "", "authorization=", "authorization=Bearer *"),
-            ("query", "param = \"api_key\"", "query_api_key=", "query_api_key=*"),
+        for (kind, extra, ordinary) in [
+            ("bearer", "", "authorization=Bearer *"),
+            ("query", "param = \"api_key\"", "query_api_key=*"),
         ] {
             let config_path = dir.join(format!("{kind}.toml"));
             std::fs::write(
@@ -1314,7 +1314,8 @@ fn curl_sends_no_credential_with_trace_or_track() {
             for method in ["TRACE", "trace", "TRACK"] {
                 let out = shell.run(&format!("curl -sS -X {method} {base}/echo")).await;
                 assert_eq!(out.status, 0, "{kind} {method}: {}", out.stderr);
-                // The whole echoed request, so a credential under any name fails.
+                // Everything the echo route prints: the method, the query, the body
+                // and the headers it lists, `Authorization` among them.
                 assert_eq!(
                     out.stdout,
                     format!(
@@ -1323,7 +1324,6 @@ fn curl_sends_no_credential_with_trace_or_track() {
                     ),
                     "{kind} {method}"
                 );
-                assert!(!out.stdout.contains(field), "{kind} {method}: {}", out.stdout);
                 assert!(out.stderr.is_empty(), "{kind} {method}: {}", out.stderr);
             }
             // The credential still goes with an ordinary request.
@@ -1384,8 +1384,53 @@ fn credential_listing_trace_with_other_methods_loads_without_trace() {
         let get = shell.run(&format!("curl -sS {base}/echo")).await;
         assert!(get.stdout.contains("authorization=Bearer *"), "{}", get.stdout);
         let trace = shell.run(&format!("curl -sS -X TRACE {base}/echo")).await;
-        assert!(!trace.stdout.contains("authorization="), "{}", trace.stdout);
+        assert_eq!(
+            trace.stdout,
+            format!(
+                "method=TRACE\naccept=*/*\nuser-agent=curl/{} (strands-shell)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
     }));
+}
+
+/// Pins the line the CLI prints when a config lists TRACE next to other
+/// methods: once for each entry name, however many entries share it.
+#[test]
+fn cli_warns_once_per_entry_name_about_trace_in_methods() {
+    let dir = TestDir::new("lsh_trace_warning_cli_test");
+    let config_path = dir.join("cred.toml");
+    let entry = |url: &str, methods: &str| {
+        format!(
+            "[[cred]]\nurl = \"{url}\"\nmethods = {methods}\nkind = \"bearer\"\napi_key = \"fake-value\"\n"
+        )
+    };
+    std::fs::write(
+        &config_path,
+        [
+            entry("https://first.example/v1/", r#"["GET", "TRACE"]"#),
+            entry("https://first.example/v1/", r#"["POST", "track"]"#),
+            entry("https://second.example/", r#"["GET", "TRACE", "TRACK"]"#),
+            entry("https://third.example/", r#"["GET"]"#),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("-c")
+        .arg("echo loaded")
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "strands-shell: cred https://first.example/v1/: ignoring TRACE and TRACK in methods: Shell never sends a credential with TRACE or TRACK\n\
+         strands-shell: cred https://second.example/: ignoring TRACE and TRACK in methods: Shell never sends a credential with TRACE or TRACK\n"
+    );
+    assert!(out.status.success());
 }
 
 /// Pins that a TRACE reply is still checked for the URL's credential, which a
@@ -1430,12 +1475,7 @@ fn trace_reply_repeating_an_earlier_credential_is_filtered() {
         assert_eq!(get.stdout, "stored");
         let trace = shell.run(&format!("curl -sS -X TRACE {base}/last")).await;
         assert_eq!(trace.status, 0, "{}", trace.stderr);
-        assert!(!trace.stdout.contains("edition-2026"), "{}", trace.stdout);
-        assert!(
-            trace.stdout.starts_with("last authorization: Bearer"),
-            "{}",
-            trace.stdout
-        );
+        assert_eq!(trace.stdout, "last authorization: Bearer *");
         assert!(
             trace.stderr.contains("response modified"),
             "{}",
