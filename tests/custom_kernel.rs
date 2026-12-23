@@ -442,15 +442,17 @@ impl Kernel for CountingKernel {
     }
 }
 
-/// A backend that offers a credential for every request, whatever its method, and
-/// records each request `curl` hands it.
+/// A backend that offers a header credential and a query credential for every
+/// request, whatever its method, and records each credential lookup and each
+/// request `curl` hands it.
 struct CredentialKernel {
     inner: Arc<MemKernel>,
+    lookups: Mutex<Vec<(String, String)>>,
     sent: Mutex<Vec<SentRequest>>,
 }
 
-/// A request's method and headers, as `curl` handed them to the kernel.
-type SentRequest = (String, Vec<(String, String)>);
+/// A request's method, URL and headers, as `curl` handed them to the kernel.
+type SentRequest = (String, String, Vec<(String, String)>);
 
 #[async_trait]
 impl Kernel for CredentialKernel {
@@ -530,15 +532,22 @@ impl Kernel for CredentialKernel {
         self.inner.set_permissions(proc, path, mode).await
     }
 
-    fn resolve_credential(&self, _url: &str, _method: &str) -> Vec<(String, String)> {
-        vec![("Authorization".into(), "Bearer edition-2026".into())]
+    fn resolve_credential(&self, url: &str, method: &str) -> Vec<(String, String)> {
+        self.lookups
+            .lock()
+            .unwrap()
+            .push((url.to_string(), method.to_string()));
+        vec![
+            ("Authorization".into(), "Bearer edition-2026".into()),
+            ("__query_param__".into(), "api_key=fake-query-value".into()),
+        ]
     }
 
     async fn http_request(&self, req: HttpRequest) -> io::Result<HttpResponse> {
         self.sent
             .lock()
             .unwrap()
-            .push((req.method.clone(), req.headers.clone()));
+            .push((req.method.clone(), req.url.clone(), req.headers.clone()));
         Ok(HttpResponse {
             status: 200,
             headers: Vec::new(),
@@ -974,6 +983,7 @@ fn parser_results_stay_public() {
 fn curl_adds_no_kernel_credential_to_trace_or_track() {
     let kernel = Arc::new(CredentialKernel {
         inner: MemKernel::new(),
+        lookups: Mutex::new(Vec::new()),
         sent: Mutex::new(Vec::new()),
     });
     let dyn_kernel: Arc<dyn Kernel> = kernel.clone();
@@ -989,21 +999,48 @@ fn curl_adds_no_kernel_credential_to_trace_or_track() {
     let sent = kernel.sent.lock().unwrap();
     let with_credential: Vec<_> = sent
         .iter()
-        .map(|(method, headers)| {
+        .map(|(method, url, headers)| {
             // Check every header, so the credential fails under any name.
             let has = headers.iter().any(|(name, value)| {
                 name.contains("edition-2026") || value.contains("edition-2026")
             });
-            (method.as_str(), has)
+            (method.as_str(), url.as_str(), has)
         })
         .collect();
+    // The URL is compared whole, so the query credential fails in any place.
     assert_eq!(
         with_credential,
         [
-            ("TRACE", false),
-            ("trace", false),
-            ("TRACK", false),
-            ("GET", true)
+            ("TRACE", "https://example.com/", false),
+            ("trace", "https://example.com/", false),
+            ("TRACK", "https://example.com/", false),
+            ("GET", "https://example.com/?api_key=fake-query-value", true)
         ]
     );
+}
+
+/// Pins the credential lookups `curl` makes: one for each method in the list
+/// the `Kernel::resolve_credential` docs give for a `TRACE` request, and one
+/// for the request's own method otherwise.
+#[test]
+fn curl_looks_up_the_documented_methods_for_trace_and_one_for_get() {
+    let kernel = Arc::new(CredentialKernel {
+        inner: MemKernel::new(),
+        lookups: Mutex::new(Vec::new()),
+        sent: Mutex::new(Vec::new()),
+    });
+    let dyn_kernel: Arc<dyn Kernel> = kernel.clone();
+    let mut shell = Shell::with_kernel(dyn_kernel);
+    let mut lookups = |method: &str| {
+        let out = block_on(shell.run(&format!("curl -sS -X {method} https://example.com/")));
+        assert_eq!(out.status, 0, "{method}: {}", out.stderr);
+        std::mem::take(&mut *kernel.lookups.lock().unwrap())
+    };
+    let url = "https://example.com/";
+    assert_eq!(
+        lookups("TRACE"),
+        ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+            .map(|method| (url.to_string(), method.to_string()))
+    );
+    assert_eq!(lookups("GET"), [(url.to_string(), "GET".to_string())]);
 }
