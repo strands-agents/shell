@@ -315,6 +315,10 @@ async fn run_sourced(
 pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i32, bool) {
     proc.pending_exit = false;
     proc.refused_array = false;
+    if proc.depth == 0 {
+        // Backstop: an expansion error left set by an earlier run must not skip this one.
+        proc.nounset_error = false;
+    }
     let result = if proc.max_input > 0 && input.len() > proc.max_input {
         proc.err_msg("strands-shell: input too large");
         (1, false)
@@ -2930,6 +2934,9 @@ async fn execute_for(
     body: &parser::CommandLine,
 ) -> Result<i32, ControlFlow> {
     let expanded = expand_words(os.clone(), proc, words).await;
+    if std::mem::take(&mut proc.nounset_error) {
+        return Err(ControlFlow::Exit(2));
+    }
     let mut last_exit = 0;
     for val in &expanded {
         proc.set_env(var, val);
@@ -2952,10 +2959,16 @@ async fn execute_case(
     arms: &[parser::CaseArm],
 ) -> Result<i32, ControlFlow> {
     let value = expand_word(os.clone(), proc, word).await;
+    if std::mem::take(&mut proc.nounset_error) {
+        return Err(ControlFlow::Exit(2));
+    }
     for arm in arms {
         let mut matched = false;
         for pat in &arm.patterns {
             let pattern = expand_pattern(os.clone(), proc, pat).await;
+            if std::mem::take(&mut proc.nounset_error) {
+                return Err(ControlFlow::Exit(2));
+            }
             if case_match(&pattern, &value) {
                 matched = true;
                 break;
@@ -3483,12 +3496,12 @@ async fn run_special_redirected(
         proc.err_msg(msg);
         return Err(ControlFlow::Exit(1));
     }
-    if redirects.is_empty() {
-        return run_special(os, proc, special, args).await;
-    }
     if proc.nounset_error {
         proc.nounset_error = false;
         return Err(ControlFlow::Exit(2));
+    }
+    if redirects.is_empty() {
+        return run_special(os, proc, special, args).await;
     }
     let body_os = os.clone();
     run_redirected(os, proc, &redirects, move |proc| {
@@ -3730,6 +3743,19 @@ fn runs_in_executor(name: &str) -> bool {
 
 /// Execute a pipeline, checking for break/continue/exit builtins.
 async fn execute_pipeline_checked(
+    os: Arc<dyn Kernel>,
+    proc: &mut Process,
+    pipeline: &[parser::Command],
+) -> Result<i32, ControlFlow> {
+    let result = run_pipeline_checked(os, proc, pipeline).await;
+    // An expansion error is fatal. Clear it here too, since the builtin arms return early.
+    if std::mem::take(&mut proc.nounset_error) {
+        return Err(ControlFlow::Exit(2));
+    }
+    result
+}
+
+async fn run_pipeline_checked(
     os: Arc<dyn Kernel>,
     proc: &mut Process,
     pipeline: &[parser::Command],
