@@ -948,23 +948,41 @@ fn mcp_client_bad_command() {
     });
 }
 
+/// A name in an `[[mcp]]` `env` list that no variable can have is a config error. The text
+/// after `=` in an entry is not shown.
 #[test]
-fn mcp_env_name_with_equals_is_a_config_error() {
+fn mcp_env_name_that_is_not_a_plain_name_is_a_config_error() {
     let dir = std::env::temp_dir().join(format!("lsh_mcp_env_name_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mcp.toml");
-    std::fs::write(
-        &path,
-        "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/true\"\nenv = [\"TOKEN=x\"]\n",
-    )
-    .unwrap();
-    let err = Shell::builder()
-        .config_file(&path)
-        .err()
-        .expect("the config is refused");
+    for (name, shown) in [
+        (
+            "TOKEN=x",
+            "\"TOKEN\" is followed by `=`; list the name only, \
+             its value is read from this process's environment",
+        ),
+        ("", r#""""#),
+        (r"A\u0000B", r#""A\0B""#),
+    ] {
+        std::fs::write(
+            &path,
+            format!("[[mcp]]\nname = \"tools\"\ncommand = \"/bin/true\"\nenv = [\"{name}\"]\n"),
+        )
+        .unwrap();
+        let err = Shell::builder()
+            .config_file(&path)
+            .err()
+            .expect("the config is refused");
+        assert_eq!(
+            (err.kind(), err.to_string()),
+            (
+                std::io::ErrorKind::InvalidInput,
+                format!("[[mcp]] tools: invalid variable name in env: {shown}")
+            ),
+            "{name:?}"
+        );
+    }
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(err.to_string().contains("[[mcp]] tools"), "{err}");
-    assert!(err.to_string().contains("TOKEN=x"), "{err}");
 }
 
 #[cfg(unix)]

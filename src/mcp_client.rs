@@ -53,7 +53,7 @@ struct Line {
 /// starts its line sends nothing: the writer skips the line of a caller that no longer
 /// waits. Once the writer has started a line it writes it whole, so a call that fails or
 /// is dropped meanwhile may still have its request run by the server, and its reply, if
-/// one comes, is discarded. When the connection ends, every waiting call fails, including
+/// one comes, is discarded; the client does not send `notifications/cancelled` for it. When the connection ends, every waiting call fails, including
 /// calls waiting for room, the line being written is cut off, and queued lines are dropped
 /// unwritten. A line from the server that is not UTF-8 or not JSON fails every call
 /// waiting at that moment, not only the one it was meant for, and their queued requests
@@ -227,9 +227,10 @@ async fn write_lines(
 ///
 /// The server's `ping` requests with a non-null `id` get an empty result and its other
 /// requests with a non-null `id` a "method not found" error, both through `answers`; an
-/// answer that finds that queue full is dropped, so reading never waits on the writer. Notifications from the server, and replies to
-/// ids no caller waits for, are skipped. An error reply with a null `id`, which a server sends when it could not
-/// read a request, cannot name its request, so it ends every request then waiting.
+/// answer that finds that queue full is dropped, so reading never waits on the writer.
+/// Notifications from the server, and replies to ids no caller waits for, are skipped. An
+/// error reply with a null `id`, which a server sends when it could not read a request,
+/// cannot name its request, so it ends every request then waiting.
 /// A line that is not UTF-8 or not JSON also ends every waiting request, with an
 /// `InvalidData` error, and reading goes on with the next line. When the output ends,
 /// or reading it fails, every waiting and later request fails, with the read error if
@@ -651,17 +652,24 @@ impl TryFrom<McpConfigToml> for McpConfigEntry {
 }
 
 /// Refuse an `env` name that is empty or contains `=` or NUL, which no variable has.
+///
+/// For an entry written as `NAME=value` the error shows only the part before the first
+/// `=`, so a value put in the list by mistake is not printed.
 pub(crate) fn check_env_names(env: &[String]) -> io::Result<()> {
-    match env
+    let Some(name) = env
         .iter()
         .find(|name| name.is_empty() || name.contains(['=', '\0']))
-    {
-        Some(name) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid variable name in env: {name:?}"),
-        )),
-        None => Ok(()),
-    }
+    else {
+        return Ok(());
+    };
+    let message = match name.split_once('=') {
+        Some((before, _value)) => format!(
+            "invalid variable name in env: {before:?} is followed by `=`; \
+             list the name only, its value is read from this process's environment"
+        ),
+        None => format!("invalid variable name in env: {name:?}"),
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
 /// Variables every MCP server gets from this process's environment, when set: what a
@@ -706,8 +714,11 @@ mod portable_tests {
             .build()
             .unwrap();
         let missing = "/nonexistent/mcp-server".to_string();
+        let with_value = "\"NAME\" is followed by `=`; list the name only, \
+                          its value is read from this process's environment";
         for (name, shown) in [
-            ("NAME=value", r#""NAME=value""#),
+            ("NAME=value", with_value),
+            ("NAME=a=b", with_value),
             ("", r#""""#),
             ("A\0B", r#""A\0B""#),
         ] {
@@ -792,37 +803,49 @@ mod tests {
         )
     }
 
+    /// The names of the variables a server started with `env` has, sorted, apart from the
+    /// ones a shell or the OS sets for a new process by itself.
+    async fn server_variable_names(env: &[String]) -> Vec<String> {
+        const SET_BY_SH_OR_OS: [&str; 5] =
+            ["PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"];
+        let names = "$(env | cut -d= -f1 | sort | tr '\\n' ' ')";
+        let body = format!("read l; {}; read l", list_reply("2", names));
+        let client = start_fake(&body, env).await.unwrap();
+        client.tools[0]
+            .name
+            .split_whitespace()
+            .filter(|name| !SET_BY_SH_OR_OS.contains(name))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Those of `names` this process has, sorted.
+    fn set_here(names: &[&str]) -> Vec<String> {
+        let mut names: Vec<_> = names
+            .iter()
+            .filter(|name| std::env::var_os(name).is_some())
+            .map(|name| name.to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[tokio::test]
     async fn server_does_not_get_the_callers_environment() {
-        // Cargo sets this variable for the test process.
-        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
-        let body = format!(
-            "read l; {}; read l",
-            list_reply(
-                "2",
-                "${CARGO_MANIFEST_DIR:+inherited}${CARGO_MANIFEST_DIR:-clean}"
-            )
+        // Cargo sets these variables, and more, for the test process.
+        assert_eq!(set_here(&["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"]).len(), 2);
+        assert_eq!(
+            server_variable_names(&[]).await,
+            set_here(&["HOME", "PATH"])
         );
-        let script = format!("read l; echo '{INIT_REPLY}'; read l; {body}");
-        let client = McpClient::start("/bin/sh", &["-c".to_string(), script])
-            .await
-            .unwrap();
-        assert_eq!(tool_names(&client), ["clean"]);
     }
 
     #[tokio::test]
     async fn server_gets_the_variables_its_entry_names() {
-        let body = format!(
-            "read l; {}; read l",
-            list_reply(
-                "2",
-                "${CARGO_MANIFEST_DIR:+named}${CARGO_PKG_NAME:+-unnamed}"
-            )
+        assert_eq!(
+            server_variable_names(&["CARGO_MANIFEST_DIR".to_string()]).await,
+            set_here(&["CARGO_MANIFEST_DIR", "HOME", "PATH"])
         );
-        let client = start_fake(&body, &["CARGO_MANIFEST_DIR".to_string()])
-            .await
-            .unwrap();
-        assert_eq!(tool_names(&client), ["named"]);
     }
 
     #[tokio::test]
