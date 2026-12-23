@@ -1078,11 +1078,13 @@ done
 "#;
 
 /// Start [`TOOLS_SERVER`] writing the lines it reads to `log`, and run `script` in a Lua
-/// VM whose `tools` module is that server, under a kernel that refuses `denied`. Returns
-/// the clients too, so the caller can go on talking to the server.
+/// VM whose `tools` module is that server, under a kernel that refuses `denied` and, with
+/// `fail_record`, fails every `command_finished`. Returns the clients too, so the caller
+/// can go on talking to the server.
 #[cfg(unix)]
 async fn run_lua_with_tools_logging_to(
     denied: &'static [&'static str],
+    fail_record: bool,
     script: &str,
     log: &str,
 ) -> (i32, String, String, Vec<Event>, Rc<Vec<NamedMcpClient>>) {
@@ -1092,7 +1094,7 @@ async fn run_lua_with_tools_logging_to(
         inner,
         events: events.clone(),
         denied,
-        fail_record: false,
+        fail_record,
     });
     let args = strings(&["-c", TOOLS_SERVER, "sh", log]);
     let client = McpClient::start("/bin/sh", &args).await.unwrap();
@@ -1117,7 +1119,7 @@ fn run_lua_with_tools(
 ) -> (i32, String, String, Vec<Event>) {
     block_on(async {
         let (status, out, err, events, _clients) =
-            run_lua_with_tools_logging_to(denied, script, "/dev/null").await;
+            run_lua_with_tools_logging_to(denied, false, script, "/dev/null").await;
         (status, out, err, events)
     })
 }
@@ -1140,6 +1142,17 @@ struct ToolRun {
 /// server has read and logged everything sent before it.
 #[cfg(unix)]
 fn run_lua_listing_received_calls(denied: &'static [&'static str], script: &str) -> ToolRun {
+    run_lua_listing_received_calls_with(denied, false, script)
+}
+
+/// [`run_lua_listing_received_calls`] under a kernel that, with `fail_record`, fails every
+/// `command_finished`.
+#[cfg(unix)]
+fn run_lua_listing_received_calls_with(
+    denied: &'static [&'static str],
+    fail_record: bool,
+    script: &str,
+) -> ToolRun {
     static RUNS: AtomicU32 = AtomicU32::new(0);
     let log = std::env::temp_dir().join(format!(
         "lsh_tool_calls_{}_{}",
@@ -1149,7 +1162,7 @@ fn run_lua_listing_received_calls(denied: &'static [&'static str], script: &str)
     std::fs::write(&log, "").unwrap();
     let (status, stdout, stderr, events) = block_on(async {
         let (status, out, err, events, clients) =
-            run_lua_with_tools_logging_to(denied, script, log.to_str().unwrap()).await;
+            run_lua_with_tools_logging_to(denied, fail_record, script, log.to_str().unwrap()).await;
         clients[0]
             .client
             .call_tool("end", serde_json::json!({}))
@@ -1279,6 +1292,48 @@ fn lua_tool_call_that_fails_is_reported_with_status_1() {
             "{tool}"
         );
     }
+}
+
+/// When the kernel fails to record the result of a tool call, the Lua call fails with the
+/// kernel's error although the server has run the tool, and the script does not get the
+/// tool's result. Inside `pcall` the script can go on. This kernel fails to record every
+/// command, so the `lua` stage itself ends with 125 both times.
+#[cfg(unix)]
+#[test]
+fn lua_tool_call_fails_when_the_kernel_cannot_record_its_result() {
+    let run = run_lua_listing_received_calls_with(
+        &[],
+        true,
+        r#"print(require("tools").echo({text = "hi"}))"#,
+    );
+    assert_eq!(
+        run.received,
+        [("echo".to_string(), serde_json::json!({"text": "hi"}))]
+    );
+    assert_eq!(
+        (run.status, run.stdout.as_str(), error_message(&run.stderr)),
+        (125, "", "tools.echo: store unavailable")
+    );
+    let (program, args, cwd) = tool_request("echo", r#"{"text":"hi"}"#);
+    assert_eq!(
+        run.events,
+        [
+            Event::Check(program.clone(), args.clone(), cwd.clone()),
+            Event::Finished(program, args, cwd, 0),
+        ]
+    );
+
+    let run = run_lua_listing_received_calls_with(
+        &[],
+        true,
+        r#"print((pcall(require("tools").echo, {text = "hi"}))) print("went on")"#,
+    );
+    assert_eq!(
+        (run.status, run.stdout.as_str()),
+        (125, "false\nwent on\n"),
+        "stderr: {}",
+        run.stderr
+    );
 }
 
 #[cfg(unix)]

@@ -1697,6 +1697,9 @@ pub trait Kernel: Send + Sync {
     /// allowed but ended with no status is reported to
     /// [`Kernel::command_dropped`] instead. An `Err` cannot undo the command:
     /// Shell writes the error to stderr and the stage's status becomes 125.
+    /// For a Lua call to a tool of an `[[mcp]]` server, an `Err` makes that
+    /// Lua call fail with `<module>.<tool>: <error>` although the server has
+    /// run the tool, and the script does not get the tool's result.
     /// The default does nothing.
     async fn command_finished(&self, _request: &CommandRequest, _status: i32) -> io::Result<()> {
         Ok(())
