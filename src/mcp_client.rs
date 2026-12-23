@@ -392,8 +392,12 @@ pub struct NamedMcpClient {
     pub client: McpClient,
 }
 
-/// Start all MCP clients from config entries. Each server gets only the variables in
-/// [`BASE_ENV`]; a config file's `env` lists apply when the [`crate::Shell`] starts them.
+/// Start all MCP clients from config entries.
+///
+/// Each server gets only the variables in [`BASE_ENV`]: an [`McpConfigEntry`] does not
+/// carry its `[[mcp]]` table's `env` list. To start servers with the variables their
+/// `env` lists name, load the config file with
+/// [`ShellBuilder::config_file`](crate::ShellBuilder::config_file).
 pub async fn start_clients(entries: &[McpConfigEntry]) -> io::Result<Vec<NamedMcpClient>> {
     let servers: Vec<_> = entries
         .iter()
@@ -509,32 +513,20 @@ pub(crate) fn check_env_names(env: &[String]) -> io::Result<()> {
 pub const BASE_ENV: &[&str] = &["PATH", "HOME"];
 
 /// Variables every MCP server gets from this process's environment on Windows, when set:
-/// what Windows programs need to start, and what a launcher such as `npx` (Node.js) or
-/// `uvx` (uv) reads to find programs, the user's home, cache and configuration folders,
-/// and the machine's processor. None of them holds a credential or a proxy setting.
+/// what Windows programs need to start and find programs, and the user's profile, temp
+/// and application data folders.
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_BASE_ENV: &[&str] = &[
     "PATH",
     "PATHEXT",
     "SYSTEMROOT",
-    "SYSTEMDRIVE",
     "WINDIR",
     "COMSPEC",
     "TEMP",
     "TMP",
     "USERPROFILE",
-    "USERNAME",
-    "HOMEDRIVE",
-    "HOMEPATH",
     "APPDATA",
     "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "PROGRAMW6432",
-    "COMMONPROGRAMFILES",
-    "PROCESSOR_ARCHITECTURE",
-    "NUMBER_OF_PROCESSORS",
 ];
 
 /// Variables every MCP server gets from this process's environment, when set: what a
@@ -595,24 +587,13 @@ mod portable_tests {
                 "PATH",
                 "PATHEXT",
                 "SYSTEMROOT",
-                "SYSTEMDRIVE",
                 "WINDIR",
                 "COMSPEC",
                 "TEMP",
                 "TMP",
                 "USERPROFILE",
-                "USERNAME",
-                "HOMEDRIVE",
-                "HOMEPATH",
                 "APPDATA",
                 "LOCALAPPDATA",
-                "PROGRAMDATA",
-                "PROGRAMFILES",
-                "PROGRAMFILES(X86)",
-                "PROGRAMW6432",
-                "COMMONPROGRAMFILES",
-                "PROCESSOR_ARCHITECTURE",
-                "NUMBER_OF_PROCESSORS",
             ]
         );
     }
