@@ -779,6 +779,8 @@ async fn visit(
 }
 
 /// Run the actions in `expr`, which is `level` levels below the top of the expression.
+/// The calls for the levels above an `-exec` stay open while its command runs, so each counts
+/// toward `max_depth`. A flat `-a` or `-o` list is a nested tree here, so it counts too.
 #[allow(clippy::too_many_arguments)]
 fn do_actions<'a>(
     os: &'a dyn Kernel,

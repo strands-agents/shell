@@ -45,6 +45,10 @@ export interface ShellLimits {
   maxPipeline?: number
   maxInput?: number
   maxInodes?: number
+  /**
+   * Function calls, subshells and command substitutions inside each other (default: 64). Two
+   * nested compound commands, such as `if` or a loop, count as one level.
+   */
   maxDepth?: number
 }
 

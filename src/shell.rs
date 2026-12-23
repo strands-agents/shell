@@ -978,7 +978,7 @@ impl ShellBuilder {
     }
 
     /// Set the maximum recursion depth for shell functions, subshells,
-    /// and command substitutions (default: unlimited). Two nested compound
+    /// and command substitutions (default: 64). Two nested compound
     /// commands, such as `if` or a loop, count as one level.
     pub fn max_depth(mut self, n: u32) -> Self {
         self.max_depth = n;
