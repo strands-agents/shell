@@ -24,7 +24,8 @@ pub struct McpTool {
 const QUEUED_BYTES: usize = 1 << 20;
 
 /// How many answers to server requests can wait for the writer task. They have their own
-/// queue, written before any queued request, so a full request queue cannot hold them up.
+/// queue, written before any queued request, so they wait only for the line being written.
+/// An answer that finds this queue full is dropped.
 const QUEUED_ANSWERS: usize = 16;
 
 /// One line for the writer task.
@@ -58,10 +59,17 @@ struct Line {
 /// waiting at that moment, not only the one it was meant for, and their queued requests
 /// are then skipped.
 /// The client answers a server request that has a non-null `id`: `ping` with an
-/// empty result, and anything else with JSON-RPC error -32601 (method not found). A server
-/// request with a null or missing `id` is a notification and gets no answer. Dropping the
-/// client stops both tasks and kills the server process at once, without waiting for the
-/// runtime to run again.
+/// empty result, and anything else with JSON-RPC error -32601 (method not found). Up to 16
+/// answers wait to be written, before any queued request; when a server sends requests
+/// faster than it reads the answers, the answers beyond those 16 are dropped, so reading
+/// goes on. A server request with a null or missing `id` is a notification and gets no
+/// answer.
+///
+/// Dropping the client stops both tasks and kills the server at once, without waiting
+/// for the runtime to run again. On Unix the server runs in its own process group and the
+/// whole group is killed, so a server started by a launcher such as `npx` or `uvx` stops
+/// too, unless it moved itself to another group. Elsewhere only the process the client
+/// started is killed.
 ///
 /// The tasks run only while the tokio runtime that started the client runs. Between calls
 /// on a current-thread runtime, such as the shell's between commands, a `ping` from the
@@ -75,7 +83,7 @@ pub struct McpClient {
     pending: Arc<std::sync::Mutex<Pending>>,
     _reader: AbortOnDrop,
     _writer: AbortOnDrop,
-    _child: Child,
+    _server: ServerProcess,
     next_id: AtomicU64,
     pub tools: Vec<McpTool>,
 }
@@ -109,6 +117,26 @@ struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// The server process. Dropping it kills the process at once, without the runtime: on
+/// Unix the whole process group it leads, so a server a launcher such as `npx` or `uvx`
+/// started goes too; elsewhere only the process itself. Kept in a field rather than in a
+/// `Drop` for [`McpClient`], like [`AbortOnDrop`].
+struct ServerProcess(Child);
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        // The process is not waited for while the client lives, so its id is still its
+        // own, and its group's, here. `kill_on_drop` then kills it and has it reaped.
+        #[cfg(unix)]
+        if let Some(pid) = self.0.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+            // SAFETY: killpg only sends a signal; the group is the one the server leads.
+            unsafe {
+                libc::killpg(pid, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -198,8 +226,8 @@ async fn write_lines(
 /// Read the server's output and hand each reply to the request with its `id`.
 ///
 /// The server's `ping` requests with a non-null `id` get an empty result and its other
-/// requests with a non-null `id` a "method not found" error, both through `answers`,
-/// waiting while that queue is full. Notifications from the server, and replies to
+/// requests with a non-null `id` a "method not found" error, both through `answers`; an
+/// answer that finds that queue full is dropped, so reading never waits on the writer. Notifications from the server, and replies to
 /// ids no caller waits for, are skipped. An error reply with a null `id`, which a server sends when it could not
 /// read a request, cannot name its request, so it ends every request then waiting.
 /// A line that is not UTF-8 or not JSON also ends every waiting request, with an
@@ -246,14 +274,15 @@ async fn read_replies(stdout: ChildStdout, answers: mpsc::Sender<Line>, mut clos
             match msg.get("id") {
                 None | Some(Value::Null) => {}
                 Some(id) => {
-                    // Waits while the answer queue is full, so a server that sends
-                    // requests faster than it reads the answers is not read from meanwhile.
+                    // When the answer queue is full the answer is dropped rather than
+                    // waited for: waiting would stop reading, and a server that sends
+                    // requests before it reads its input would then block on its output.
                     let answer = Line {
                         bytes: answer_server_request(id, method),
                         id: None,
                         _room: None,
                     };
-                    if answers.send(answer).await.is_err() {
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = answers.try_send(answer) {
                         break;
                     }
                 }
@@ -322,6 +351,9 @@ impl McpClient {
                 cmd.env(name, value);
             }
         }
+        // Its own process group on Unix, so a launcher's children can be stopped with it.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .args(args)
             .kill_on_drop(true)
@@ -358,7 +390,7 @@ impl McpClient {
             pending,
             _reader: AbortOnDrop(reader),
             _writer: AbortOnDrop(writer),
-            _child: child,
+            _server: ServerProcess(child),
             next_id: AtomicU64::new(1),
             tools: Vec::new(),
         };
@@ -1443,6 +1475,78 @@ mod tests {
         assert!(
             last.is_empty() || last.starts_with('Z'),
             "the server still runs, state {last:?}"
+        );
+    }
+
+    /// Whether process `pid` runs: it exists and is not a zombie.
+    fn alive(pid: &str) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// A server that sends 5000 pings (about 200 KB) before it reads anything still gets
+    /// the call: answers that find the answer queue full are dropped, so reading goes on.
+    #[tokio::test]
+    async fn server_request_flood_before_reading_does_not_hang_the_call() {
+        let body = format!(
+            r#"read l; {}; i=0; while [ $i -lt 5000 ]; do echo "{{\"jsonrpc\":\"2.0\",\"id\":\"p$i\",\"method\":\"ping\"}}"; i=$((i+1)); done; while read -r l; do case "$l" in *tools/call*) {};; esac; done"#,
+            list_reply("2", "t"),
+            call_reply("3", "answered"),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        let called = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.call_tool("t", json!({})),
+        )
+        .await
+        .expect("the call ended");
+        assert_eq!(called.unwrap(), text_result("answered"));
+    }
+
+    /// A server started by a launcher, here a `sh` that runs it as a child, stops when
+    /// the client is dropped, even when the runtime that started the client does not run
+    /// again and so never drops the server's stdin.
+    #[test]
+    fn dropping_a_client_stops_a_grandchild_server_without_the_runtime() {
+        let pid_file = std::env::temp_dir().join(format!("lsh_mcp_gc_{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let body = format!(
+            "read l; {}; sh -c 'echo $$ > {}; while read l; do :; done'; echo after",
+            list_reply("2", "t"),
+            pid_file.display(),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = rt.block_on(start_fake(&body, &[])).unwrap();
+        let mut pid = String::new();
+        for _ in 0..50 {
+            pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if !pid.trim().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(alive(&pid), "the grandchild server runs");
+        drop(client);
+        let mut running = true;
+        for _ in 0..20 {
+            running = alive(&pid);
+            if !running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        drop(rt);
+        assert!(
+            !running,
+            "the grandchild server still runs after the client was dropped"
         );
     }
 }
