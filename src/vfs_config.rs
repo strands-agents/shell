@@ -418,6 +418,28 @@ pub fn load_config(path: &Path) -> io::Result<(Vfs, Vec<ResolvedCred>, Vec<McpCo
 
 #[cfg(test)]
 mod tests {
+    /// Pins that TRACE and TRACK leave a credential's methods at load, so the
+    /// kernel's own TRACE check is not the only thing keeping them out.
+    #[test]
+    fn trace_and_track_are_removed_from_credential_methods() {
+        let entry = super::CredEntry {
+            url: "https://trace-methods.example/".into(),
+            methods: vec![
+                "get".into(),
+                " Trace ".into(),
+                "TRACK".into(),
+                "post".into(),
+            ],
+            kind: super::CredKind::Bearer,
+            api_key: Some("catalog-fixture".into()),
+            api_key_env: None,
+            param: None,
+        };
+        let resolved = super::resolve_creds(&[entry]).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].methods, ["GET", "POST"]);
+    }
+
     #[test]
     fn trace_warning_is_printed_once_per_url() {
         let url = "https://trace-warning.example/";
