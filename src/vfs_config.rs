@@ -354,13 +354,33 @@ fn cred_label(index: usize, url: &str) -> String {
 /// Whether this process has not yet warned about `TRACE` or `TRACK` in the
 /// methods of the `[[cred]]` that messages name `label`. An embedder that builds a
 /// Shell per request sees the warning once per entry instead of on every build.
+/// Entries with the same name share one warning. That includes two entries whose
+/// URLs do not parse and that sit at the same position in different configs.
 fn first_trace_warning(label: &str) -> bool {
     static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    WARNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(label.to_string())
+    record_trace_warning(
+        &mut WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        label,
+    )
+}
+
+/// How many entry names the process remembers having warned about.
+const WARNED_LIMIT: usize = 1024;
+
+/// Whether `label` is not in `warned` yet. It is added while `warned` holds fewer
+/// than [`WARNED_LIMIT`] names, so the set stays small in a process that keeps
+/// loading new entries. A name that no longer fits is warned about on every load.
+fn record_trace_warning(warned: &mut std::collections::BTreeSet<String>, label: &str) -> bool {
+    if warned.contains(label) {
+        return false;
+    }
+    if warned.len() < WARNED_LIMIT {
+        warned.insert(label.to_string());
+    }
+    true
 }
 
 /// Build a VFS from a config.
@@ -495,6 +515,32 @@ mod tests {
         assert!(!super::first_trace_warning(url));
         assert!(super::first_trace_warning(
             "https://trace-warning.example/v2/"
+        ));
+    }
+
+    #[test]
+    fn trace_warning_names_are_remembered_up_to_a_limit() {
+        let mut warned = std::collections::BTreeSet::new();
+        for n in 0..super::WARNED_LIMIT {
+            assert!(super::record_trace_warning(
+                &mut warned,
+                &format!("https://{n}.example/")
+            ));
+        }
+        // A name past the limit is not remembered, so it is reported each time.
+        assert!(super::record_trace_warning(
+            &mut warned,
+            "https://later.example/"
+        ));
+        assert!(super::record_trace_warning(
+            &mut warned,
+            "https://later.example/"
+        ));
+        assert_eq!(warned.len(), super::WARNED_LIMIT);
+        // The names that fit are still reported once.
+        assert!(!super::record_trace_warning(
+            &mut warned,
+            "https://0.example/"
         ));
     }
 }
