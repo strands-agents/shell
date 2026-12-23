@@ -18,23 +18,36 @@ pub struct McpTool {
     pub input_schema: Value,
 }
 
+/// How many request lines can wait for the writer task. A call made while the queue is
+/// full waits for room before its request is queued.
+const QUEUED_LINES: usize = 16;
+
 /// A running MCP server connection.
 ///
 /// Starting a client spawns two tasks on the current tokio runtime: one writes requests to
 /// the server's stdin, and one reads its stdout and hands each reply to the call with the
 /// same `id`. Calls to one server can therefore be in flight at the same time, and each may
-/// be dropped at any point. A dropped call's request, once queued, is still written as one
-/// whole line, so the server may still run it; its reply, if one comes, is discarded.
-/// Requests are written one after another, so a server that reads its input slowly delays
-/// every request queued after the one it is reading. A line from the server that is not
+/// be dropped at any point. A call dropped before its request is queued sends nothing. A
+/// dropped call's request, once queued, is still written as one whole line, so the server
+/// may still run it; its reply, if one comes, is discarded. Requests are written one after
+/// another, and at most 16 wait in the queue: a server that reads its input slowly delays
+/// every request queued after the one it is reading, and once the queue is full a new call
+/// waits for room. When the connection ends, every call waiting fails, and requests still
+/// in the queue are dropped without being written. A request whose line was being written
+/// when the connection ended may still have reached the server. A line from the server that is not
 /// UTF-8 or not JSON fails every call waiting at that moment, not only the one it was
 /// meant for. The client answers a server request that has a non-null `id`: `ping` with an
 /// empty result, and anything else with JSON-RPC error -32601 (method not found). A server
 /// request with a null or missing `id` is a notification and gets no answer. Dropping the
-/// client stops both tasks.
+/// client stops both tasks and kills the server process at once, without waiting for the
+/// runtime to run again.
+///
+/// The tasks run only while the tokio runtime that started the client runs. Between calls
+/// on a current-thread runtime, such as the shell's between commands, a `ping` from the
+/// server is not read or answered until the runtime runs again.
 pub struct McpClient {
     /// Whole lines for the task that writes the server's input.
-    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    outgoing: mpsc::Sender<Vec<u8>>,
     /// Requests sent and not yet answered, filled by the task that reads the server's output.
     pending: Arc<std::sync::Mutex<Pending>>,
     _reader: AbortOnDrop,
@@ -102,11 +115,13 @@ impl Drop for CloseOnExit {
 }
 
 /// Write each line from `lines` to the server's input, whole and in order. Callers only
-/// queue lines, so a caller that stops waiting cannot leave half a line behind. When a
-/// write fails, every waiting and later request fails with that error.
+/// queue lines, so a caller that stops waiting cannot leave half a line behind. Once the
+/// connection has ended, the lines still queued are dropped without being written, since
+/// their callers have already failed. When a write fails, every waiting and later request
+/// fails with that error.
 async fn write_lines(
     mut stdin: ChildStdin,
-    mut lines: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut lines: mpsc::Receiver<Vec<u8>>,
     pending: Arc<std::sync::Mutex<Pending>>,
 ) {
     let mut close = CloseOnExit {
@@ -114,6 +129,13 @@ async fn write_lines(
         error: None,
     };
     while let Some(line) = lines.recv().await {
+        let closed = match close.pending.lock() {
+            Ok(pending) => pending.closed,
+            Err(_) => true,
+        };
+        if closed {
+            return;
+        }
         let written = match stdin.write_all(&line).await {
             Ok(()) => stdin.flush().await,
             Err(e) => Err(e),
@@ -138,7 +160,7 @@ async fn write_lines(
 async fn read_replies(
     stdout: ChildStdout,
     pending: Arc<std::sync::Mutex<Pending>>,
-    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    outgoing: mpsc::Sender<Vec<u8>>,
 ) {
     let mut close = CloseOnExit {
         pending,
@@ -179,10 +201,19 @@ async fn read_replies(
             }
         };
         if let Some(method) = msg.get("method") {
+            drop(pending);
             match msg.get("id") {
                 None | Some(Value::Null) => {}
                 Some(id) => {
-                    let _ = outgoing.send(answer_server_request(id, method));
+                    // Waits while the queue is full, so a server that sends requests
+                    // faster than it reads the answers is not read from meanwhile.
+                    if outgoing
+                        .send(answer_server_request(id, method))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
             continue;
@@ -251,6 +282,7 @@ impl McpClient {
         }
         let mut child = cmd
             .args(args)
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -266,7 +298,7 @@ impl McpClient {
             .ok_or_else(|| io::Error::other("no stdout"))?;
 
         let pending = Arc::new(std::sync::Mutex::new(Pending::default()));
-        let (outgoing, lines) = mpsc::unbounded_channel();
+        let (outgoing, lines) = mpsc::channel(QUEUED_LINES);
         let reader = tokio::spawn(read_replies(stdout, pending.clone(), outgoing.clone()));
         let writer = tokio::spawn(write_lines(stdin, lines, pending.clone()));
         let mut client = Self {
@@ -292,7 +324,9 @@ impl McpClient {
             .await?;
 
         // Send initialized notification (no response expected)
-        client.notify("notifications/initialized", json!({}))?;
+        client
+            .notify("notifications/initialized", json!({}))
+            .await?;
 
         // List tools
         let result = client.request("tools/list", json!({})).await?;
@@ -320,17 +354,18 @@ impl McpClient {
         Ok(client)
     }
 
-    /// Queue `msg` as one whole line for the writer task. This does not wait, so a caller
-    /// dropped at any point leaves no partial line behind.
-    fn send(&self, msg: &Value) -> io::Result<()> {
+    /// Queue `msg` as one whole line for the writer task, waiting while the queue is full.
+    /// A caller dropped while it waits queues nothing, and one dropped later leaves the
+    /// whole line queued, so no partial line is left behind.
+    async fn send(&self, msg: &Value) -> io::Result<()> {
         let mut line =
             serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         line.push(b'\n');
-        self.outgoing.send(line).map_err(|_| server_closed())
+        self.outgoing.send(line).await.map_err(|_| server_closed())
     }
 
-    /// Send a request and wait for its reply. The only await is the wait for the reply,
-    /// and no lock is held across it, so other requests to the same server go out and get
+    /// Send a request and wait for its reply. It awaits room in the queue and then the
+    /// reply, and no lock is held across either, so other requests to the same server go out and get
     /// their replies meanwhile, and dropping the call at any point forgets its id.
     async fn request(&self, method: &str, params: Value) -> io::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -351,7 +386,8 @@ impl McpClient {
             "id": id,
             "method": method,
             "params": params,
-        }))?;
+        }))
+        .await?;
 
         let resp = replied.await.map_err(|_| server_closed())??;
         if let Some(err) = resp.get("error") {
@@ -364,12 +400,13 @@ impl McpClient {
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    fn notify(&self, method: &str, params: Value) -> io::Result<()> {
+    async fn notify(&self, method: &str, params: Value) -> io::Result<()> {
         self.send(&json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         }))
+        .await
     }
 
     /// Call a tool by name with the given arguments object.
@@ -1067,6 +1104,126 @@ mod tests {
                 "id": "s2",
                 "error": {"code": -32601, "message": "Method not found"},
             })
+        );
+    }
+
+    /// Read `path` until it holds `done` or five seconds pass.
+    async fn read_until(path: &std::path::Path, done: &str) -> String {
+        for _ in 0..50 {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.contains(done) {
+                return text;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// A request still queued when the connection ends is never written: its caller has
+    /// already been told the server closed.
+    #[tokio::test]
+    async fn request_queued_when_the_connection_ends_is_not_written() {
+        let log = std::env::temp_dir().join(format!("lsh_mcp_queued_{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        // The server closes its output before it reads anything else, then logs the start
+        // of each line it reads, and "end" once its input ends.
+        let body = format!(
+            "read l; {}; sleep 1; exec 1>&-; sleep 1; while read -r l; do printf '%s\\n' \"$l\" | cut -c1-8 >> '{log}'; done; echo end >> '{log}'",
+            list_reply("2", "t"),
+            log = log.display(),
+        );
+        let client = start_fake(&body, &[]).await.unwrap();
+        // The 1 MiB request (id 3) fills the pipe, so the next one (id 4) waits in the queue.
+        let (big, small) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                client.call_tool("t", json!({"text": "a".repeat(1 << 20)})),
+                client.call_tool("t", json!({})),
+            )
+        })
+        .await
+        .expect("both calls ended");
+        assert_closed(big);
+        assert_closed(small);
+        let logged = read_until(&log, "end").await;
+        drop(client);
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(logged, "{\"id\":3,\nend\n");
+    }
+
+    /// At most [`QUEUED_LINES`] requests wait for a server that has stopped reading; later
+    /// calls wait for room, and dropping them queues nothing.
+    #[tokio::test]
+    async fn queue_for_a_server_that_stops_reading_is_bounded() {
+        let body = format!("read l; {}; exec sleep 30", list_reply("2", "t"));
+        let client = Arc::new(start_fake(&body, &[]).await.unwrap());
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..QUEUED_LINES + 4 {
+            let client = client.clone();
+            calls.spawn(async move {
+                client
+                    .call_tool("t", json!({"text": "a".repeat(200_000)}))
+                    .await
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // One line is being written, QUEUED_LINES wait in the queue, and the rest wait
+        // for room.
+        assert_eq!(
+            (
+                client.outgoing.max_capacity() - client.outgoing.capacity(),
+                client.pending.lock().unwrap().waiting.len()
+            ),
+            (QUEUED_LINES, QUEUED_LINES + 4)
+        );
+        calls.abort_all();
+        while calls.join_next().await.is_some() {}
+        assert_eq!(
+            (
+                client.outgoing.max_capacity() - client.outgoing.capacity(),
+                client.pending.lock().unwrap().waiting.len()
+            ),
+            (QUEUED_LINES, 0)
+        );
+    }
+
+    /// Dropping a client stops its server even when the runtime that started it does not
+    /// run again.
+    #[test]
+    fn dropping_a_client_stops_the_server_without_the_runtime() {
+        let pid_file = std::env::temp_dir().join(format!("lsh_mcp_pid_{}", std::process::id()));
+        let body = format!(
+            "read l; echo $$ > '{}'; {}; while read l; do :; done",
+            pid_file.display(),
+            list_reply("2", "t"),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = rt.block_on(start_fake(&body, &[])).unwrap();
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        std::fs::remove_file(&pid_file).unwrap();
+        let state = || {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert!(!state().is_empty(), "the server is running");
+        drop(client);
+        let mut last = state();
+        for _ in 0..50 {
+            if last.is_empty() || last.starts_with('Z') {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            last = state();
+        }
+        drop(rt);
+        assert!(
+            last.is_empty() || last.starts_with('Z'),
+            "the server still runs, state {last:?}"
         );
     }
 }
