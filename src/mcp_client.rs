@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::io;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -71,11 +74,21 @@ struct Line {
 /// goes on. A server request with a null or missing `id` is a notification and gets no
 /// answer, and neither does one whose `id` is of any other type.
 ///
-/// Dropping the client stops both tasks and kills the server at once, without waiting
-/// for the runtime to run again. On Unix the server runs in its own process group and the
-/// whole group is killed, so a server started by a launcher such as `npx` or `uvx` stops
-/// too, unless it moved itself to another group. Elsewhere only the process the client
-/// started is killed.
+/// Dropping the client stops both tasks and closes the server's input at once, without
+/// waiting for the runtime to run again, so the server reads end-of-input and can shut
+/// down by itself. The drop does not wait for it: a background thread gives the server one
+/// second to exit, then sends `SIGTERM`, and after one more second `SIGKILL`. On Unix the
+/// server runs in its own process group and both signals go to the whole group, so a
+/// server started by a launcher such as `npx` or `uvx` stops too, unless it moved itself to
+/// another group; once the process the client started has exited, whatever is left of its
+/// group is killed. Elsewhere there is no `SIGTERM` step, and only the process the client
+/// started is killed, one second after its input ended. A process that exits within those
+/// seconds ends the thread with it, so a server that does not exit when its input ends is
+/// then left running.
+///
+/// Because the server leads its own process group, a Ctrl-C typed at the terminal is not
+/// delivered to it. A process that ends through [`std::process::exit`] or a signal drops
+/// nothing: its servers read end-of-input when the process is gone, and get no signal.
 ///
 /// The tasks run only while the tokio runtime that started the client runs. Between calls
 /// on a current-thread runtime, such as the shell's between commands, a `ping` from the
@@ -126,23 +139,192 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// The server process. Dropping it kills the process at once, without the runtime: on
-/// Unix the whole process group it leads, so a server a launcher such as `npx` or `uvx`
-/// started goes too; elsewhere only the process itself. Kept in a field rather than in a
-/// `Drop` for [`McpClient`], like [`AbortOnDrop`].
-struct ServerProcess(Child);
+/// The server's input, shared by the writer task and [`ServerProcess`]. It is closed when
+/// either lets go of it: when the writer stops because the connection ended, as before,
+/// and when the client is dropped, which closes it without the runtime. The lock is held
+/// only within one poll.
+#[derive(Clone)]
+struct ServerInput(Arc<std::sync::Mutex<Option<ChildStdin>>>);
+
+impl Drop for ServerInput {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl ServerInput {
+    /// Run `poll` on the input, or fail when it has been closed.
+    fn poll_open<T>(
+        &self,
+        poll: impl FnOnce(Pin<&mut ChildStdin>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let mut input = match self.0.lock() {
+            Ok(input) => input,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match input.as_mut() {
+            Some(stdin) => poll(Pin::new(stdin)),
+            None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+
+    /// Close the input, so the server reads end-of-input.
+    fn close(&self) {
+        let stdin = match self.0.lock() {
+            Ok(mut input) => input.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        drop(stdin);
+    }
+}
+
+impl AsyncWrite for ServerInput {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_open(|stdin| stdin.poll_write(cx, buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_open(|stdin| stdin.poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_open(|stdin| stdin.poll_shutdown(cx))
+    }
+}
+
+/// How long a server whose client was dropped has to exit after its input ends, and then
+/// again after it is asked to stop, before the next step is taken (see [`ServerProcess`]).
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// How often a stopping server is looked at within [`STOP_GRACE`].
+const STOP_POLL: Duration = Duration::from_millis(10);
+
+/// The server process and its input. Dropping it closes the input at once, without the
+/// runtime, so the server reads end-of-input, and hands the process to a detached thread
+/// that stops it if it does not exit by itself (see [`stop_server`]); the drop itself does
+/// not wait. Kept in a field rather than in a `Drop` for [`McpClient`], like
+/// [`AbortOnDrop`].
+struct ServerProcess {
+    child: Option<Child>,
+    input: ServerInput,
+}
 
 impl Drop for ServerProcess {
     fn drop(&mut self) {
-        // The process is not waited for while the client lives, so its id is still its
-        // own, and its group's, here.
-        #[cfg(unix)]
-        if let Some(pid) = self.0.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-            // SAFETY: killpg only sends a signal; the group is the one the server leads.
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-            }
+        self.input.close();
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        // When the thread cannot be started the process is dropped here instead, and
+        // `kill_on_drop` kills it at once.
+        let _ = std::thread::Builder::new()
+            .name("mcp-server-stop".to_string())
+            .spawn(move || stop_server(child));
+    }
+}
+
+/// Whether the server process has ended.
+#[cfg(unix)]
+enum ServerState {
+    Running,
+    /// It has exited and is not waited for yet, so its id is still its own.
+    Exited,
+    /// It cannot be looked at: something else in this process waited for it, so its id
+    /// may by now belong to another process.
+    Unknown,
+}
+
+/// Look at process `pid`, a child of this process, without waiting for it.
+#[cfg(unix)]
+fn server_state(pid: libc::pid_t) -> ServerState {
+    // SAFETY: a zeroed `siginfo_t` is a valid one, and `waitid` only writes to it. With
+    // `WNOWAIT` the child stays waitable, and with `WNOHANG` the call does not block.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let Ok(id) = libc::id_t::try_from(pid) else {
+            return ServerState::Unknown;
+        };
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if libc::waitid(libc::P_PID, id, &mut info, flags) != 0 {
+            ServerState::Unknown
+        } else if info.si_pid() == 0 {
+            ServerState::Running
+        } else {
+            ServerState::Exited
         }
+    }
+}
+
+/// Wait up to [`STOP_GRACE`] for process `pid` to end.
+#[cfg(unix)]
+fn server_state_after_grace(pid: libc::pid_t) -> ServerState {
+    let deadline = Instant::now() + STOP_GRACE;
+    loop {
+        match server_state(pid) {
+            ServerState::Running if Instant::now() < deadline => std::thread::sleep(STOP_POLL),
+            state => return state,
+        }
+    }
+}
+
+/// Stop a server whose input has been closed, on a thread of its own: give it
+/// [`STOP_GRACE`] to exit by itself, then send `SIGTERM` to the process group it leads and
+/// give it [`STOP_GRACE`] again, then send `SIGKILL` to the group and wait for the process.
+/// The group gets `SIGKILL` also when the process exited in time, for what a launcher may
+/// have left behind.
+///
+/// A signal is sent only while the process is running or has exited and is not waited for
+/// yet. Until this thread waits for it, which it does last, the kernel keeps the process's
+/// id, and so its group's, from being given to another process. The client never waits for
+/// the process, and this thread owns it, so nothing else here does either. If something
+/// else in this process has waited for it all the same, for example because the process
+/// ignores `SIGCHLD`, no signal is sent.
+#[cfg(unix)]
+fn stop_server(mut child: Child) {
+    let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) else {
+        return;
+    };
+    let signal_group = |signal| {
+        // SAFETY: killpg only sends a signal; the group is the one the server leads.
+        unsafe {
+            libc::killpg(pid, signal);
+        }
+    };
+    let mut state = server_state_after_grace(pid);
+    if let ServerState::Running = state {
+        signal_group(libc::SIGTERM);
+        state = server_state_after_grace(pid);
+    }
+    if let ServerState::Unknown = state {
+        // Not dropped: `kill_on_drop` would send a signal to the id.
+        std::mem::forget(child);
+        return;
+    }
+    signal_group(libc::SIGKILL);
+    loop {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(STOP_POLL),
+            Ok(Some(_)) => return,
+            Err(_) => return std::mem::forget(child),
+        }
+    }
+}
+
+/// Stop a server whose input has been closed, on a thread of its own: give it
+/// [`STOP_GRACE`] to exit by itself, then kill it.
+#[cfg(not(unix))]
+fn stop_server(mut child: Child) {
+    let deadline = Instant::now() + STOP_GRACE;
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= deadline {
+            let _ = child.start_kill();
+            return;
+        }
+        std::thread::sleep(STOP_POLL);
     }
 }
 
@@ -184,7 +366,7 @@ impl Drop for CloseOnExit {
 /// since their callers have already failed. When a write fails, every waiting and later
 /// request fails with that error.
 async fn write_lines(
-    mut stdin: ChildStdin,
+    mut stdin: ServerInput,
     mut requests: mpsc::UnboundedReceiver<Line>,
     mut answers: mpsc::Receiver<Line>,
     mut close: CloseOnExit,
@@ -377,9 +559,9 @@ impl McpClient {
         // Its own process group on Unix, so a launcher's children can be stopped with it.
         #[cfg(unix)]
         cmd.process_group(0);
-        // On Unix `ServerProcess` kills the server's whole group when the client drops, so
-        // `kill_on_drop` adds nothing there and no Unix test fails without it. Elsewhere it
-        // is the only kill.
+        // `ServerProcess` stops the server from a thread when the client drops. `kill_on_drop`
+        // kills the process at once when that thread cannot be started, and no test fails
+        // without it.
         let mut child = cmd
             .args(args)
             .kill_on_drop(true)
@@ -409,14 +591,18 @@ impl McpClient {
         let (requests, queued) = mpsc::unbounded_channel();
         let (answer_tx, answer_rx) = mpsc::channel(QUEUED_ANSWERS);
         let reader = tokio::spawn(read_replies(stdout, answer_tx, close()));
-        let writer = tokio::spawn(write_lines(stdin, queued, answer_rx, close()));
+        let input = ServerInput(Arc::new(std::sync::Mutex::new(Some(stdin))));
+        let writer = tokio::spawn(write_lines(input.clone(), queued, answer_rx, close()));
         let mut client = Self {
             requests,
             room,
             pending,
             _reader: AbortOnDrop(reader),
             _writer: AbortOnDrop(writer),
-            _server: ServerProcess(child),
+            _server: ServerProcess {
+                child: Some(child),
+                input,
+            },
             next_id: AtomicU64::new(1),
             tools: Vec::new(),
         };
@@ -1639,41 +1825,20 @@ mod tests {
     /// run again.
     #[test]
     fn dropping_a_client_stops_the_server_without_the_runtime() {
-        let pid_file = std::env::temp_dir().join(format!("lsh_mcp_pid_{}", std::process::id()));
+        let pid_file = log_path("pid");
         let body = format!(
             "read l; echo $$ > '{}'; {}; while read l; do :; done",
             pid_file.display(),
             list_reply("2", "t"),
         );
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = current_thread_runtime();
         let client = rt.block_on(start_fake(&body, &[])).unwrap();
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        std::fs::remove_file(&pid_file).unwrap();
-        let state = || {
-            let out = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", pid.trim()])
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        assert!(!state().is_empty(), "the server is running");
+        let pid = written_pid(&pid_file);
+        assert!(alive(&pid), "the server is running");
         drop(client);
-        let mut last = state();
-        for _ in 0..50 {
-            if last.is_empty() || last.starts_with('Z') {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            last = state();
-        }
+        let gone = gone_after(&pid);
         drop(rt);
-        assert!(
-            last.is_empty() || last.starts_with('Z'),
-            "the server still runs, state {last:?}"
-        );
+        assert!(gone.is_some(), "the server still runs");
     }
 
     /// Whether process `pid` runs: it exists and is not a zombie.
@@ -1707,44 +1872,231 @@ mod tests {
 
     /// A server started by a launcher, here a `sh` that runs it as a child, stops when
     /// the client is dropped, even when the runtime that started the client does not run
-    /// again and so never drops the server's stdin.
+    /// again.
     #[test]
     fn dropping_a_client_stops_a_grandchild_server_without_the_runtime() {
-        let pid_file = std::env::temp_dir().join(format!("lsh_mcp_gc_{}", std::process::id()));
-        let _ = std::fs::remove_file(&pid_file);
+        let pid_file = log_path("gc");
         let body = format!(
             "read l; {}; sh -c 'echo $$ > {}; while read l; do :; done'; echo after",
             list_reply("2", "t"),
             pid_file.display(),
         );
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = current_thread_runtime();
         let client = rt.block_on(start_fake(&body, &[])).unwrap();
-        let mut pid = String::new();
-        for _ in 0..50 {
-            pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
-            if !pid.trim().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let _ = std::fs::remove_file(&pid_file);
+        let pid = written_pid(&pid_file);
         assert!(alive(&pid), "the grandchild server runs");
         drop(client);
-        let mut running = true;
-        for _ in 0..20 {
-            running = alive(&pid);
-            if !running {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let gone = gone_after(&pid);
         drop(rt);
         assert!(
-            !running,
+            gone.is_some(),
             "the grandchild server still runs after the client was dropped"
         );
+    }
+
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// The process id a server wrote to `path`, waiting up to five seconds for it.
+    fn written_pid(path: &std::path::Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pid = std::fs::read_to_string(path).unwrap_or_default();
+            if pid.ends_with('\n') {
+                let _ = std::fs::remove_file(path);
+                return pid.trim().to_string();
+            }
+            assert!(Instant::now() < deadline, "no process id in {path:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// How long it takes until process `pid` no longer runs, or `None` when it still runs
+    /// after ten seconds.
+    fn gone_after(pid: &str) -> Option<Duration> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if !alive(pid) {
+                return Some(start.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// The text of `path` once it holds `done`, waiting up to five seconds for it.
+    fn log_holding(path: &std::path::Path, done: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.contains(done) || Instant::now() >= deadline {
+                let _ = std::fs::remove_file(path);
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A server that shuts down when its input ends gets to do so when the client is
+    /// dropped: it is not stopped by a signal first. The runtime does not run again, so
+    /// only the drop itself can have ended the server's input.
+    #[test]
+    fn dropping_a_client_lets_the_server_shut_down_when_its_input_ends() {
+        let log = log_path("clean_shutdown");
+        let body = format!(
+            "read l; {}; while read l; do :; done; echo 'shut down after end of input' >> '{}'",
+            list_reply("2", "t"),
+            log.display(),
+        );
+        let rt = current_thread_runtime();
+        let client = rt.block_on(start_fake(&body, &[])).unwrap();
+        drop(client);
+        let logged = log_holding(&log, "shut down");
+        drop(rt);
+        assert_eq!(logged, "shut down after end of input\n");
+    }
+
+    /// A server that goes on after its input ends is asked to stop with `SIGTERM`, one
+    /// grace period after the drop and not before.
+    #[test]
+    fn server_that_ignores_end_of_input_gets_sigterm_after_the_grace_period() {
+        let log = log_path("asked_to_stop");
+        let pid_file = log_path("asked_to_stop_pid");
+        let body = format!(
+            "trap 'echo asked to stop >> {log}; exit 0' TERM; read l; echo $$ > '{}'; {}; \
+             while read l; do :; done; echo input ended >> {log}; while :; do sleep 0.05; done",
+            pid_file.display(),
+            list_reply("2", "t"),
+            log = log.display(),
+        );
+        let rt = current_thread_runtime();
+        let client = rt.block_on(start_fake(&body, &[])).unwrap();
+        let pid = written_pid(&pid_file);
+        drop(client);
+        let gone = gone_after(&pid);
+        let logged = log_holding(&log, "asked to stop");
+        drop(rt);
+        assert_eq!(logged, "input ended\nasked to stop\n");
+        let gone = gone.expect("the server stopped");
+        assert!(gone >= STOP_GRACE, "stopped after {gone:?}");
+    }
+
+    /// A server that ignores both the end of its input and `SIGTERM` is killed, two grace
+    /// periods after the drop and not before.
+    #[test]
+    fn server_that_ignores_end_of_input_and_sigterm_is_killed_after_two_grace_periods() {
+        let pid_file = log_path("ignores_pid");
+        let body = format!(
+            "trap '' TERM; read l; echo $$ > '{}'; {}; while :; do sleep 0.05; done",
+            pid_file.display(),
+            list_reply("2", "t"),
+        );
+        let rt = current_thread_runtime();
+        let client = rt.block_on(start_fake(&body, &[])).unwrap();
+        let pid = written_pid(&pid_file);
+        drop(client);
+        let gone = gone_after(&pid);
+        drop(rt);
+        let gone = gone.expect("the server stopped");
+        assert!(gone >= 2 * STOP_GRACE, "stopped after {gone:?}");
+    }
+
+    /// The signals go to the server's whole process group: a server that a launcher runs
+    /// as a child, and that ignores the end of its input and `SIGTERM`, is killed too.
+    #[test]
+    fn grandchild_server_that_ignores_end_of_input_and_sigterm_is_killed() {
+        let pid_file = log_path("gc_ignores_pid");
+        let body = format!(
+            "read l; {}; sh -c 'trap \"\" TERM; echo $$ > {}; while :; do sleep 0.05; done'",
+            list_reply("2", "t"),
+            pid_file.display(),
+        );
+        let rt = current_thread_runtime();
+        let client = rt.block_on(start_fake(&body, &[])).unwrap();
+        let pid = written_pid(&pid_file);
+        assert!(alive(&pid), "the grandchild server runs");
+        drop(client);
+        let gone = gone_after(&pid);
+        drop(rt);
+        assert!(gone.is_some(), "the grandchild server still runs");
+    }
+
+    /// When the process the client started exits once its input ends, what it left
+    /// running in its process group is killed.
+    #[test]
+    fn process_left_behind_by_a_server_that_exited_is_killed() {
+        let pid_file = log_path("left_behind_pid");
+        let body = format!(
+            "read l; {}; sh -c 'trap \"\" TERM HUP; echo $$ > {}; while :; do sleep 0.05; done' & \
+             while read l; do :; done",
+            list_reply("2", "t"),
+            pid_file.display(),
+        );
+        let rt = current_thread_runtime();
+        let client = rt.block_on(start_fake(&body, &[])).unwrap();
+        let pid = written_pid(&pid_file);
+        assert!(alive(&pid), "the process left behind runs");
+        drop(client);
+        let gone = gone_after(&pid);
+        drop(rt);
+        let gone = gone.expect("the process left behind stopped");
+        // Killed when the server exited, not after the grace periods.
+        assert!(gone < STOP_GRACE, "stopped after {gone:?}");
+    }
+
+    /// When something else has already waited for the server process, its id may belong
+    /// to another process by now, so nothing is sent to it or to its group: a process left
+    /// in the group still runs afterwards.
+    #[test]
+    fn server_that_was_already_waited_for_gets_no_signal() {
+        let pid_file = log_path("waited_pid");
+        let rt = current_thread_runtime();
+        let child = {
+            let _in_runtime = rt.enter();
+            tokio::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("sleep 30 & echo $! > '{}'", pid_file.display()),
+                ])
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let left_behind = written_pid(&pid_file);
+        let leader = libc::pid_t::try_from(child.id().unwrap()).unwrap();
+        // Wait for the leader behind the back of `child`, as code elsewhere in a process
+        // might.
+        let mut status = 0;
+        // SAFETY: waitpid on a child of this process, writing its status to a local.
+        assert_eq!(unsafe { libc::waitpid(leader, &mut status, 0) }, leader);
+        assert!(matches!(server_state(leader), ServerState::Unknown));
+        stop_server(child);
+        let still_runs = alive(&left_behind);
+        // SAFETY: the group still holds the process left behind, so the id is its own.
+        unsafe {
+            libc::killpg(leader, libc::SIGKILL);
+        }
+        drop(rt);
+        assert!(still_runs, "the process left in the group was stopped");
+    }
+
+    /// A child that runs, and one that has exited and is not waited for yet.
+    #[test]
+    fn server_state_tells_a_running_child_from_one_that_exited() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read l; exit 0"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        assert!(matches!(server_state(pid), ServerState::Running));
+        drop(child.stdin.take());
+        assert!(matches!(server_state_after_grace(pid), ServerState::Exited));
+        // Looking did not wait for it.
+        assert!(child.wait().unwrap().success());
     }
 }

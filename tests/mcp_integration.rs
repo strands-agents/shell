@@ -1102,13 +1102,14 @@ fn runs(pid: &str) -> bool {
 }
 
 /// Dropping a shell stops the servers its config file started, while the thread and its
-/// runtime live on.
+/// runtime live on, and a server that shuts down when its input ends gets to do so.
 #[cfg(unix)]
 #[test]
 fn dropping_a_shell_stops_its_mcp_servers() {
     let dir = std::env::temp_dir().join(format!("lsh_mcp_shell_drop_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let pid_file = dir.join("pid");
+    let log = dir.join("log");
     let script = r#"read l
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
 read l
@@ -1116,6 +1117,7 @@ read l
 echo $$ > "$1"
 echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t"}]}}'
 while read l; do :; done
+echo 'shut down after end of input' > "$2"
 "#;
     let server = dir.join("server.sh");
     std::fs::write(&server, script).unwrap();
@@ -1123,9 +1125,10 @@ while read l; do :; done
     std::fs::write(
         &path,
         format!(
-            "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/sh\"\nargs = [{:?}, {:?}]\n",
+            "[[mcp]]\nname = \"tools\"\ncommand = \"/bin/sh\"\nargs = [{:?}, {:?}, {:?}]\n",
             server.display().to_string(),
-            pid_file.display().to_string()
+            pid_file.display().to_string(),
+            log.display().to_string()
         ),
     )
     .unwrap();
@@ -1145,21 +1148,24 @@ while read l; do :; done
         shell
     });
     let pid = std::fs::read_to_string(&pid_file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(runs(&pid), "the server runs while the shell lives");
     drop(shell);
     let mut running = true;
-    for _ in 0..50 {
+    for _ in 0..500 {
         running = runs(&pid);
         if !running {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // The server wrote this itself once its input had ended.
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
     assert!(
         !running,
         "the server still runs after the shell was dropped"
     );
+    assert_eq!(logged, "shut down after end of input\n");
     drop(local);
     drop(rt);
 }

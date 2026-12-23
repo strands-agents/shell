@@ -712,8 +712,10 @@ impl Shell {
     /// [`execute()`](Shell::execute), but can be called explicitly
     /// to start servers eagerly (e.g. before an interactive REPL).
     ///
-    /// The servers stop when the shell is dropped, unless a Lua script that
-    /// is still running holds them.
+    /// Dropping the shell closes the servers' input, unless a Lua script
+    /// that is still running holds them, and a server that has not exited
+    /// one second later is stopped (see
+    /// [`McpClient`](crate::mcp_client::McpClient)).
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn start_mcp(&mut self) {
         if self.mcp_config.is_empty() {
