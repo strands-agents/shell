@@ -95,7 +95,7 @@ All commands are **Under assessment**. An empty Notes cell means no deviation is
 | `uniq` | Process adjacent repeated lines. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/uniq.html) |  |
 | `unset` | Remove a shell variable or function. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_30) |  |
 | `wait` | Wait for background work. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wait.html) |  |
-| `wc` | Count lines, words, or bytes. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wc.html) | **Deviations**<br>Pads a single count from standard input to seven columns. [Test](../tests/differential/cases/wc_counts.sh) |
+| `wc` | Count lines, words, or bytes. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wc.html) | **Deviations**<br>When it prints several counts or reads several files, it pads each count to seven columns with no space between them. GNU sizes the columns from the input and separates them with a space. [Test](../tests/differential/cases/wc_padding_several_counts.sh) |
 | `which` | Locate commands using Shell’s lookup rules. | [Shell command lookup](../src/builtins/which.rs) |  |
 | `whoami` | Print the effective username. | [GNU Coreutils 8.32](https://github.com/coreutils/coreutils/tree/v8.32) |  |
 | `xargs` | Build command invocations from input. | [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/xargs.html) |  |
