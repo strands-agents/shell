@@ -19,20 +19,13 @@ use crate::parser::{self, CondTerm, Connector, Item, Redirect, Word, WordPart};
 /// process is a background job.
 struct ForegroundTasks {
     handles: Option<Vec<tokio::task::AbortHandle>>,
-    concurrent_stderr: bool,
 }
 
 impl ForegroundTasks {
     fn new(os: &dyn Kernel, proc: &Process) -> Self {
-        let concurrent_stderr = os.command_fallback().is_some();
         Self {
-            handles: (concurrent_stderr || proc.in_background_job).then(Vec::new),
-            concurrent_stderr,
+            handles: (os.command_fallback().is_some() || proc.in_background_job).then(Vec::new),
         }
-    }
-
-    fn concurrent_stderr(&self) -> bool {
-        self.concurrent_stderr
     }
 
     fn own<T>(&mut self, handle: &tokio::task::JoinHandle<T>) {
@@ -4800,39 +4793,28 @@ async fn run_pipeline(
         Some(handle)
     };
 
-    // Drain stderr in stage order, or one task per stage with a fallback.
-    let stderr_groups = if tasks.concurrent_stderr() {
-        stderr_rxs.into_iter().map(|rx| vec![rx]).collect()
-    } else {
-        vec![stderr_rxs]
-    };
+    // One drain per stage, so a later stage's full stderr channel can't block an earlier one (#366).
     let mut stderr_drains = Vec::with_capacity(len);
-    for group in stderr_groups {
+    for rx in stderr_rxs {
         let handle = tokio::spawn(async move {
-            let mut all = String::new();
-            for rx in group {
-                let mut reader = FdReader::from_receiver(rx);
-                if capture {
-                    all.push_str(
-                        &os::read_to_string_lossy_limited(&mut reader, max_output)
-                            .await
-                            .unwrap_or_default(),
-                    );
-                    continue;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let mut stderr = tokio::io::stderr();
-                    let _ = tokio::io::copy(&mut reader, &mut stderr).await;
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let mut buf = Vec::new();
-                    let _ = reader.read_to_end(&mut buf).await;
-                    let _ = std::io::Write::write_all(&mut std::io::stderr(), &buf);
-                }
+            let mut reader = FdReader::from_receiver(rx);
+            if capture {
+                return os::read_to_string_lossy_limited(&mut reader, max_output)
+                    .await
+                    .unwrap_or_default();
             }
-            all
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut stderr = tokio::io::stderr();
+                let _ = tokio::io::copy(&mut reader, &mut stderr).await;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut buf = Vec::new();
+                let _ = reader.read_to_end(&mut buf).await;
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), &buf);
+            }
+            String::new()
         });
         tasks.own(&handle);
         stderr_drains.push(handle);
