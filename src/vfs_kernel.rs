@@ -1943,7 +1943,7 @@ fn leaves_path_scope(path: &str) -> bool {
     true
 }
 
-/// Check if an IP address is private/loopback/link-local/IMDS.
+/// Check if an IP address is private/shared/loopback/link-local/IMDS.
 fn is_ip_blocked(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -1955,9 +1955,10 @@ fn is_ip_blocked(ip: std::net::IpAddr) -> bool {
                 // 0.0.0.0/8 ("this network") is reserved and not globally reachable,
                 // so curl refuses it by default; allowed_urls can still permit it.
                 || v4.octets()[0] == 0
-                // Platform metadata endpoints outside the ranges above.
+                // RFC 6598 shared address space (100.64.0.0/10).
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+                // Platform metadata endpoint outside the ranges above.
                 || v4 == std::net::Ipv4Addr::new(168, 63, 129, 16) // Azure WireServer
-                || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200) // Alibaba Cloud metadata
         }
         std::net::IpAddr::V6(v6) => {
             // Loopback (::1)
@@ -2296,6 +2297,8 @@ mod url_safety_tests {
         for u in [
             "http://[::1]/",                    // loopback
             "http://[::ffff:169.254.169.254]/", // IPv4-mapped IMDS
+            "http://[::ffff:100.64.0.1]/",      // IPv4-mapped RFC 6598
+            "http://[64:ff9b::6440:1]/",        // NAT64 -> 100.64.0.1
             "http://[fe80::1]/",                // link-local
             "http://[fc00::1]/",                // ULA
             "http://[::]/",                     // unspecified
@@ -2309,6 +2312,8 @@ mod url_safety_tests {
         for u in [
             "http://169.254.169.254/", // IMDS
             "http://127.0.0.1/",       // loopback
+            "http://100.64.0.0/",      // first RFC 6598 address
+            "http://100.127.255.255/", // last RFC 6598 address
             "http://10.0.0.1/",        // private
             "http://localhost/",       // localhost domain
             "http://x.localhost/",     // .localhost subdomain
@@ -2339,11 +2344,11 @@ mod url_safety_tests {
     }
 
     #[test]
-    fn check_url_safe_allows_public_destinations_behind_nat64_and_shared_space() {
+    fn check_url_safe_allows_public_destinations() {
         for u in [
             "http://[64:ff9b::808:808]/", // NAT64 -> 8.8.8.8 stays reachable
-            "http://100.64.0.1/",         // RFC 6598 shared space is not metadata
-            "http://100.100.100.201/",    // neighbour of the Alibaba endpoint
+            "http://100.63.255.255/",     // immediately below RFC 6598
+            "http://100.128.0.0/",        // immediately above RFC 6598
         ] {
             assert!(check_url_safe(u).is_ok(), "{u} should be allowed");
         }
