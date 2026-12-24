@@ -1,0 +1,38 @@
+status: 0
+stderr: empty
+--- stdout
+-- cat reads the rest
+1
+2
+3
+4
+5
+-- read loop
+1
+got 2
+got 3
+got 4
+got 5
+-- head twice
+1
+2
+3
+4
+5
+-- no lines
+1
+2
+3
+4
+5
+-- more lines than the file has
+1
+2
+3
+4
+5
+-- last line without a newline
+a
+b
+-- longer than one buffer
+line 1500
