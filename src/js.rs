@@ -336,7 +336,8 @@ impl ShellBuilder {
         self.chain(|b| b.timeout(Duration::from_secs_f64(seconds)))
     }
 
-    /// Set max recursion depth for functions/subshells.
+    /// Set max recursion depth for functions/subshells. Two nested compound
+    /// commands, such as `if` or a loop, count as one level.
     #[napi]
     pub fn max_depth(&self, n: u32) -> Result<&Self> {
         self.chain(|b| b.max_depth(n))

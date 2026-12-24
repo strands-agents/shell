@@ -1679,3 +1679,83 @@ fn a_pattern_over_a_large_subject_finishes_under_a_deadline() {
     assert_eq!(status, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "799996\t100001");
 }
+
+// ── a command that Lua runs counts toward max_depth ─────────────────
+
+/// Run `script` with a `max_depth` of 4.
+fn run_nested(script: String) -> strands_shell::Output {
+    run_nested_at(4, script)
+}
+
+/// Run `script` with `max_depth`, on a thread with room for an unoptimized build.
+fn run_nested_at(max_depth: u32, script: String) -> strands_shell::Output {
+    let run = move || {
+        let (rt, local) = rt();
+        rt.block_on(local.run_until(async {
+            let mut shell = Shell::builder().max_depth(max_depth).build().unwrap();
+            shell.run(&script).await
+        }))
+    };
+    let thread = std::thread::Builder::new().stack_size(64 << 20);
+    thread.spawn(run).unwrap().join().unwrap()
+}
+
+/// The two ways that Lua runs a command, each printing the command's output.
+const RUN_COMMAND: [&str; 2] = ["os.execute(c)", "io.write(io.popen(c):read(\"a\"))"];
+
+#[test]
+fn nesting_counts_a_lua_file_that_runs_itself() {
+    for run in RUN_COMMAND {
+        // The file runs itself until its argument is 1.
+        let script = |runs: usize| {
+            format!(
+                "cat >/tmp/r.lua <<'EOF'\n\
+                 local n = tonumber(arg[1])\n\
+                 local c = \"lua /tmp/r.lua \" .. (n - 1)\n\
+                 if n > 1 then {run} else io.write(\"last\") end\n\
+                 EOF\n\
+                 lua /tmp/r.lua {runs}"
+            )
+        };
+        assert_eq!(run_nested(script(4)).stdout, "last", "{run}");
+        assert_eq!(run_nested(script(5)).stdout, "", "{run}");
+    }
+}
+
+#[test]
+fn nesting_counts_groups_around_a_command_that_lua_runs() {
+    for run in RUN_COMMAND {
+        let script = |groups: usize| {
+            let lua = format!("lua -e 'local c = \"echo deep\"; {run}'");
+            format!("{}{lua}{}", "{ ".repeat(groups), "; }".repeat(groups))
+        };
+        assert_eq!(run_nested(script(5)).stdout, "deep\n", "{run}");
+        assert_eq!(run_nested(script(6)).stdout, "", "{run}");
+    }
+}
+
+#[test]
+fn nesting_counts_a_fifth_of_the_limit_for_each_command_that_lua_starts() {
+    let default = strands_shell::LimitsInfo::default().max_depth;
+    assert_eq!(default, 64);
+    for run in RUN_COMMAND {
+        // The script prints a dot and starts itself again until N is 1.
+        let lua = format!(
+            r#"local n = tonumber(os.getenv("N")) io.write(".")
+            local c = "N=" .. n - 1 .. " lua -e \"$S\"" if n > 1 then {run} end"#
+        );
+        for (max_depth, scripts, open, close) in [
+            (default, 6, "", ""),
+            (10, 5, "", ""),
+            (4, 4, "", ""),
+            // The refused start would count past the largest number.
+            (u32::MAX, 5, "( { { ", "; }; } )"),
+        ] {
+            // One more than the limit allows, so the last start is refused.
+            let n = scripts + 1;
+            let script = format!(r#"export S='{lua}'; {open}N={n} lua -e "$S"{close}"#);
+            let out = run_nested_at(max_depth, script);
+            assert_eq!(out.stdout, ".".repeat(scripts), "{max_depth}: {run}");
+        }
+    }
+}

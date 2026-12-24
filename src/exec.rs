@@ -634,6 +634,8 @@ fn expand_part_split<'a>(
                 }
                 let val = resolve_var(proc, name);
                 if uses_alternate_word(val.as_deref(), op, *colon) {
+                    let nested = Nested::new(proc, 1);
+                    let proc = &mut *nested.proc;
                     for p in word {
                         if !quoted && let WordPart::Literal(s) = p {
                             // Unquoted, the word's own text is split like an expansion.
@@ -848,7 +850,9 @@ fn expand_arith_expr<'a>(
                                     None => break,
                                 }
                             }
-                            let expanded = expand_arith_expr(os.clone(), proc, &inner).await;
+                            let expanded =
+                                expand_arith_expr(os.clone(), Nested::new(proc, 1).proc, &inner)
+                                    .await;
                             let val = eval_arith(proc, &expanded);
                             result.push_str(&val.to_string());
                         } else {
@@ -1510,6 +1514,8 @@ fn expand_part<'a>(
                 }
             }
             WordPart::VarOp(name, op, word, colon) => {
+                let nested = Nested::new(proc, 1);
+                let proc = &mut *nested.proc;
                 let val = resolve_var(proc, name);
                 let is_unset_or_null = match &val {
                     None => true,
@@ -2097,6 +2103,39 @@ fn captured_status(result: Result<i32, ControlFlow>, last_exit: i32) -> i32 {
     }
 }
 
+/// Levels of nesting on a process, given back on drop so that a cancelled command leaves none.
+struct Nested<'p> {
+    proc: &'p mut Process,
+    levels: u32,
+}
+
+impl<'p> Nested<'p> {
+    fn new(proc: &'p mut Process, levels: u32) -> Self {
+        proc.nesting += levels;
+        Self { proc, levels }
+    }
+
+    /// Count `item` if it is a compound command. A subshell counts in `depth` instead.
+    fn item(proc: &'p mut Process, item: &Item) -> Self {
+        let compound = matches!(
+            item,
+            Item::Group(_)
+                | Item::If { .. }
+                | Item::While { .. }
+                | Item::Until { .. }
+                | Item::For { .. }
+                | Item::Case { .. }
+        );
+        Self::new(proc, u32::from(compound))
+    }
+}
+
+impl Drop for Nested<'_> {
+    fn drop(&mut self) {
+        self.proc.nesting -= self.levels;
+    }
+}
+
 /// Execute a command line, capturing stdout along with the exit status of the last
 /// item it ran or the control flow that stopped it.
 async fn run_capturing_status(
@@ -2121,6 +2160,8 @@ async fn run_capturing_status(
                 proc.err_msg(msg);
                 return (output, Err(ControlFlow::Exit(1)));
             }
+            let nested = Nested::item(proc, item);
+            let proc = &mut *nested.proc;
             // A left side of && or || ignores errexit throughout its body.
             let ignored = u32::from(matches!(
                 connector,
@@ -2580,6 +2621,8 @@ async fn execute_item(
         proc.err_msg(msg);
         return Err(ControlFlow::Exit(1));
     }
+    let nested = Nested::item(proc, item);
+    let proc = &mut *nested.proc;
     match item {
         Item::Pipeline(pipeline, negated) => {
             let ignored = u32::from(*negated);
@@ -3148,7 +3191,7 @@ fn conditional_primary<'a>(
         };
         if is_cond_operator(Some(first), "(") {
             *pos += 1;
-            let result = conditional_or(os, proc, terms, pos).await?;
+            let result = conditional_or(os, Nested::new(proc, 1).proc, terms, pos).await?;
             if !is_cond_operator(terms.get(*pos), ")") {
                 return Err(ConditionalSyntax("expected `)`".into()));
             }
