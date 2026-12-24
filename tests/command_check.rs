@@ -1427,12 +1427,16 @@ print(t.echo({text = "y"}))"#;
     assert_eq!(out, "called\ncalled\n");
 }
 
-/// A kernel that records, for each command hook, the program and whether the request is
-/// a tool call.
+/// One call of a command hook: the hook, the program, and whether the request is a tool
+/// call.
+#[cfg(unix)]
+type Mark = (&'static str, String, bool);
+
+/// A kernel that records each call of a command hook.
 #[cfg(unix)]
 struct MarkKernel {
     inner: Arc<dyn Kernel>,
-    marks: Arc<Mutex<Vec<(&'static str, String, bool)>>>,
+    marks: Arc<Mutex<Vec<Mark>>>,
 }
 
 #[cfg(unix)]
