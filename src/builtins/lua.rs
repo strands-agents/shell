@@ -1063,7 +1063,7 @@ fn setup_sandbox(
                             // The kernel decides a tool call as the command
                             // `<module> <tool> <arguments as JSON>`.
                             let module_name = &clients_ref[mod_idx].module_name;
-                            let request = os::CommandRequest::new(
+                            let request = os::CommandRequest::new_tool_call(
                                 module_name,
                                 &[tool_name.clone(), json_args.to_string()],
                                 &cwd,

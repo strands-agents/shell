@@ -1426,3 +1426,94 @@ print(t.echo({text = "y"}))"#;
     assert_eq!(status, 0, "stdout: {out} stderr: {err}");
     assert_eq!(out, "called\ncalled\n");
 }
+
+/// A kernel that records, for each command hook, the program and whether the request is
+/// a tool call.
+#[cfg(unix)]
+struct MarkKernel {
+    inner: Arc<dyn Kernel>,
+    marks: Arc<Mutex<Vec<(&'static str, String, bool)>>>,
+}
+
+#[cfg(unix)]
+impl MarkKernel {
+    fn mark(&self, hook: &'static str, request: &CommandRequest) {
+        self.marks.lock().unwrap().push((
+            hook,
+            request.program().to_string(),
+            request.is_tool_call(),
+        ));
+    }
+}
+
+#[cfg(unix)]
+forwarding_kernel!(MarkKernel {
+    async fn check_command(&self, request: &CommandRequest) -> io::Result<()> {
+        self.mark("check", request);
+        Ok(())
+    }
+
+    async fn command_finished(&self, request: &CommandRequest, _status: i32) -> io::Result<()> {
+        self.mark("finished", request);
+        Ok(())
+    }
+
+    fn command_dropped(&self, request: &CommandRequest) {
+        self.mark("dropped", request);
+    }
+});
+
+/// Run `command` in a shell whose `tools` module is [`TOOLS_SERVER`], and list what a
+/// [`MarkKernel`] recorded for the program `tools`.
+#[cfg(unix)]
+fn tool_call_marks(command: &str) -> Vec<(&'static str, bool)> {
+    let marks = Arc::new(Mutex::new(Vec::new()));
+    let inner = Shell::builder().build().unwrap().kernel().clone();
+    let kernel: Arc<dyn Kernel> = Arc::new(MarkKernel {
+        inner,
+        marks: marks.clone(),
+    });
+    let (status, _out, err) = block_on(async {
+        let args = strings(&["-c", TOOLS_SERVER, "sh", "/dev/null"]);
+        let client = McpClient::start("/bin/sh", &args).await.unwrap();
+        let clients = Rc::new(vec![NamedMcpClient {
+            module_name: "tools".to_string(),
+            client,
+        }]);
+        strands_shell::io::set_mcp_clients(clients.clone());
+        let mut proc = kernel.new_process();
+        execute_capture(kernel, &mut proc, command).await
+    });
+    assert_eq!(status, 0, "stderr: {err}");
+    let marks = marks.lock().unwrap();
+    marks
+        .iter()
+        .filter(|(_, program, _)| program == "tools")
+        .map(|(hook, _, tool_call)| (*hook, *tool_call))
+        .collect()
+}
+
+/// A kernel can tell a Lua tool call from a command with the module's name:
+/// `is_tool_call` is true for the tool call, in each hook, and false for the command.
+#[cfg(unix)]
+#[test]
+fn a_tool_call_is_marked_and_a_command_of_the_same_name_is_not() {
+    let marks = tool_call_marks(
+        r#"tools() { :; }; tools echo x; lua -e 'require("tools").echo({text = "hi"})'"#,
+    );
+    assert_eq!(
+        marks,
+        [
+            ("check", false),
+            ("finished", false),
+            ("check", true),
+            ("finished", true),
+        ]
+    );
+    let marks = tool_call_marks(
+        r#"lua -e 'local t = require("tools")
+local co = coroutine.create(function() return t.echo({text = "x"}) end)
+coroutine.resume(co)'"#,
+    );
+    assert_eq!(marks, [("check", true), ("dropped", true)]);
+}
