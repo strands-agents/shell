@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::exec;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::mcp_client::{McpConfigEntry, NamedMcpClient};
+use crate::mcp_client::{McpServer, NamedMcpClient};
 use crate::os::{Kernel, OpenFlags, Process, Tasks};
 use crate::vfs_config::{
     BindEntry, BindMode, CredEntry, CredKind, UrlAccess, VfsConfig, build_vfs, resolve_creds,
@@ -328,11 +328,24 @@ pub struct Shell {
     /// shell (see [`Shell::config`]). Never carries secret values.
     config: ShellConfig,
     #[cfg(not(target_arch = "wasm32"))]
-    mcp_clients: Rc<Vec<NamedMcpClient>>,
+    mcp_clients: ShellMcpClients,
     #[cfg(not(target_arch = "wasm32"))]
-    mcp_config: Vec<McpConfigEntry>,
+    mcp_config: Vec<McpServer>,
     /// Aborts the background jobs of `proc` when the shell drops.
     _background_jobs: Tasks,
+}
+
+/// The shell's MCP clients. Dropping them with the shell also takes them out of the
+/// thread's context when they are the ones set there, so their servers stop then and not
+/// only when another shell runs on the thread or the thread ends.
+#[cfg(not(target_arch = "wasm32"))]
+struct ShellMcpClients(Rc<Vec<NamedMcpClient>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ShellMcpClients {
+    fn drop(&mut self) {
+        crate::io::clear_mcp_clients(&self.0);
+    }
 }
 
 impl Shell {
@@ -380,7 +393,7 @@ impl Shell {
             max_file_size: 0,
             config: ShellConfig::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            mcp_clients: Rc::new(Vec::new()),
+            mcp_clients: ShellMcpClients(Rc::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
             mcp_config: Vec::new(),
             _background_jobs: background_jobs,
@@ -426,7 +439,7 @@ impl Shell {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.start_mcp().await;
-            crate::io::set_mcp_clients(self.mcp_clients.clone());
+            crate::io::set_mcp_clients(self.mcp_clients.0.clone());
         }
         let (status, stdout, stderr) =
             exec::execute_capture(self.kernel.clone(), &mut self.proc, input).await;
@@ -461,7 +474,7 @@ impl Shell {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.start_mcp().await;
-            crate::io::set_mcp_clients(self.mcp_clients.clone());
+            crate::io::set_mcp_clients(self.mcp_clients.0.clone());
         }
         let (code, _) = exec::execute(self.kernel.clone(), &mut self.proc, input).await;
         code
@@ -698,19 +711,32 @@ impl Shell {
     /// This is called automatically by [`run()`](Shell::run) and
     /// [`execute()`](Shell::execute), but can be called explicitly
     /// to start servers eagerly (e.g. before an interactive REPL).
+    ///
+    /// A server that fails to start is reported on stderr in a line that
+    /// names its `[[mcp]]` entry, and its Lua module is missing; the other
+    /// servers start all the same. When the server closed before it
+    /// finished starting, the line also says which variables a server
+    /// starts with.
+    ///
+    /// Dropping the shell closes the servers' input, unless a Lua script
+    /// that is still running holds them, and a server that has not exited
+    /// one second later is stopped (see
+    /// [`McpClient`](crate::mcp_client::McpClient)).
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn start_mcp(&mut self) {
         if self.mcp_config.is_empty() {
             return;
         }
-        let entries = std::mem::take(&mut self.mcp_config);
-        match crate::mcp_client::start_clients(&entries).await {
-            Ok(clients) => {
-                self.mcp_clients = Rc::new(clients);
-                crate::io::set_mcp_clients(self.mcp_clients.clone());
+        let servers = std::mem::take(&mut self.mcp_config);
+        let mut clients = Vec::new();
+        for server in &servers {
+            match crate::mcp_client::start_server(server).await {
+                Ok(client) => clients.push(client),
+                Err(e) => eprintln!("strands-shell: mcp: {e}"),
             }
-            Err(e) => eprintln!("strands-shell: mcp: {e}"),
         }
+        self.mcp_clients = ShellMcpClients(Rc::new(clients));
+        crate::io::set_mcp_clients(self.mcp_clients.0.clone());
     }
 }
 
@@ -771,7 +797,7 @@ pub struct ShellBuilder {
     creds: Vec<CredEntry>,
     env: Vec<(String, String)>,
     #[cfg(not(target_arch = "wasm32"))]
-    mcp: Vec<McpConfigEntry>,
+    mcp: Vec<McpServer>,
     max_depth: u32,
     max_output: usize,
     max_fds: usize,
@@ -1098,11 +1124,20 @@ impl ShellBuilder {
     /// silently ignored).
     pub fn config_file(mut self, path: impl AsRef<Path>) -> io::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: VfsConfig = crate::vfs_config::parse_config(&content)?;
+        let (config, mcp_env): (VfsConfig, _) =
+            crate::vfs_config::parse_config_keeping_mcp_env(&content)?;
         self.config.bind.extend(config.bind);
         self.creds.extend(config.cred);
         #[cfg(not(target_arch = "wasm32"))]
-        self.mcp.extend(config.mcp);
+        self.mcp.extend(
+            config
+                .mcp
+                .into_iter()
+                .zip(mcp_env)
+                .map(|(entry, env)| McpServer { entry, env }),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let _ = mcp_env;
         self.config.umask = config.umask;
         self.allowed_url_prefixes.extend(config.allowed_urls);
         if let Some(network) = config.network {
@@ -1273,7 +1308,7 @@ impl ShellBuilder {
             max_file_size: self.max_file_size,
             config: config_snapshot,
             #[cfg(not(target_arch = "wasm32"))]
-            mcp_clients: Rc::new(Vec::new()),
+            mcp_clients: ShellMcpClients(Rc::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
             mcp_config: self.mcp,
             _background_jobs: background_jobs,

@@ -1514,6 +1514,7 @@ pub struct CommandRequest {
     program: String,
     args: Vec<String>,
     cwd: PathBuf,
+    tool_call: bool,
 }
 
 impl CommandRequest {
@@ -1522,6 +1523,16 @@ impl CommandRequest {
             program: program.to_string(),
             args: args.to_vec(),
             cwd: cwd.to_path_buf(),
+            tool_call: false,
+        }
+    }
+
+    /// A Lua call to a tool of the `[[mcp]]` server whose Lua module is `module`, with
+    /// the tool name and the arguments as JSON for `args`.
+    pub(crate) fn new_tool_call(module: &str, args: &[String], cwd: &Path) -> Self {
+        Self {
+            tool_call: true,
+            ..Self::new(module, args, cwd)
         }
     }
 
@@ -1538,6 +1549,16 @@ impl CommandRequest {
     /// The virtual working directory.
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    /// Whether this is a Lua call to a tool of an `[[mcp]]` server rather than a command.
+    ///
+    /// For a tool call, [`program`](Self::program) is the server's Lua module and
+    /// [`args`](Self::args) are the tool name and the arguments as JSON. A command with
+    /// the module's name has the same program, so a rule that is meant for only one of
+    /// the two checks this.
+    pub fn is_tool_call(&self) -> bool {
+        self.tool_call
     }
 }
 
@@ -1665,6 +1686,16 @@ pub trait Kernel: Send + Sync {
     /// `source`, traps, `find -exec`, `xargs`, and Lua run come here too, but
     /// `eval`, `source`, `.`, `exec`, `command`, `exit`, `return`, `break`,
     /// and `continue` themselves do not.
+    /// A Lua call to a tool of an `[[mcp]]` server comes here as a command
+    /// named after the server's Lua module, with the tool name and the
+    /// arguments as JSON for args, so a rule for a command of that name also
+    /// decides the server's tools unless it looks at
+    /// [`CommandRequest::is_tool_call`], which is true only for a tool call.
+    /// The tool name is the text the server
+    /// listed for it, passed unchanged. An `Err` makes that Lua call fail without
+    /// reaching the server. Shell reports the call's result to
+    /// [`Kernel::command_finished`] as status 0, or 1 for an error, or to
+    /// [`Kernel::command_dropped`] if Lua abandons the call.
     /// Commands for [`Kernel::command_fallback`] go to
     /// [`Kernel::check_fallback`] instead. An `Err` stops the pipeline: Shell
     /// writes the error to stderr and returns 126. The default allows every
@@ -1691,13 +1722,17 @@ pub trait Kernel: Send + Sync {
     /// Report the status of a command that [`Kernel::check_command`] allowed
     /// and Shell ran.
     ///
-    /// `request` has the same program, args, and cwd that Shell passed to
+    /// `request` has the same program, args, cwd, and
+    /// [`is_tool_call`](CommandRequest::is_tool_call) that Shell passed to
     /// [`Kernel::check_command`].
     /// `status` is the stage's own status, before Shell adjusts the pipeline
     /// status for a failed host write or the output limit. A command that was
     /// allowed but ended with no status is reported to
     /// [`Kernel::command_dropped`] instead. An `Err` cannot undo the command:
     /// Shell writes the error to stderr and the stage's status becomes 125.
+    /// For a Lua call to a tool of an `[[mcp]]` server, an `Err` makes that
+    /// Lua call fail with `<module>.<tool>: <error>` although the server has
+    /// run the tool, and the script does not get the tool's result.
     /// The default does nothing.
     async fn command_finished(&self, _request: &CommandRequest, _status: i32) -> io::Result<()> {
         Ok(())
