@@ -88,7 +88,11 @@ struct Line {
 /// server started by a launcher such as `npx` or `uvx` stops too, unless it moved itself to
 /// another group; once the process the client started has exited, whatever is left of its
 /// group is killed. Elsewhere there is no `SIGTERM` step, and only the process the client
-/// started is killed, one second after its input ended. A process that exits within those
+/// started is killed, one second after its input ended. On Windows a server started
+/// through a launcher is a child of that process (`npx`, for example, starts through
+/// `cmd`), so it keeps running after the drop if it does not exit when its input ends, and
+/// while it runs, dropping the tokio runtime that started the client waits for it, because
+/// the read of the server's output is still pending. A process that exits within those
 /// seconds ends the thread with it, so a server that does not exit when its input ends is
 /// then left running.
 ///

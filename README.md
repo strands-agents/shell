@@ -300,6 +300,8 @@ strands-shell: mcp: [[mcp]] my-tools: the server closed before it finished start
 
 A tool call to a server that has closed since it started fails with `my_tools.<tool>: MCP server closed;` followed by the same text. The other servers go on answering.
 
+**Windows.** When a shell is dropped, each server's input is closed and, one second later, only the process Shell started is stopped. A server started through a launcher runs as a child of that process: `npx`, for example, starts through `cmd`. Such a server keeps running after the shell is dropped if it does not exit when its input ends, and while it runs, dropping the tokio runtime that started it waits for it. A server that exits at end-of-input is not affected. On Unix the launcher and the server are stopped together.
+
 When a `Shell` is dropped (in Python or Node, when the object is freed), the input of each server it started is closed, so a server that shuts down at end-of-input can finish its work. The drop does not wait. A server still running one second later gets `SIGTERM`, and one second after that `SIGKILL`; on Windows there is no `SIGTERM` step and the server is killed after one second. If your process exits within those seconds, a server that does not exit at end-of-input is left running. On Unix each server runs in its own process group: both signals go to the whole group, so a server started through a launcher such as `npx` or `uvx` stops too, and a Ctrl-C typed at the terminal does not reach the servers. A process that ends through `std::process::exit` or a signal, as the `strands-shell` CLI does, sends its servers no signal: they read end-of-input when the process is gone.
 
 ## Security Model
