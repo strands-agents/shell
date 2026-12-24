@@ -283,6 +283,23 @@ uvx strands-shell --config sandbox.toml --mcp    # with mounts + credentials
 
 If you declare `[[mcp]]` servers in your TOML config, they show up as Lua modules inside the shell. Call `require("my_tools")` and you get a table of the server's tools. Each server starts with only `PATH` and `HOME` from your process's environment (on Windows, `PATH`, `PATHEXT`, `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `TEMP`, `TMP`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA`, but not `HOME`), plus the variables its `env` list names. A Windows server that reads another variable, such as `SystemDrive`, `ProgramData`, `ProgramFiles`, `USERNAME`, `HOMEDRIVE`, `HOMEPATH` or `PROCESSOR_ARCHITECTURE`, needs it listed in `env`. A name that is empty or contains `=` or NUL is an error, and a name your process does not have set is skipped without one. `--config`, `config_file=`, `configFile` and Rust's `ShellBuilder::config_file` read `env`; Rust's `parse_config` and `load_config` refuse a config whose `[[mcp]]` table sets a non-empty `env`, because the entries they return cannot carry it. Each tool call from Lua goes to the Kernel's `check_command` first, as a command named after the server's Lua module (`my_tools`), with the tool name and the arguments as JSON for its arguments. A rule for a shell command of the same name therefore also decides that server's tool calls. A Kernel that allows only the commands on a list refuses every tool call of a server until the module name is on that list. The call's result goes to `command_finished`, or to `command_dropped` if the Lua script abandons the call. If the Kernel's `command_finished` returns an error, the Lua call fails with that error although the server has run the tool. A server that sends a line longer than 64 MiB has its connection ended, and its later tool calls fail.
 
+**Upgrade note.** A server no longer inherits your process's environment. If a server reads a variable that is not in the list above, such as `AWS_PROFILE`, `AWS_REGION`, `GITHUB_TOKEN`, `HTTPS_PROXY` or `SSL_CERT_FILE`, add its name to that server's `env` list:
+
+```toml
+[[mcp]]
+name = "my-tools"
+command = "/path/to/mcp-server"
+env = ["AWS_PROFILE", "AWS_REGION"]
+```
+
+A server that starts without a variable it has a default for runs with that default and reports nothing, so check the `env` list of each server when you upgrade. A server that fails to start is reported on stderr in a line that names its entry, its Lua module is missing, and the other servers start all the same. When the server closed before it finished starting, the line also says which variables a server starts with:
+
+```
+strands-shell: mcp: [[mcp]] my-tools: the server closed before it finished starting; a server starts with only PATH, HOME and the variables its env list names; if it needs another variable from this process's environment, add its name to env in its [[mcp]] table
+```
+
+A tool call to a server that has closed since it started fails with `my_tools.<tool>: MCP server closed;` followed by the same text. The other servers go on answering.
+
 When a `Shell` is dropped (in Python or Node, when the object is freed), the input of each server it started is closed, so a server that shuts down at end-of-input can finish its work. The drop does not wait. A server still running one second later gets `SIGTERM`, and one second after that `SIGKILL`; on Windows there is no `SIGTERM` step and the server is killed after one second. If your process exits within those seconds, a server that does not exit at end-of-input is left running. On Unix each server runs in its own process group: both signals go to the whole group, so a server started through a launcher such as `npx` or `uvx` stops too, and a Ctrl-C typed at the terminal does not reach the servers. A process that ends through `std::process::exit` or a signal, as the `strands-shell` CLI does, sends its servers no signal: they read end-of-input when the process is gone.
 
 ## Security Model
