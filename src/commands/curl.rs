@@ -15,7 +15,7 @@ Options:
                           Use @filename to read from a file
   -f, --fail              Fail silently on HTTP errors (exit 22)
   -L, --location          Follow redirects
-      --location-trusted  Follow redirects and send -H login headers to other hosts
+      --location-trusted  Follow redirects and send -H login headers to other origins
   -i, --include           Include response headers in output
   -I, --head              Fetch the headers only (HEAD request)
   -k, --insecure          Allow insecure TLS connections
