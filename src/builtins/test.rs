@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::commands::CommandResult;
+use crate::exec::MAX_EXPRESSION_NESTING;
 use crate::os::{ACCESS_R, ACCESS_W, ACCESS_X, Kernel, Process};
 
 pub fn builtin_test<'a>(
@@ -107,6 +108,9 @@ async fn parse_whole(
     os: &dyn Kernel,
     proc: &Process,
 ) -> Result<Option<bool>, String> {
+    if args.iter().filter(|arg| *arg == "(").count() > MAX_EXPRESSION_NESTING {
+        return Err("too many parentheses".to_string());
+    }
     let mut pos = 0;
     let result = parse_or(args, &mut pos, os, proc).await?;
     if pos == args.len() {
