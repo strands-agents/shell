@@ -7795,6 +7795,35 @@ fn timeout_still_fires_within_a_command() {
     }));
 }
 
+expect_streams!(
+    sleep_rejects_a_nan_or_negative_interval,
+    "sleep nan; echo $?; sleep -- -1; echo $?",
+    "1\n1\n",
+    "strands-shell: sleep: invalid time interval 'nan'\n\
+     strands-shell: sleep: invalid time interval '-1'\n"
+);
+
+// GNU sleep waits forever for an interval too long to represent.
+#[test]
+fn timeout_interrupts_a_sleep_too_long_for_a_duration() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for interval in ["inf", "1e300", "18446744073709551615"] {
+            let mut shell = Shell::builder()
+                .timeout(std::time::Duration::from_millis(100))
+                .build()
+                .unwrap();
+            let out = shell.run(&format!("sleep {interval}")).await;
+            assert_eq!(out.status, 1, "sleep {interval}");
+            assert_eq!(
+                out.stderr.trim(),
+                "strands-shell: sleep: execution timeout exceeded",
+                "sleep {interval}"
+            );
+        }
+    }));
+}
+
 // A sleep cut short by the deadline did not happen, so it must fail
 // with the timeout error rather than exit 0.
 #[test]
