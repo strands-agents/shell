@@ -852,7 +852,8 @@ fn curl_follow_drops_typed_login_headers_in_any_letter_case() {
         let out = shell
             .run(&format!(
                 "curl -sSL -H 'authorization: Bearer typed' -H 'COOKIE: s=typed' \
-                 -H 'Proxy-authorization : Basic typed' -H 'X-Note: kept' {source}/redirect"
+                 -H 'Proxy-authorization: Basic typed' -H 'Cookie : t=typed' \
+                 -H 'X-Note: kept' {source}/redirect"
             ))
             .await;
         assert_eq!(out.status, 0, "{}", out.stderr);
