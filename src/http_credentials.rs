@@ -19,6 +19,13 @@ pub(crate) fn preserve_response_encoding() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a server answers this method by repeating the request it received,
+/// so a credential added to the request would come back in the response.
+pub(crate) fn echoes_request(method: &str) -> bool {
+    let method = method.trim();
+    method.eq_ignore_ascii_case("TRACE") || method.eq_ignore_ascii_case("TRACK")
+}
+
 /// Protect every hop using only the values the kernel supplied for the original request.
 #[derive(Default)]
 pub(crate) struct ResponseCredentials(Option<AhoCorasick>);
