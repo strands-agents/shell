@@ -65,6 +65,31 @@ test('builder cannot be reused after build', async () => {
   assert.throws(() => b.timeout(5.0), /builder consumed/)
 })
 
+// The Windows clock can represent a time 1e19 seconds from now.
+for (const bad of [NaN, -1, Infinity, 1e300, ...(process.platform === 'win32' ? [] : [1e19])]) {
+  test(`timeout(${bad}) throws and the builder stays usable`, async () => {
+    const b = native.Shell.builder()
+    assert.throws(() => b.timeout(bad), {
+      message: 'timeout must be a positive, finite number of seconds small enough for the system clock (omit it for no timeout)',
+    })
+    const shell = await b.timeout(1).build()
+    assert.equal((await shell.config()).timeout, 1)
+    assert.equal((await shell.run('echo ok')).stdout, 'ok\n')
+  })
+}
+
+for (const seconds of [0.5, 30]) {
+  test(`timeout(${seconds}) is kept`, async () => {
+    const shell = await native.Shell.builder().timeout(seconds).build()
+    assert.equal((await shell.config()).timeout, seconds)
+  })
+}
+
+test('timeout(0) is accepted by the setter; build() is what rejects it', async () => {
+  const b = native.Shell.builder().timeout(0)
+  await assert.rejects(() => b.build(), /greater than zero/)
+})
+
 test('statement-by-statement style still works', async () => {
   const hostDir = await makeHostDir()
   try {

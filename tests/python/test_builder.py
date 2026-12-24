@@ -6,8 +6,10 @@ translates config into; these tests pin its contract so the regression where
 every setter returned None can't recur, and so the wrapper has a stable base.
 """
 
+import math
 import os
 import shutil
+import sys
 import tempfile
 
 import pytest
@@ -74,6 +76,33 @@ def test_builder_cannot_be_reused_after_build():
         b.build()
     with pytest.raises(RuntimeError, match="builder consumed"):
         b.timeout(5.0)
+
+
+# The Windows clock can represent a time 1e19 seconds from now.
+@pytest.mark.parametrize(
+    "bad", [math.nan, -1.0, math.inf, 1e300] + ([] if sys.platform == "win32" else [1e19])
+)
+def test_invalid_timeout_raises_and_builder_stays_usable(bad):
+    b = _native.Shell.builder()
+    with pytest.raises(ValueError) as err:
+        b.timeout(bad)
+    assert str(err.value) == "timeout must be a positive, finite number of seconds small enough for the system clock (omit it for no timeout)"
+    shell = b.timeout(1.0).build()
+    assert shell.config().timeout == 1.0
+    assert shell.run("echo ok").stdout == "ok\n"
+
+
+@pytest.mark.parametrize("seconds", [0.5, 30.0])
+def test_valid_timeout_is_kept(seconds):
+    shell = _native.Shell.builder().timeout(seconds).build()
+    assert shell.config().timeout == seconds
+
+
+def test_zero_timeout_is_accepted_by_the_setter():
+    """`build()` is what rejects a zero timeout."""
+    b = _native.Shell.builder().timeout(0.0)
+    with pytest.raises(RuntimeError, match="greater than zero"):
+        b.build()
 
 
 def test_statement_by_statement_style_still_works(host_dir):
