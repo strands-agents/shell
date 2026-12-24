@@ -420,6 +420,7 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
 
         // User-specified headers. As in curl, login headers go only to the
         // origin of the URL the caller gave, unless `--location-trusted`.
+        // `current_url != url` only saves parsing the URLs for the first request.
         let other_origin =
             !location_trusted && current_url != url && !same_origin(&url, &current_url);
         for h in &headers {
@@ -725,6 +726,8 @@ mod tests {
     fn same_origin_compares_scheme_host_and_port() {
         assert!(same_origin("http://a.test/x", "http://A.TEST:80/y?q"));
         assert!(same_origin("https://a.test/", "https://a.test:443/z"));
+        assert!(same_origin("http://[::1]:80/", "http://[::1]/"));
+        assert!(same_origin("http://u:p@a.test/", "http://a.test/"));
         assert!(!same_origin("https://a.test/", "http://a.test/"));
         assert!(!same_origin("https://a.test:8443/", "http://a.test:8443/"));
         assert!(!same_origin("http://a.test/", "http://a.test:8080/"));

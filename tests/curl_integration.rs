@@ -836,7 +836,8 @@ fn curl_follow_keeps_typed_login_headers_on_a_same_origin_redirect() {
     }));
 }
 
-/// Pins that the typed login headers are matched by name in any letter case.
+/// Pins that the typed login headers are matched by name in any letter case,
+/// also with a space between the name and the colon.
 #[test]
 fn curl_follow_drops_typed_login_headers_in_any_letter_case() {
     let (rt, local) = rt();
@@ -851,7 +852,7 @@ fn curl_follow_drops_typed_login_headers_in_any_letter_case() {
         let out = shell
             .run(&format!(
                 "curl -sSL -H 'authorization: Bearer typed' -H 'COOKIE: s=typed' \
-                 -H 'Proxy-authorization: Basic typed' -H 'X-Note: kept' {source}/redirect"
+                 -H 'Proxy-authorization : Basic typed' -H 'X-Note: kept' {source}/redirect"
             ))
             .await;
         assert_eq!(out.status, 0, "{}", out.stderr);
@@ -865,9 +866,9 @@ fn curl_follow_drops_typed_login_headers_in_any_letter_case() {
     }));
 }
 
-/// Pins a `TRACE` request that is redirected: Shell's own credential goes with
-/// no hop, and a typed login header goes only to the first origin unless
-/// `--location-trusted` is given.
+/// Pins the request the last hop receives when a `TRACE` request is redirected:
+/// it has no credential from Shell, and it has a typed login header only on the
+/// first origin or with `--location-trusted`.
 #[test]
 fn curl_trace_redirect_sends_typed_login_headers_by_origin_and_no_credential() {
     let (rt, local) = rt();
