@@ -15,6 +15,7 @@ Options:
                           Use @filename to read from a file
   -f, --fail              Fail silently on HTTP errors (exit 22)
   -L, --location          Follow redirects
+      --location-trusted  Follow redirects and send -H login headers to other origins
   -i, --include           Include response headers in output
   -I, --head              Fetch the headers only (HEAD request)
   -k, --insecure          Allow insecure TLS connections
@@ -110,6 +111,29 @@ fn is_absolute(loc: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     })
+}
+
+/// Whether two URLs share scheme, host and port. An unparsable URL shares none.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.host_str() == b.host_str()
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+/// Whether a typed request header carries a login that goes only to the first origin.
+/// curl limits `Authorization` and `Cookie` this way. Shell also limits
+/// `Proxy-Authorization`, which curl sends on every hop: `curl` cannot tell whether
+/// the kernel sends a hop through a proxy, and through an HTTPS tunnel the header would
+/// reach the origin server.
+fn is_login_header(name: &str) -> bool {
+    ["authorization", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|login| name.eq_ignore_ascii_case(login))
 }
 
 /// Resolve a path-relative `Location` (`name`, `../name`, `?q`) against the
@@ -211,6 +235,7 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut data: Option<String> = None;
     let mut fail = false;
     let mut follow = false;
+    let mut location_trusted = false;
     let mut include = false;
     let mut head = false;
     let mut insecure = false;
@@ -249,6 +274,10 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
             }
             Short('f') | Long("fail") => fail = true,
             Short('L') | Long("location") => follow = true,
+            Long("location-trusted") => {
+                follow = true;
+                location_trusted = true;
+            }
             Short('i') | Long("include") => include = true,
             Short('I') | Long("head") => head = true,
             Short('k') | Long("insecure") => insecure = true,
@@ -389,10 +418,18 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
         // Build header list for this request
         let mut req_headers: Vec<(String, String)> = Vec::new();
 
-        // User-specified headers
+        // User-specified headers. As in curl, login headers go only to the
+        // origin of the URL the caller gave, unless `--location-trusted`.
+        // `current_url != url` only saves parsing the URLs for the first request.
+        let other_origin =
+            !location_trusted && current_url != url && !same_origin(&url, &current_url);
         for h in &headers {
             if let Some((name, value)) = h.split_once(':') {
-                req_headers.push((name.trim().to_string(), value.trim().to_string()));
+                let name = name.trim();
+                if other_origin && is_login_header(name) {
+                    continue;
+                }
+                req_headers.push((name.to_string(), value.trim().to_string()));
             }
         }
 
@@ -679,4 +716,23 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
     }
 
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_origin;
+
+    #[test]
+    fn same_origin_compares_scheme_host_and_port() {
+        assert!(same_origin("http://a.test/x", "http://A.TEST:80/y?q"));
+        assert!(same_origin("https://a.test/", "https://a.test:443/z"));
+        assert!(same_origin("http://[::1]:80/", "http://[::1]/"));
+        assert!(same_origin("http://u:p@a.test/", "http://a.test/"));
+        assert!(!same_origin("https://a.test/", "http://a.test/"));
+        assert!(!same_origin("https://a.test:8443/", "http://a.test:8443/"));
+        assert!(!same_origin("http://a.test/", "http://a.test:8080/"));
+        assert!(!same_origin("http://a.test/", "http://b.test/"));
+        assert!(!same_origin("http://a.test/", "http://a.test./"));
+        assert!(!same_origin("http://a.test/", "not a url"));
+    }
 }
