@@ -1170,6 +1170,174 @@ echo 'shut down after end of input' > "$2"
     drop(rt);
 }
 
+/// What a server that closed is reported with after its name: the variables a server
+/// starts with, and where to add one.
+#[cfg(unix)]
+const ENV_HINT: &str = "a server starts with only PATH, HOME and the variables its env list \
+                        names; if it needs another variable from this process's environment, \
+                        add its name to env in its [[mcp]] table";
+
+/// A fake server with one tool, `echo`. With `reply` it answers the first call with that
+/// text; without, it exits when it has read the first call.
+#[cfg(unix)]
+fn echo_server_script(reply: Option<&str>) -> String {
+    let mut script = r#"read l
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
+read l
+read l
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{}}]}}'
+read l
+"#
+    .to_string();
+    if let Some(text) = reply {
+        script.push_str(&format!(
+            "echo '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}'\nread l\n"
+        ));
+    }
+    script
+}
+
+/// An `[[mcp]]` table for a server that runs `script` with `/bin/sh`, the script written
+/// to `dir` under the server's name.
+#[cfg(unix)]
+fn script_server_table(dir: &std::path::Path, name: &str, script: &str) -> String {
+    let server = dir.join(format!("{name}.sh"));
+    std::fs::write(&server, script).unwrap();
+    format!(
+        "[[mcp]]\nname = \"{name}\"\ncommand = \"/bin/sh\"\nargs = [{:?}]\n",
+        server.display().to_string()
+    )
+}
+
+/// A server that exits before it has answered, and one whose command does not exist, are
+/// each reported on stderr by the name of their entry, the first with the variables a
+/// server starts with. The server listed between them starts and answers.
+#[cfg(unix)]
+#[test]
+fn server_that_fails_to_start_is_named_and_the_other_servers_start() {
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_start_named_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mcp.toml");
+    let config = format!(
+        "{}{}[[mcp]]\nname = \"missing\"\ncommand = \"/nonexistent/mcp-server\"\n",
+        script_server_table(&dir, "needs-token", "exit 3\n"),
+        script_server_table(&dir, "stays", &echo_server_script(Some("still here"))),
+    );
+    std::fs::write(&path, config).unwrap();
+    let out = std::process::Command::new(shell_bin())
+        .arg("--config")
+        .arg(&path)
+        .args(["-c", r#"lua -e 'print(require("stays").echo({}))'"#])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stdout, "still here\n", "stderr: {stderr}");
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "stderr: {stderr}");
+    assert_eq!(
+        lines[0],
+        format!(
+            "strands-shell: mcp: [[mcp]] needs-token: \
+             the server closed before it finished starting; {ENV_HINT}"
+        )
+    );
+    let missing = "strands-shell: mcp: [[mcp]] missing: ";
+    assert!(lines[1].starts_with(missing), "stderr: {stderr}");
+    assert!(!lines[1].contains("env"), "stderr: {stderr}");
+}
+
+/// `start_clients` ends at the first server that fails to start, with an error that names
+/// its entry.
+#[cfg(unix)]
+#[test]
+fn start_clients_names_the_entry_whose_server_failed_to_start() {
+    let entry =
+        |name: &str, command: &str, args: &[&str]| strands_shell::mcp_client::McpConfigEntry {
+            name: name.to_string(),
+            command: command.to_string(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+        };
+    let (rt, local) = rt();
+    local.block_on(&rt, async {
+        let err = strands_shell::mcp_client::start_clients(&[
+            entry("first", &shell_bin(), &["--mcp"]),
+            entry("needs-token", "/bin/sh", &["-c", "exit 3"]),
+        ])
+        .await
+        .err()
+        .expect("the second server does not start");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "[[mcp]] needs-token: the server closed before it finished starting; {ENV_HINT}"
+            )
+        );
+        let err =
+            strands_shell::mcp_client::start_clients(&[entry("missing", "/nonexistent/mcp", &[])])
+                .await
+                .err()
+                .expect("the command does not exist");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(err.to_string().starts_with("[[mcp]] missing: "), "{err}");
+        assert!(!err.to_string().contains("env"), "{err}");
+    });
+}
+
+/// A tool call to a server that has closed fails with the server's module and tool and
+/// the variables a server starts with. The other server in the config goes on answering.
+#[cfg(unix)]
+#[test]
+fn tool_call_to_a_server_that_closed_names_it_and_the_other_server_answers() {
+    let dir = std::env::temp_dir().join(format!("lsh_mcp_closed_named_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mcp.toml");
+    let config = format!(
+        "{}{}",
+        script_server_table(&dir, "my-tools", &echo_server_script(None)),
+        script_server_table(&dir, "stays", &echo_server_script(Some("still here"))),
+    );
+    std::fs::write(&path, config).unwrap();
+    let (rt, local) = rt();
+    let (closed, other) = local.block_on(&rt, async {
+        let mut shell = Shell::builder()
+            .config_file(&path)
+            .unwrap()
+            .build()
+            .unwrap();
+        let closed = shell
+            .run(r#"lua -e 'print(require("my_tools").echo({}))'"#)
+            .await;
+        let other = shell
+            .run(r#"lua -e 'print(require("stays").echo({}))'"#)
+            .await;
+        (closed, other)
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        (
+            closed.status,
+            closed.stdout.as_str(),
+            closed.stderr.lines().next()
+        ),
+        (
+            1,
+            "",
+            Some(format!("my_tools.echo: MCP server closed; {ENV_HINT}").as_str())
+        ),
+        "stderr: {}",
+        closed.stderr
+    );
+    assert_eq!(
+        (other.status, other.stdout.as_str()),
+        (0, "still here\n"),
+        "stderr: {}",
+        other.stderr
+    );
+}
+
 /// `load_config` returns entries that cannot carry `env`, so it refuses a file that sets
 /// one rather than start that server without the variables.
 #[cfg(unix)]

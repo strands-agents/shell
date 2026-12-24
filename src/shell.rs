@@ -712,6 +712,12 @@ impl Shell {
     /// [`execute()`](Shell::execute), but can be called explicitly
     /// to start servers eagerly (e.g. before an interactive REPL).
     ///
+    /// A server that fails to start is reported on stderr in a line that
+    /// names its `[[mcp]]` entry, and its Lua module is missing; the other
+    /// servers start all the same. When the server closed before it
+    /// finished starting, the line also says which variables a server
+    /// starts with.
+    ///
     /// Dropping the shell closes the servers' input, unless a Lua script
     /// that is still running holds them, and a server that has not exited
     /// one second later is stopped (see
@@ -721,14 +727,16 @@ impl Shell {
         if self.mcp_config.is_empty() {
             return;
         }
-        let entries = std::mem::take(&mut self.mcp_config);
-        match crate::mcp_client::start_servers(&entries).await {
-            Ok(clients) => {
-                self.mcp_clients = ShellMcpClients(Rc::new(clients));
-                crate::io::set_mcp_clients(self.mcp_clients.0.clone());
+        let servers = std::mem::take(&mut self.mcp_config);
+        let mut clients = Vec::new();
+        for server in &servers {
+            match crate::mcp_client::start_server(server).await {
+                Ok(client) => clients.push(client),
+                Err(e) => eprintln!("strands-shell: mcp: {e}"),
             }
-            Err(e) => eprintln!("strands-shell: mcp: {e}"),
         }
+        self.mcp_clients = ShellMcpClients(Rc::new(clients));
+        crate::io::set_mcp_clients(self.mcp_clients.0.clone());
     }
 }
 

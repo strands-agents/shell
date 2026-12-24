@@ -1093,7 +1093,18 @@ fn setup_sandbox(
                                 .map_err(|e| {
                                     LuaError::external(format!("{module_name}.{tool_name}: {e}"))
                                 })?;
-                            let result = called.map_err(|e| LuaError::external(e.to_string()))?;
+                            // A call that found the server closed names the server
+                            // and says which variables a server starts with.
+                            let result = called.map_err(|e| {
+                                if crate::mcp_client::is_server_closed(&e) {
+                                    LuaError::external(format!(
+                                        "{module_name}.{tool_name}: MCP server closed; {}",
+                                        crate::mcp_client::env_hint()
+                                    ))
+                                } else {
+                                    LuaError::external(e.to_string())
+                                }
+                            })?;
                             // Extract text content from MCP response
                             mcp_result_to_lua(&lua, &result)
                         }

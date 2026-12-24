@@ -782,15 +782,18 @@ pub struct NamedMcpClient {
 /// carry its `[[mcp]]` table's `env` list. To start servers with the variables their
 /// `env` lists name, load the config file with
 /// [`ShellBuilder::config_file`](crate::ShellBuilder::config_file).
+///
+/// The first server that fails to start ends the call, with an error that names its entry.
 pub async fn start_clients(entries: &[McpConfigEntry]) -> io::Result<Vec<NamedMcpClient>> {
-    let servers: Vec<_> = entries
-        .iter()
-        .map(|entry| McpServer {
+    let mut clients = Vec::new();
+    for entry in entries {
+        let server = McpServer {
             entry: entry.clone(),
             env: Vec::new(),
-        })
-        .collect();
-    start_servers(&servers).await
+        };
+        clients.push(start_server(&server).await?);
+    }
+    Ok(clients)
 }
 
 /// One `[[mcp]]` server, with the variable names its `env` list gives.
@@ -800,19 +803,53 @@ pub(crate) struct McpServer {
     pub(crate) env: Vec<String>,
 }
 
-/// Start each server with the variables its `env` list names.
-pub(crate) async fn start_servers(servers: &[McpServer]) -> io::Result<Vec<NamedMcpClient>> {
-    let mut clients = Vec::new();
-    for McpServer { entry, env } in servers {
-        let client = McpClient::start_with_env(&entry.command, &entry.args, env).await?;
-        // Convert name to valid Lua module name (replace - with _)
-        let module_name = entry.name.replace('-', "_");
-        clients.push(NamedMcpClient {
-            module_name,
-            client,
-        });
-    }
-    Ok(clients)
+/// Start one server with the variables its `env` list names. An error names the server's
+/// entry, and says which variables a server starts with when the server closed before it
+/// finished starting.
+pub(crate) async fn start_server(server: &McpServer) -> io::Result<NamedMcpClient> {
+    let McpServer { entry, env } = server;
+    let client = McpClient::start_with_env(&entry.command, &entry.args, env)
+        .await
+        .map_err(|e| start_error(&entry.name, &e))?;
+    // Convert name to valid Lua module name (replace - with _)
+    let module_name = entry.name.replace('-', "_");
+    Ok(NamedMcpClient {
+        module_name,
+        client,
+    })
+}
+
+/// Whether `error` says the server's connection ended: its output ended, or a write to
+/// its input found it closed.
+pub(crate) fn is_server_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+    )
+}
+
+/// Which variables a server starts with and where to add one, for the error shown when a
+/// server has closed.
+pub(crate) fn env_hint() -> String {
+    format!(
+        "a server starts with only {} and the variables its env list names; \
+         if it needs another variable from this process's environment, \
+         add its name to env in its [[mcp]] table",
+        BASE_ENV.join(", ")
+    )
+}
+
+/// The error for the `[[mcp]]` entry `name` whose server failed to start with `error`.
+fn start_error(name: &str, error: &io::Error) -> io::Error {
+    let message = if is_server_closed(error) {
+        format!(
+            "[[mcp]] {name}: the server closed before it finished starting; {}",
+            env_hint()
+        )
+    } else {
+        format!("[[mcp]] {name}: {error}")
+    };
+    io::Error::new(error.kind(), message)
 }
 
 /// Config entry for an MCP server (parsed from TOML).
@@ -1093,6 +1130,35 @@ mod portable_tests {
                 "APPDATA",
                 "LOCALAPPDATA",
             ]
+        );
+    }
+
+    /// A server whose output ended, or whose input was found closed, before it finished
+    /// starting is reported by its entry's name with the variables a server starts with.
+    /// Any other failure keeps its own text after the name.
+    #[test]
+    fn start_error_names_the_entry_and_for_a_closed_server_points_to_env() {
+        let closed = format!(
+            "[[mcp]] my-tools: the server closed before it finished starting; \
+             a server starts with only {} and the variables its env list names; \
+             if it needs another variable from this process's environment, \
+             add its name to env in its [[mcp]] table",
+            BASE_ENV.join(", ")
+        );
+        for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::BrokenPipe] {
+            let err = start_error("my-tools", &io::Error::new(kind, "the cause"));
+            assert_eq!((err.kind(), err.to_string()), (kind, closed.clone()));
+        }
+        let err = start_error(
+            "my-tools",
+            &io::Error::new(io::ErrorKind::NotFound, "the cause"),
+        );
+        assert_eq!(
+            (err.kind(), err.to_string()),
+            (
+                io::ErrorKind::NotFound,
+                "[[mcp]] my-tools: the cause".to_string()
+            )
         );
     }
 
