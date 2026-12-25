@@ -13002,6 +13002,57 @@ fn vfs_glob_nested_dir() {
     }));
 }
 
+#[test]
+fn glob_on_a_direct_bind() {
+    let dir = TestDir::new("lsh_glob_direct");
+    std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+    for name in ["x.rs", "y.rs", ".hidden.rs", "src/a.rs", "src/deep/b.rs"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/mnt/rw")
+            .build()
+            .unwrap();
+        for (command, expected) in [
+            ("cd /mnt/rw; echo *", "src x.rs y.rs\n"),
+            ("cd /mnt/rw; echo .h*", ".hidden.rs\n"),
+            (
+                "cd /mnt/rw; echo src/*.rs */*/*.rs",
+                "src/a.rs src/deep/b.rs\n",
+            ),
+            ("cd /mnt/rw/src; echo *.rs", "a.rs\n"),
+            ("echo /mnt/rw/?.rs", "/mnt/rw/x.rs /mnt/rw/y.rs\n"),
+            ("echo /mnt/*/x.rs", "/mnt/rw/x.rs\n"),
+            ("echo /mnt/rw/*.none", "/mnt/rw/*.none\n"),
+        ] {
+            assert_eq!(shell.run(command).await.stdout, expected, "{command}");
+        }
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn glob_on_a_direct_bind_stays_inside_the_bind() {
+    let dir = TestDir::new("lsh_glob_direct_escape");
+    std::fs::create_dir_all(dir.join("mount/inside")).unwrap();
+    std::fs::create_dir(dir.join("outside")).unwrap();
+    std::fs::write(dir.join("outside/secret"), "").unwrap();
+    std::fs::write(dir.join("mount/inside/file"), "").unwrap();
+    std::os::unix::fs::symlink(dir.join("outside"), dir.join("mount/escape")).unwrap();
+    std::os::unix::fs::symlink("../outside", dir.join("mount/relative")).unwrap();
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct(dir.join("mount").to_str().unwrap(), "/mnt/rw")
+            .build()
+            .unwrap();
+        let out = shell.run("cd /mnt/rw; echo */*; echo escape/*").await;
+        assert_eq!(out.stdout, "inside/file\nescape/*\n");
+    }));
+}
+
 // ── exec.rs: remaining uncovered areas ──────────────────────────────
 
 // Nested $(()) in word expansion (lines 457-460)
