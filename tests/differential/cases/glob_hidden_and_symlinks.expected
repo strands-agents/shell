@@ -1,0 +1,8 @@
+status: 0
+stderr: empty
+--- stdout
+a d link
+.b .top
+d/f d/sub d/.h
+d/f link/f
+d/sub/g link/sub/g
