@@ -297,18 +297,32 @@ impl VfsKernel {
         Some((host_path, ro, meta))
     }
 
-    /// The host path that removing `abs_path` acts on: a symlink itself, not its target.
+    /// The inode of `abs_path` when it is itself a symbolic link in the VFS, whatever it names.
+    fn vfs_symlink(vfs: &Vfs, abs_path: &str) -> Option<vfs::Ino> {
+        let ino = vfs.resolve(abs_path, false).ok()?;
+        matches!(vfs.get(ino).ok()?.data, InodeData::Symlink(_)).then_some(ino)
+    }
+
+    /// The host path that removing `abs_path` acts on: a symlink itself, not its target. `None`
+    /// for a VFS symlink, which is not on the host even when it points at a bind.
     #[cfg(not(unix))]
     fn resolve_host_unlink(vfs: &Vfs, abs_path: &str) -> Option<(PathBuf, bool)> {
+        if Self::vfs_symlink(vfs, abs_path).is_some() {
+            return None;
+        }
         Self::resolve_host_leaf(vfs, abs_path)
             .map(|(host_path, ro, _)| (host_path, ro))
             .or_else(|| Self::resolve_host(vfs, abs_path).map(|(host_path, ro, _)| (host_path, ro)))
     }
 
     /// What removing `abs_path` acts on: the entry itself, not what a symbolic link there names,
-    /// or the bind itself when `abs_path` is a bind point.
+    /// or the bind itself when `abs_path` is a bind point. `None` for a VFS symlink, which is not
+    /// on the host even when it points at a bind.
     #[cfg(unix)]
     fn host_target_unlink(&self, vfs: &Vfs, abs_path: &str) -> Option<(io::Result<Target>, bool)> {
+        if Self::vfs_symlink(vfs, abs_path).is_some() {
+            return None;
+        }
         if let Some(bind) = Self::host_bind_leaf(vfs, abs_path) {
             return Some((self.host_target(&bind, false), bind.readonly));
         }
@@ -838,6 +852,10 @@ impl Kernel for VfsKernel {
         // `link/` and `link/.` name the directory a link points at, not the link.
         let names_leaf =
             !path.ends_with('/') && !matches!(path.rsplit('/').next(), Some("." | ".."));
+        // A VFS link that points at a bind is still a link, so don't look at the host for it.
+        if names_leaf && let Some(ino) = Self::vfs_symlink(&vfs, &abs) {
+            return vfs.inode_to_filestat(ino);
+        }
         #[cfg(unix)]
         {
             if names_leaf
