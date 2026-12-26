@@ -11097,6 +11097,69 @@ fn bind_direct_rm_removes_symlinks_not_their_targets() {
     }));
 }
 
+#[test]
+fn vfs_symlink_to_a_direct_bind_is_a_link() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_bind_vfs_link");
+        std::fs::create_dir(dir.join("ws")).unwrap();
+        std::fs::write(dir.join("f"), "f").unwrap();
+        let mut shell = Shell::builder()
+            .bind_direct(dir.join("ws").to_str().unwrap(), "/b")
+            .bind_direct(dir.join("f").to_str().unwrap(), "/f")
+            .build()
+            .unwrap();
+        for (script, status) in [
+            ("ln -s /b /tmp/lb && ln -s /f /tmp/lf", 0),
+            ("test -L /tmp/lb", 0),
+            ("test -L /tmp/lf", 0),
+            ("test -L /tmp/lb/", 1),
+            ("test -d /tmp/lb", 0),
+            ("test -f /tmp/lf", 0),
+        ] {
+            let out = shell.run(script).await;
+            assert_eq!(out.status, status, "{script}: {}", out.stderr);
+        }
+    }));
+}
+
+#[test]
+fn rm_of_a_vfs_symlink_to_a_direct_bind_keeps_the_host_data() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_bind_rm_vfs_link");
+        let ws = dir.join("ws");
+        let file = dir.join("f");
+        for (link, target, remove) in [
+            ("/tmp/lb", "/b", "rm -r /tmp/lb"),
+            ("/tmp/lf", "/f", "rm /tmp/lf"),
+            ("/tmp/lf", "/f", "ln -sf /tmp /tmp/lf && rm /tmp/lf"),
+            ("/tmp/lro", "/ro", "rm /tmp/lro"),
+        ] {
+            std::fs::create_dir_all(ws.join("d")).unwrap();
+            std::fs::write(ws.join("d/keep"), "keep").unwrap();
+            std::fs::write(&file, "f").unwrap();
+            let mut shell = Shell::builder()
+                .bind_direct(ws.to_str().unwrap(), "/b")
+                .bind_direct(file.to_str().unwrap(), "/f")
+                .bind_direct_readonly(ws.to_str().unwrap(), "/ro")
+                .build()
+                .unwrap();
+            let out = shell.run(&format!("ln -s {target} {link}")).await;
+            assert_eq!(out.status, 0, "{link}: {}", out.stderr);
+            // `rmdir` refuses a link, even one to an empty directory.
+            assert_ne!(shell.run(&format!("rmdir {link}")).await.status, 0);
+            let out = shell.run(remove).await;
+            let kept = std::fs::read_to_string(ws.join("d/keep"));
+            assert_eq!(kept.ok().as_deref(), Some("keep"), "{remove}");
+            let kept = std::fs::read_to_string(&file);
+            assert_eq!(kept.ok().as_deref(), Some("f"), "{remove}");
+            assert_eq!(out.status, 0, "{remove}: {}", out.stderr);
+            assert_ne!(shell.run(&format!("readlink {link}")).await.status, 0);
+        }
+    }));
+}
+
 #[cfg(unix)]
 #[test]
 fn bind_direct_trailing_slash_or_dot_follows_a_directory_link() {
