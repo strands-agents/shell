@@ -4929,6 +4929,25 @@ fn grep_broken_pipe_stops_after_first_file() {
     assert!(!out.stderr.contains("/g/big"), "stderr: {}", out.stderr);
 }
 
+/// A writer whose reader exits early stops quietly, as SIGPIPE does in bash (#376).
+#[test]
+fn writer_into_closed_pipe_prints_no_error() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run(
+                "seq 100000 > big; mkdir d; for i in $(seq 3000); do : > d/f$i; done; \
+                 cat big | head -1; cat -n big | head -1; sed p big | head -1; \
+                 ls d | head -1; set -o pipefail; cat big big | head -1",
+            )
+            .await;
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.stdout, "1\n     1\t1\n1\nf1\n1\n");
+        assert_eq!(out.status, 1);
+    }));
+}
+
 #[test]
 fn grep_leading_separator_after_hidden_binary_match() {
     // GNU's `used` flag is set by hidden selected lines too.
