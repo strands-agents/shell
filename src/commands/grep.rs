@@ -779,15 +779,17 @@ async fn cmd_egrep(os: &dyn Kernel, args: &[String]) -> CommandResult {
 #[cfg(test)]
 mod tests {
     use super::glob_matches;
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn glob_many_stars_without_a_match_is_fast() {
-        let pattern = format!("{}b", "*?".repeat(10));
-        let start = Instant::now();
-        assert!(!glob_matches(&pattern, &"a".repeat(36)));
-        let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+        let pattern = format!("{}b", "*?".repeat(20));
+        // On its own thread, so that a slow matcher fails the test instead of holding it up.
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(glob_matches(&pattern, &"a".repeat(64))));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(false));
     }
 
     #[test]
