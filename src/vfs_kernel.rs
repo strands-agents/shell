@@ -1854,7 +1854,7 @@ fn glob_recurse(
         if proc.check_limits().is_some() {
             return;
         }
-        if !glob_match_simple(pat, name) {
+        if !glob_match_simple(proc, pat, name) {
             continue;
         }
         let child_path = if dir_path == "/" {
@@ -1875,18 +1875,23 @@ fn glob_recurse(
     }
 }
 
-/// Simple glob matching (supports * and ?).
-fn glob_match_simple(pattern: &str, text: &str) -> bool {
+/// Simple glob matching (supports * and ?). A long match returns false once a limit is reached.
+fn glob_match_simple(proc: &Process, pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    glob_match_chars(&p, &t)
+    glob_match_chars(proc, &p, &t)
 }
 
-fn glob_match_chars(p: &[char], t: &[char]) -> bool {
+fn glob_match_chars(proc: &Process, p: &[char], t: &[char]) -> bool {
     let (mut pi, mut ti) = (0, 0);
+    let mut steps = 0_usize;
     // Pattern index after the last `*`, and the text index where its run ends.
     let mut star = None;
     while ti < t.len() {
+        steps += 1;
+        if steps % 4096 == 0 && proc.check_limits().is_some() {
+            return false;
+        }
         match p.get(pi) {
             Some('*') => {
                 pi += 1;
@@ -2954,12 +2959,16 @@ mod glob_tests {
     use std::thread;
     use std::time::Duration;
 
+    fn process() -> Process {
+        Process::new(PathBuf::from("/"), HashMap::new())
+    }
+
     #[test]
     fn glob_many_stars_without_a_match_is_fast() {
         let pattern = format!("{}b", "*?".repeat(20));
         // On its own thread, so that a slow matcher fails the test instead of holding it up.
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || tx.send(glob_match_simple(&pattern, &"a".repeat(64))));
+        thread::spawn(move || tx.send(glob_match_simple(&process(), &pattern, &"a".repeat(64))));
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(false));
     }
 
@@ -2989,7 +2998,7 @@ mod glob_tests {
         ];
         for (pattern, name, expected) in cases {
             assert_eq!(
-                glob_match_simple(pattern, name),
+                glob_match_simple(&process(), pattern, name),
                 expected,
                 "{pattern} {name}"
             );
@@ -2998,7 +3007,7 @@ mod glob_tests {
 
     #[test]
     fn glob_long_run_of_stars_matches() {
-        assert!(glob_match_simple(&"*".repeat(100_000), "a"));
+        assert!(glob_match_simple(&process(), &"*".repeat(100_000), "a"));
     }
 
     #[tokio::test]
@@ -3008,10 +3017,20 @@ mod glob_tests {
             vfs.create_file(path, 0o644, ROOT_UID, ROOT_GID).unwrap();
         }
         let kernel = VfsKernel::new(vfs, Vec::new());
-        let mut proc = Process::new(PathBuf::from("/"), HashMap::new());
+        let mut proc = process();
         assert_eq!(kernel.glob(&proc, "/*.txt").await, ["/a.txt", "/b.txt"]);
 
         proc.deadline = Some(tokio::time::Instant::now());
         assert!(kernel.glob(&proc, "/*.txt").await.is_empty());
+    }
+
+    #[test]
+    fn glob_long_match_stops_at_the_deadline() {
+        let name = "a".repeat(10_000);
+        let mut proc = process();
+        assert!(glob_match_simple(&proc, "*", &name));
+
+        proc.deadline = Some(tokio::time::Instant::now());
+        assert!(!glob_match_simple(&proc, "*", &name));
     }
 }
