@@ -692,6 +692,11 @@ fn collect_var_name(chars: &mut std::iter::Peekable<std::str::Chars>) -> String 
     name
 }
 
+/// Whether `ch` is a pattern character, which a backslash quotes so that it matches only itself.
+fn is_wildcard(ch: char) -> bool {
+    matches!(ch, '*' | '?' | '[')
+}
+
 /// Collect the word inside ${var op WORD} up to the closing `}`.
 /// Handles nested ${...}, quotes, and escapes.
 fn collect_brace_word(
@@ -739,9 +744,15 @@ fn collect_brace_word_until(
             }
         } else if ch == '\\' {
             chars.next();
-            if let Some(&next) = chars.peek() {
-                lit.push(next);
-                chars.next();
+            match chars.next() {
+                Some(next) if is_wildcard(next) => {
+                    if !lit.is_empty() {
+                        parts.push(WordPart::Literal(std::mem::take(&mut lit)));
+                    }
+                    parts.push(WordPart::SingleQuoted(next.into()));
+                }
+                Some(next) => lit.push(next),
+                None => {}
             }
         } else if ch == '\'' {
             chars.next();
@@ -1178,6 +1189,12 @@ fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<Str
                             chars.next();
                             match chars.next() {
                                 Some('\n') => {}
+                                Some(next) if is_wildcard(next) => {
+                                    if !literal.is_empty() {
+                                        parts.push(WordPart::Literal(std::mem::take(&mut literal)));
+                                    }
+                                    parts.push(WordPart::SingleQuoted(next.into()));
+                                }
                                 Some(next) => literal.push(next),
                                 None if more_input => {
                                     return Err("unterminated escape".into());
@@ -2871,6 +2888,25 @@ mod tests {
         assert_eq!(heredoc(&stages[0]), "one\n");
         assert_eq!(heredoc(&inner_cat[0]), "two\n");
         assert_eq!(heredoc(&stages[1]), "three\n");
+    }
+
+    #[test]
+    fn an_escaped_wildcard_is_quoted_and_other_escapes_are_plain_text() {
+        let cl = p(r"a\*b\?\[ *\\\ \$\] ${x:-c\*}").unwrap();
+        let sq = |s: &str| WordPart::SingleQuoted(s.into());
+        assert_eq!(
+            pipelines(&cl)[0].0[0].args,
+            vec![
+                vec![lit("a"), sq("*"), lit("b"), sq("?"), sq("[")],
+                vec![lit(r"*\ $]")],
+                vec![WordPart::VarOp(
+                    "x".into(),
+                    "-".into(),
+                    vec![lit("c"), sq("*")],
+                    true
+                )],
+            ]
+        );
     }
 
     #[test]
