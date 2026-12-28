@@ -250,7 +250,7 @@ async fn run_script(
         ("--", Some((path, rest))) => (path.as_str(), rest, true),
         _ => (script_path, args, false),
     };
-    if !after_dashdash && script_path.starts_with('-') {
+    if !after_dashdash && script_path.starts_with(['-', '+']) {
         // An option is not a script path, so `sh --help` is not looked up as a file.
         proc.err_msg(&format!(
             "{}: {script_path}: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside",
@@ -4369,7 +4369,7 @@ async fn run_pipeline(
                             && option.starts_with(['-', '+'])
                             && option[1..].chars().all(|c| matches!(c, 'e' | 'u' | 'x'));
                         let mut new_args = vec![mcname];
-                        if is_shell && (flags || option == "-" || option == "--") {
+                        if is_shell && (flags || matches!(option.as_str(), "-" | "--" | "+")) {
                             shebang_flags[i] = option;
                         } else if is_shell && !option.is_empty() {
                             new_args.push(option);

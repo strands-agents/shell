@@ -12814,9 +12814,12 @@ expect_output!(
 );
 expect_output!(
     shebang_unsupported_option_is_refused,
-    "printf '#!/bin/sh -f\\necho no\\n' > /tmp/f; chmod +x /tmp/f; /tmp/f; echo \"f=$?\"",
-    "f=2\n",
-    "sh: -f: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    "printf '#!/bin/sh -f\\necho no\\n' > /tmp/f; chmod +x /tmp/f; /tmp/f; echo \"f=$?\"
+     printf '#!/bin/sh +z\\necho no\\n' > /tmp/z; chmod +x /tmp/z; /tmp/z; echo \"z=$?\"
+     printf '#!/bin/sh +\\necho plus\\n' > /tmp/p; chmod +x /tmp/p; /tmp/p; echo \"p=$?\"",
+    "f=2\nz=2\nplus\np=0\n",
+    "sh: -f: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n\
+     sh: +z: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
     0
 );
 
