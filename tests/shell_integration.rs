@@ -13001,7 +13001,8 @@ fn vfs_glob_many_stars_without_a_match() {
     assert_eq!(out.status, 0);
 }
 
-// The substitution uses up the time limit, so `*` is expanded after it has passed.
+// The substitution uses up the time limit, so `*` is expanded after it has passed. Whatever that
+// expansion returns, it never reaches the command.
 #[test]
 fn vfs_glob_after_the_time_limit_does_not_run_the_command() {
     let (rt, local) = rt();
