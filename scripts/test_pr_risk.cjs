@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const syncRisk = require('../.github/strands/pr-risk.cjs');
+const buildReviewPrompt = require('../.github/strands/review-prompt.cjs');
 
 const sha = 'a'.repeat(40);
 const next = 'b'.repeat(40);
@@ -200,6 +201,28 @@ test('the review and push jobs reconcile the same PR with the trusted publisher'
 test('the review receives the criteria from the commit running the workflow', () => {
   const prepare = job('auto-strandly-review.yml', 'prepare-review');
   assert.ok(prepare.includes('ref: ${{ github.sha }}'));
-  assert.ok(prepare.includes("fs.readFileSync('.github/strands/pr-risk.md', 'utf8')"));
+  for (const name of ['reviewer-system-prompt.md', 'pr-risk.md', 'review-components/*.md', 'review-prompt.cjs']) {
+    assert.ok(prepare.includes(`            .github/strands/${name}\n`));
+  }
+  assert.ok(prepare.includes("require('./.github/strands/review-prompt.cjs')"));
+  assert.ok(prepare.includes("core.setOutput('suffix', buildReviewPrompt())"));
   assert.ok(prepare.includes('system_prompt_suffix: ${{ steps.prompt.outputs.suffix }}'));
+  const prompt = buildReviewPrompt();
+  assert.ok(prompt.includes('**Assessment**'));
+  assert.ok(prompt.endsWith(fs.readFileSync(path.join(__dirname, '../.github/strands/pr-risk.md'), 'utf8')));
+});
+
+test('the review prompt includes each component guide between the general instructions and the risk criteria', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'shell-review-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'reviewer-system-prompt.md'), 'General\n');
+  fs.writeFileSync(path.join(root, 'pr-risk.md'), 'Risk\n');
+  assert.equal(buildReviewPrompt(root), 'General\n\nRisk\n');
+
+  const guides = path.join(root, 'review-components');
+  fs.mkdirSync(guides);
+  fs.writeFileSync(path.join(guides, 'second.md'), 'Second component\n');
+  fs.writeFileSync(path.join(guides, 'first.md'), 'First component\n');
+  fs.writeFileSync(path.join(guides, 'notes.txt'), 'Ignored');
+  assert.equal(buildReviewPrompt(root), 'General\n\nFirst component\n\nSecond component\n\nRisk\n');
 });
