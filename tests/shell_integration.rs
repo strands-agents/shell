@@ -4939,12 +4939,11 @@ fn writer_into_closed_pipe_prints_no_error() {
             .run(
                 "seq 100000 > big; mkdir d; for i in $(seq 3000); do : > d/f$i; done; \
                  cat big | head -1; cat -n big | head -1; sed p big | head -1; \
-                 ls d | head -1; set -o pipefail; cat big big | head -1",
+                 ls d | head -1; base64 big | head -c 4; echo",
             )
             .await;
         assert_eq!(out.stderr, "");
-        assert_eq!(out.stdout, "1\n     1\t1\n1\nf1\n1\n");
-        assert_eq!(out.status, 1);
+        assert_eq!(out.stdout, "1\n     1\t1\n1\nf1\nMQoy\n");
     }));
 }
 

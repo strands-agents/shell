@@ -77,6 +77,7 @@ async fn cmd_base64(os: &dyn Kernel, args: &[String]) -> CommandResult {
             wprintln!(ew, "base64: invalid input")?;
             Ok(1)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(e.into()),
         Err(e) => {
             wprintln!(ew, "base64: {}", e)?;
             Ok(1)

@@ -19,6 +19,7 @@ rev big | head -1
 paste big big | head -1
 uniq big | head -1
 ls d | head -1
+base64 big | head -1
 { cat big; echo after; } | head -1
 f() { sed s/1/y/ big; }
 f | head -1
