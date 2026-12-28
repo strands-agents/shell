@@ -3824,6 +3824,59 @@ fn compound_pipe_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+/// Runs `script` through the CLI binary and returns its stdout (#383).
+fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
+    let dir = TestDir::new(name);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("-c")
+        .arg(script)
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+// In process, since a function call inside `$( )` overflows the 1 MiB main
+// thread stack of a Windows debug build of the CLI.
+#[test]
+fn compound_pipe_into_function_in_substitution_from_execute() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .execute("g() { cat; }; x=$( { echo a; } | g ); y=$( (echo b) | g )")
+            .await;
+        let out = shell.run("echo \"[$x][$y]\"").await;
+        assert_eq!(out.stdout, "[a][b]\n");
+    }));
+}
+
+#[test]
+fn compound_pipe_into_function_redirected_from_cli() {
+    let out = compound_pipe_into_function_cli(
+        "compound_pipe_fn_redirect_cli",
+        "g() { cat; }; { { echo a; } | g; } > f; echo \"file:$(cat f)\"",
+    );
+    assert_eq!(out, "file:a\n");
+}
+
+// On Windows the main thread's stack is only 1 MiB (#406), so the CLI spawns
+// a worker thread with 8 MiB. On Unix the main thread's stack is already large
+// and no extra thread is needed; `ulimit -s` works as expected. The Windows CI
+// job exercises the spawned-thread path — there is no Unix-side counterpart
+// because the fix is simply to stay on the main thread.
+
+#[test]
+fn compound_pipe_into_function_piped_from_cli() {
+    let out = compound_pipe_into_function_cli(
+        "compound_pipe_fn_pipe_cli",
+        "g() { cat; }; { echo a; } | g | cat; for i in 1 2; do { echo $i; } | g; done | tr 12 xy",
+    );
+    assert_eq!(out, "a\nx\ny\n");
+}
+
 const MANY_STDERR_LINES_IN_A_LATER_STAGE: &str =
     "a=''; i=1; while [ $i -le 65 ]; do a=\"$a nodir/$i\"; i=$((i+1)); done
     i=1; while [ $i -le 65 ]; do echo \"line $i\"; i=$((i+1)); done > lines
@@ -3878,59 +3931,6 @@ fn a_later_pipeline_stage_writing_many_stderr_lines_does_not_hang_from_cli() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "rc=1\n");
     assert_eq!(String::from_utf8_lossy(&out.stderr).lines().count(), 66);
-}
-
-/// Runs `script` through the CLI binary and returns its stdout (#383).
-fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
-    let dir = TestDir::new(name);
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
-        .arg("-c")
-        .arg(script)
-        .current_dir(&*dir)
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
-    assert!(out.status.success());
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-// In process, since a function call inside `$( )` overflows the 1 MiB main
-// thread stack of a Windows debug build of the CLI.
-#[test]
-fn compound_pipe_into_function_in_substitution_from_execute() {
-    let (rt, local) = rt();
-    rt.block_on(local.run_until(async {
-        let mut shell = Shell::builder().build().unwrap();
-        shell
-            .execute("g() { cat; }; x=$( { echo a; } | g ); y=$( (echo b) | g )")
-            .await;
-        let out = shell.run("echo \"[$x][$y]\"").await;
-        assert_eq!(out.stdout, "[a][b]\n");
-    }));
-}
-
-#[test]
-fn compound_pipe_into_function_redirected_from_cli() {
-    let out = compound_pipe_into_function_cli(
-        "compound_pipe_fn_redirect_cli",
-        "g() { cat; }; { { echo a; } | g; } > f; echo \"file:$(cat f)\"",
-    );
-    assert_eq!(out, "file:a\n");
-}
-
-// On Windows the main thread's stack is only 1 MiB (#406), so the CLI spawns
-// a worker thread with 8 MiB. On Unix the main thread's stack is already large
-// and no extra thread is needed; `ulimit -s` works as expected. The Windows CI
-// job exercises the spawned-thread path — there is no Unix-side counterpart
-// because the fix is simply to stay on the main thread.
-
-#[test]
-fn compound_pipe_into_function_piped_from_cli() {
-    let out = compound_pipe_into_function_cli(
-        "compound_pipe_fn_pipe_cli",
-        "g() { cat; }; { echo a; } | g | cat; for i in 1 2; do { echo $i; } | g; done | tr 12 xy",
-    );
-    assert_eq!(out, "a\nx\ny\n");
 }
 
 // A compound piped into a compound runs the second one as a function (#337).
