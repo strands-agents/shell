@@ -13001,6 +13001,29 @@ fn vfs_glob_many_stars_without_a_match() {
     assert_eq!(out.status, 0);
 }
 
+// The substitution uses up the time limit, so `*` is expanded after it has passed.
+#[test]
+fn vfs_glob_after_the_time_limit_does_not_run_the_command() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        shell.run("mkdir /tmp/gl && touch /tmp/gl/a").await;
+        let out = shell.run("cd /tmp/gl; echo $(sleep 5) *").await;
+        assert_eq!(out.stdout, "");
+        assert!(
+            out.stderr
+                .lines()
+                .any(|line| line == "strands-shell: execution timeout exceeded"),
+            "{:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }));
+}
+
 // ── exec.rs: remaining uncovered areas ──────────────────────────────
 
 // Nested $(()) in word expansion (lines 457-460)
