@@ -3824,6 +3824,73 @@ fn compound_pipe_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+#[test]
+fn substitution_stderr_from_cli() {
+    let dir = TestDir::new("substitution_stderr_cli");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("-c")
+        .arg(
+            "x=$(ls /nonexistent-dir); echo \"rc=$?\"; x=$(nosuchcmd); echo \"rc=$?\"; \
+             f() { echo ferr >&2; echo fout; }; x=$(f; y=$(echo inner >&2)); echo \"x=$x\"; \
+             x=$({ echo cap >&2; } 2>&1; ls /nonexistent-dir 2>/dev/null); echo \"x=$x\"",
+        )
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "rc=2\nrc=127\nx=fout\nx=cap\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ls: cannot access '/nonexistent-dir': No such file or directory\n\
+         strands-shell: nosuchcmd: command not found\nferr\ninner\n"
+    );
+    assert!(out.status.success());
+}
+
+expect_output!(
+    substitution_stderr_reaches_output,
+    "x=$(ls /nonexistent-dir); echo \"rc=$?\"; x=$(nosuchcmd); echo \"rc=$?\"; \
+     f() { echo ferr >&2; echo fout; }; x=$(f; y=$(echo inner >&2)); echo \"x=$x\"; \
+     x=$({ echo cap >&2; } 2>&1; ls /nonexistent-dir 2>/dev/null); echo \"x=$x\"",
+    "rc=2\nrc=127\nx=fout\nx=cap\n",
+    "ls: cannot access '/nonexistent-dir': No such file or directory\n\
+     strands-shell: nosuchcmd: command not found\nferr\ninner\n",
+    0
+);
+
+#[test]
+fn substitution_limit_message_is_printed_once() {
+    let script = "x=$(x=$(x=$(x=$(x=$(echo hi)))))";
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().max_depth(3).build().unwrap();
+        let out = shell.run(script).await;
+        assert_eq!(
+            out.stderr,
+            "strands-shell: maximum recursion depth exceeded\n"
+        );
+    }));
+
+    let dir = TestDir::new("substitution_limit_once_cli");
+    let config = dir.join("limits.toml");
+    std::fs::write(&config, "[limits]\nmax_depth = 3\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("--config")
+        .arg(&config)
+        .arg("-c")
+        .arg(script)
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "strands-shell: maximum recursion depth exceeded\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
 /// Runs `script` through the CLI binary and returns its stdout (#383).
 fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
     let dir = TestDir::new(name);
