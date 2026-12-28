@@ -12803,6 +12803,23 @@ fn shebang_script_direct_exec() {
     }));
 }
 
+// `#!/bin/sh -eux` options apply to the script, not just its parent (#375).
+expect_output!(
+    shebang_options_apply_to_the_script,
+    "printf '#!/bin/sh -e\\nfalse\\necho no\\n' > /tmp/e; printf '#!/bin/sh -ux\\necho hi\\necho $NOPE\\necho no\\n' > /tmp/u; \
+     chmod +x /tmp/e /tmp/u; /tmp/e; echo \"e=$?\"; /tmp/u; echo \"u=$?\"",
+    "e=1\nhi\nu=2\n",
+    "+ echo hi\nstrands-shell: NOPE: parameter not set\n",
+    0
+);
+expect_output!(
+    shebang_unsupported_option_is_refused,
+    "printf '#!/bin/sh -f\\necho no\\n' > /tmp/f; chmod +x /tmp/f; /tmp/f; echo \"f=$?\"",
+    "f=2\n",
+    "sh: -f: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    0
+);
+
 // ── Parser: backtick substitution in word parts ─────────────────────
 
 expect!(backtick_subst_simple, "echo `echo hello`", "hello");

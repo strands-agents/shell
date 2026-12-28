@@ -1,0 +1,14 @@
+status: 0
+stderr: non-empty
+--- stdout
+e=1
+arg
+u=2
+traced
+ex=1
+reached
+plus=0
+dash
+dash=0
+bad=2
+parent continues
