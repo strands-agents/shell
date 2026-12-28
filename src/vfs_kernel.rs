@@ -1889,7 +1889,7 @@ fn glob_match_chars(proc: &Process, p: &[char], t: &[char]) -> bool {
     let mut star = None;
     while ti < t.len() {
         steps += 1;
-        if steps % 4096 == 0 && proc.check_limits().is_some() {
+        if steps.is_multiple_of(4096) && proc.check_limits().is_some() {
             return false;
         }
         match p.get(pi) {
