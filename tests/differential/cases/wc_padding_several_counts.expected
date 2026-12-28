@@ -1,0 +1,8 @@
+status: 0
+stderr: empty
+--- stdout
+ 2  5 10 f.txt
+ 2  5
+ 2 f.txt
+ 1 g.txt
+ 3 total
