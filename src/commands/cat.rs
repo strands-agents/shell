@@ -88,10 +88,7 @@ async fn cmd_cat(os: &dyn Kernel, args: &[String]) -> CommandResult {
             }
             Err(Failure::Write(e)) => (e, true),
         };
-        if ew.is_none() {
-            ew = Some(io::stderr()?);
-        }
-        let ew = ew.as_mut().expect("stderr was just taken");
+        let ew = io::stderr_once(&mut ew)?;
         wprintln!(ew, "strands-shell: cat: {}", e)?;
         if stop {
             break;

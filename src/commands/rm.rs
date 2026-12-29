@@ -17,10 +17,7 @@ struct Errors(Option<FdWriter>);
 
 impl Errors {
     async fn report(&mut self, path: &str, e: impl std::fmt::Display) -> std::io::Result<()> {
-        if self.0.is_none() {
-            self.0 = Some(io::stderr()?);
-        }
-        let ew = self.0.as_mut().expect("stderr was just taken");
+        let ew = io::stderr_once(&mut self.0)?;
         wprintln!(ew, "rm: {}: {}", path, e)
     }
 }

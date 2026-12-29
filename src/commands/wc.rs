@@ -104,10 +104,7 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
         let c = match c {
             Ok(c) => c,
             Err(e) => {
-                if ew.is_none() {
-                    ew = Some(io::stderr()?);
-                }
-                let ew = ew.as_mut().expect("stderr was just taken");
+                let ew = io::stderr_once(&mut ew)?;
                 wprintln!(ew, "strands-shell: wc: {}", e)?;
                 continue;
             }

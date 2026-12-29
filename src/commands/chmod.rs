@@ -97,10 +97,7 @@ async fn cmd_chmod(os: &dyn Kernel, args: &[String]) -> CommandResult {
             parse_symbolic_mode(&mode_str, st.mode)?
         };
         if let Err(e) = io::set_permissions(os, path, mode).await {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
+            let ew = io::stderr_once(&mut ew)?;
             wprintln!(ew, "strands-shell: chmod: {}", e)?;
         }
     }

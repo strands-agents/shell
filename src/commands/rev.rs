@@ -66,10 +66,7 @@ async fn cmd_rev(os: &dyn Kernel, args: &[String]) -> CommandResult {
         let reader = match io::open(os, path, OpenFlags::read()).await {
             Ok(fd) => io::take_reader(fd)?,
             Err(e) => {
-                let ew = match &mut stderr {
-                    Some(ew) => ew,
-                    None => stderr.insert(io::stderr()?),
-                };
+                let ew = io::stderr_once(&mut stderr)?;
                 wprintln!(ew, "rev: cannot open {path}: {e}")?;
                 status = 1;
                 continue;

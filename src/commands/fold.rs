@@ -193,10 +193,7 @@ async fn cmd_fold(os: &dyn Kernel, args: &[String]) -> CommandResult {
             match io::open(os, path, OpenFlags::read()).await {
                 Ok(fd) => Box::new(io::take_reader(fd)?),
                 Err(e) => {
-                    let ew = match &mut stderr {
-                        Some(ew) => ew,
-                        None => stderr.insert(io::stderr()?),
-                    };
+                    let ew = io::stderr_once(&mut stderr)?;
                     wprintln!(ew, "fold: {path}: {e}")?;
                     status = 1;
                     continue;

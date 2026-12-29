@@ -58,10 +58,7 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
     for src in sources {
         let st = io::stat(os, src).await;
         if st.is_dir && !recursive {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
+            let ew = io::stderr_once(&mut ew)?;
             wprintln!(ew, "cp: -r not specified; omitting directory '{}'", src)?;
             continue;
         }
@@ -77,10 +74,7 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
             copy_file(os, src, &target).await
         };
         if let Err(e) = result {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
+            let ew = io::stderr_once(&mut ew)?;
             wprintln!(ew, "strands-shell: cp: {}", e)?;
         }
     }

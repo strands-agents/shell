@@ -87,10 +87,7 @@ async fn cmd_touch(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut ew = None;
     for path in &files {
         if let Err(error) = touch_one(os, path, times, explicit, no_create).await {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
+            let ew = io::stderr_once(&mut ew)?;
             wprintln!(ew, "touch: {}: {}", path, error)?;
         }
     }

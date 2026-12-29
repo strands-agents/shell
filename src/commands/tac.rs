@@ -78,10 +78,7 @@ async fn cmd_tac(os: &dyn Kernel, args: &[String]) -> CommandResult {
             reader.read_to_end(&mut data).await
         };
         if let Err(e) = read.await {
-            let ew = match &mut stderr {
-                Some(ew) => ew,
-                None => stderr.insert(io::stderr()?),
-            };
+            let ew = io::stderr_once(&mut stderr)?;
             wprintln!(ew, "tac: {path}: {e}")?;
             status = 1;
             continue;

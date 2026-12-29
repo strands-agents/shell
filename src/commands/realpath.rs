@@ -81,10 +81,7 @@ async fn cmd_realpath(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Err(e) => {
                 status = 1;
                 if !quiet {
-                    if errors.is_none() {
-                        errors = Some(io::stderr()?);
-                    }
-                    let ew = errors.as_mut().expect("stderr was just taken");
+                    let ew = io::stderr_once(&mut errors)?;
                     wprintln!(ew, "realpath: {}: {}", quote(path), e)?;
                 }
                 continue;

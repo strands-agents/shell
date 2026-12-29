@@ -171,10 +171,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 && prev > cur
             {
                 input.warned = true;
-                let ew = match &mut stderr {
-                    Some(ew) => ew,
-                    None => stderr.insert(io::stderr()?),
-                };
+                let ew = io::stderr_once(&mut stderr)?;
                 wprintln!(ew, "comm: file {} is not in sorted order", i + 1)?;
                 if check == CheckOrder::Enabled {
                     return Ok(1);
