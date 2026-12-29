@@ -1,0 +1,11 @@
+status: 0
+stderr: empty
+--- stdout
+* *.txt a?b [ab]
+* *.txt a?b [ab]
+*.txt
+o* o?e.txt
+* o* one.txt a*
+*.txt
+o* o?e.txt
+$x

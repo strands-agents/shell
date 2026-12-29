@@ -750,9 +750,15 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
     let is_ifs = |ch: char| ifs.contains(ch);
     let is_ifs_ws = |ch: char| ifs_ws.contains(&ch);
     let is_splittable_at = |ci: usize| splittable[char_byte_offsets[ci]];
+    // Text from an unquoted expansion also globs (e.g., $PAT where PAT="*.txt").
+    let is_glob_at = |ci: usize| {
+        matches!(chars[ci], '*' | '?' | '[')
+            && (globbable[char_byte_offsets[ci]] || is_splittable_at(ci))
+    };
 
-    let mut fields: Vec<String> = Vec::new();
+    let mut fields: Vec<(String, bool)> = Vec::new();
     let mut current = String::new();
+    let mut current_glob = false;
     let mut i = 0;
 
     while i < chars.len() && is_splittable_at(i) && is_ifs_ws(chars[i]) {
@@ -761,7 +767,10 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
 
     while i < chars.len() {
         if is_splittable_at(i) && is_ifs(chars[i]) {
-            fields.push(std::mem::take(&mut current));
+            fields.push((
+                std::mem::take(&mut current),
+                std::mem::take(&mut current_glob),
+            ));
             while i < chars.len() && is_splittable_at(i) && is_ifs_ws(chars[i]) {
                 i += 1;
             }
@@ -773,28 +782,20 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
             }
         } else {
             current.push(chars[i]);
+            current_glob |= is_glob_at(i);
             i += 1;
         }
     }
 
     if !current.is_empty() || fields.is_empty() {
-        fields.push(current);
+        fields.push((current, current_glob));
     }
 
-    if fields.len() == 1 && fields[0].is_empty() && !has_nonsplit {
+    if fields.len() == 1 && fields[0].0.is_empty() && !has_nonsplit {
         return vec![];
     }
 
-    // After IFS split, each resulting field inherits globbability.
-    // Fields from splittable expansions also get globbed (e.g., $PAT where PAT="*.txt").
-    let do_glob = has_glob || splittable.iter().any(|&s| s);
     fields
-        .into_iter()
-        .map(|f| {
-            let fg = do_glob && (f.contains('*') || f.contains('?') || f.contains('['));
-            (f, fg)
-        })
-        .collect()
 }
 
 /// Expand glob metacharacters in a field using the Kernel abstraction.

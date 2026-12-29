@@ -1,0 +1,18 @@
+status: 0
+stderr: empty
+--- stdout
+one.txt two.txt one.txt
+*.txt *.txt o?e.txt [ab]
+one.txt two.txt *.txt
+one.txt two.txt
+<a\b><a b><$x><"q"><'q'><a><;><(><]><#>
+onetwo
+$x
+a b
+next
+\* $x \
+backslash
+glob
+quoted
+d/a.txt
+one.txt two.txt b*
