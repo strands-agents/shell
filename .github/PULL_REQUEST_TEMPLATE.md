@@ -1,6 +1,7 @@
 ## Human Overview
 
 <!-- If an AI agent drafted this PR, a human must give a short overview here in their own words (50 words).
+Unlike the Human readable summary below, an agent must not write this section, except for the fallback below.
 
 Fallback when the human has not written one: the agent MAY add a "### Human Intent" sub-section that summarizes
 the human's intent from only the prompts behind the changes in this PR, starting with the line "_Summarized by an
