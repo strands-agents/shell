@@ -7,3 +7,5 @@ stderr: empty
 o* o?e.txt
 * o* one.txt a*
 *.txt
+o* o?e.txt
+$x
