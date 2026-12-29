@@ -104,7 +104,7 @@ fn deadline() -> Option<std::time::Instant> {
     deadline
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub(super) fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
         format!("{dir}{name}")
     } else {

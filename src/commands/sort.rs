@@ -19,46 +19,27 @@ async fn read_lines(
     files: &[String],
 ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
     let mut lines = Vec::new();
-    let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if files.is_empty() {
-        Box::new(io::stdin()?)
-    } else {
-        let fd = io::open(os, &files[0], OpenFlags::read()).await?;
-        Box::new(io::take_reader(fd)?)
-    };
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        let l = if line.ends_with('\n') {
-            &line[..line.len() - 1]
-        } else {
-            &line[..]
-        };
-        lines.push(l.to_string());
+    if files.is_empty() {
+        append_lines(io::stdin()?, &mut lines).await?;
     }
-    // Handle remaining files
-    for path in files.iter().skip(1) {
+    for path in files {
         let fd = io::open(os, path, OpenFlags::read()).await?;
-        let mut reader = BufReader::new(io::take_reader(fd)?);
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).await? == 0 {
-                break;
-            }
-            let l = if line.ends_with('\n') {
-                &line[..line.len() - 1]
-            } else {
-                &line[..]
-            };
-            lines.push(l.to_string());
-        }
+        append_lines(io::take_reader(fd)?, &mut lines).await?;
     }
     Ok(lines)
 }
 
+async fn append_lines(reader: crate::os::FdReader, lines: &mut Vec<String>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    while reader.read_line(&mut line).await? != 0 {
+        lines.push(line.strip_suffix('\n').unwrap_or(&line).to_string());
+        line.clear();
+    }
+    Ok(())
+}
+
+#[derive(Default)]
 struct KeySpec {
     start_field: usize,
     end_field: Option<usize>,
@@ -70,40 +51,16 @@ struct KeySpec {
 }
 
 fn parse_key_spec(s: &str) -> Result<KeySpec, Box<dyn std::error::Error + Send + Sync>> {
-    let mut ks = KeySpec {
-        start_field: 0,
-        end_field: None,
-        numeric: false,
-        human: false,
-        reverse: false,
-        fold_case: false,
-        ignore_blanks: false,
-    };
-    let parts: Vec<&str> = s.splitn(2, ',').collect();
-    // Parse start field (strip trailing flags)
-    let start = parts[0].trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    ks.start_field = start.parse::<usize>()?;
-    // Parse end field and flags from second part
-    if parts.len() > 1 {
-        let end_str = parts[1].trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        if !end_str.is_empty() {
-            ks.end_field = Some(end_str.parse::<usize>()?);
-        }
-        let flags = &parts[1][end_str.len()..];
-        for c in flags.chars() {
-            match c {
-                'n' => ks.numeric = true,
-                'h' => ks.human = true,
-                'r' => ks.reverse = true,
-                'f' => ks.fold_case = true,
-                'b' => ks.ignore_blanks = true,
-                _ => {}
-            }
-        }
+    let mut ks = KeySpec::default();
+    let (start, end) = s.split_once(',').unwrap_or((s, ""));
+    let start_field = start.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    ks.start_field = start_field.parse::<usize>()?;
+    let end_field = end.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if !end_field.is_empty() {
+        ks.end_field = Some(end_field.parse::<usize>()?);
     }
-    // Also check flags on start part
-    let start_flags = &parts[0][start.len()..];
-    for c in start_flags.chars() {
+    let flags = [&start[start_field.len()..], &end[end_field.len()..]].concat();
+    for c in flags.chars() {
         match c {
             'n' => ks.numeric = true,
             'h' => ks.human = true,
@@ -191,7 +148,7 @@ async fn cmd_sort(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut fold_case = false;
     let mut ignore_blanks = false;
     let mut stable = false;
-    let mut key_spec: Option<KeySpec> = None;
+    let mut key = KeySpec::default();
     let mut sep: Option<char> = None;
     let mut files = Vec::new();
     while let Some(arg) = parser.next()? {
@@ -205,7 +162,7 @@ async fn cmd_sort(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('s') => stable = true,
             Short('k') => {
                 let v = parser.value()?.string()?;
-                key_spec = Some(parse_key_spec(&v)?);
+                key = parse_key_spec(&v)?;
             }
             Short('t') => {
                 let v = parser.value()?.string()?;
@@ -221,17 +178,13 @@ async fn cmd_sort(os: &dyn Kernel, args: &[String]) -> CommandResult {
         }
     }
 
-    let field = key_spec.as_ref().map_or(0, |k| k.start_field);
+    let field = key.start_field;
     // Key-level flags override global flags
-    let eff_numeric = key_spec.as_ref().map_or(numeric, |k| k.numeric || numeric);
-    let eff_human = key_spec.as_ref().map_or(human, |k| k.human || human);
-    let eff_reverse = key_spec.as_ref().map_or(reverse, |k| k.reverse || reverse);
-    let eff_fold = key_spec
-        .as_ref()
-        .map_or(fold_case, |k| k.fold_case || fold_case);
-    let eff_blanks = key_spec
-        .as_ref()
-        .map_or(ignore_blanks, |k| k.ignore_blanks || ignore_blanks);
+    let eff_numeric = key.numeric || numeric;
+    let eff_human = key.human || human;
+    let eff_reverse = key.reverse || reverse;
+    let eff_fold = key.fold_case || fold_case;
+    let eff_blanks = key.ignore_blanks || ignore_blanks;
 
     let mut lines = read_lines(os, &files).await?;
 

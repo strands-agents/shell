@@ -50,6 +50,27 @@ enum Op {
     WriteFile(String), // w FILE
 }
 
+/// Reads a pattern up to `delim`, which a backslash makes literal, and skips `delim`.
+fn read_pattern(chars: &[char], pos: &mut usize, delim: char) -> String {
+    let mut pat = String::new();
+    while *pos < chars.len() && chars[*pos] != delim {
+        if chars[*pos] == '\\' && *pos + 1 < chars.len() {
+            *pos += 1;
+            if chars[*pos] != delim {
+                pat.push('\\');
+            }
+            pat.push(chars[*pos]);
+        } else {
+            pat.push(chars[*pos]);
+        }
+        *pos += 1;
+    }
+    if *pos < chars.len() {
+        *pos += 1;
+    } // skip delim
+    pat
+}
+
 fn parse_addr(s: &str, pos: &mut usize, extended: bool) -> Option<Addr> {
     let chars: Vec<char> = s.chars().collect();
     if *pos >= chars.len() {
@@ -69,22 +90,7 @@ fn parse_addr(s: &str, pos: &mut usize, extended: bool) -> Option<Addr> {
     }
     if chars[*pos] == '/' {
         *pos += 1;
-        let mut pat = String::new();
-        while *pos < chars.len() && chars[*pos] != '/' {
-            if chars[*pos] == '\\' && *pos + 1 < chars.len() {
-                *pos += 1;
-                if chars[*pos] != '/' {
-                    pat.push('\\');
-                }
-                pat.push(chars[*pos]);
-            } else {
-                pat.push(chars[*pos]);
-            }
-            *pos += 1;
-        }
-        if *pos < chars.len() {
-            *pos += 1;
-        } // skip closing /
+        let pat = read_pattern(&chars, pos, '/');
         let pat = if extended { pat } else { bre_to_ere(&pat) };
         return Some(Addr::Regex(pat, false));
     }
@@ -99,22 +105,7 @@ fn parse_sub(s: &str, pos: &mut usize, extended: bool) -> Option<Op> {
     let delim = chars[*pos];
     *pos += 1;
     // Read pattern
-    let mut pattern = String::new();
-    while *pos < chars.len() && chars[*pos] != delim {
-        if chars[*pos] == '\\' && *pos + 1 < chars.len() {
-            *pos += 1;
-            if chars[*pos] != delim {
-                pattern.push('\\');
-            }
-            pattern.push(chars[*pos]);
-        } else {
-            pattern.push(chars[*pos]);
-        }
-        *pos += 1;
-    }
-    if *pos < chars.len() {
-        *pos += 1;
-    } // skip delim
+    let pattern = read_pattern(&chars, pos, delim);
     // Read replacement
     let mut replacement = String::new();
     while *pos < chars.len() && chars[*pos] != delim {
@@ -390,23 +381,15 @@ fn apply_sub(
     icase: bool,
 ) -> Option<String> {
     let flags = if icase { "(?i)" } else { "" };
-    let re = match regex::Regex::new(&format!("{flags}{pattern}")) {
-        Ok(r) => r,
-        Err(_) => return None,
-    };
+    let re = regex::Regex::new(&format!("{flags}{pattern}")).ok()?;
     if !re.is_match(line) {
         return None;
     }
     // Process replacement: handle \1-\9 and & (whole match)
-    let result = if global {
-        re.replace_all(line, |caps: &regex::Captures| {
-            expand_replacement(replacement, caps)
-        })
-    } else {
-        re.replace(line, |caps: &regex::Captures| {
-            expand_replacement(replacement, caps)
-        })
-    };
+    let limit = if global { 0 } else { 1 };
+    let result = re.replacen(line, limit, |caps: &regex::Captures| {
+        expand_replacement(replacement, caps)
+    });
     Some(result.into_owned())
 }
 
@@ -432,10 +415,6 @@ fn expand_replacement(replacement: &str, caps: &regex::Captures) -> String {
                 }
                 't' => {
                     out.push('\t');
-                    i += 2;
-                }
-                '\\' => {
-                    out.push('\\');
                     i += 2;
                 }
                 _ => {

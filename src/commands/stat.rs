@@ -453,6 +453,18 @@ fn number(chars: &mut Peekable<Chars>, directive: &mut String) -> usize {
     n
 }
 
+/// Append up to `max` digits at the front of `chars` to the number `n`.
+fn read_digits(chars: &mut Peekable<Chars>, mut n: u32, radix: u32, max: usize) -> u32 {
+    for _ in 0..max {
+        let Some(d) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+            break;
+        };
+        n = n * radix + d;
+        chars.next();
+    }
+    n
+}
+
 /// Interpret the backslash sequence after a `\`, like GNU `stat --printf`.
 /// An unknown escape prints the character after the backslash.
 fn escape(chars: &mut Peekable<Chars>, out: &mut Vec<u8>, warnings: &mut Vec<String>) {
@@ -470,31 +482,9 @@ fn escape(chars: &mut Peekable<Chars>, out: &mut Vec<u8>, warnings: &mut Vec<Str
         'r' => b'\r',
         't' => b'\t',
         'v' => 0x0b,
-        '0'..='7' => {
-            let mut n = c.to_digit(8).unwrap();
-            for _ in 0..2 {
-                match chars.peek().and_then(|c| c.to_digit(8)) {
-                    Some(d) => {
-                        n = n * 8 + d;
-                        chars.next();
-                    }
-                    None => break,
-                }
-            }
-            n as u8
-        }
+        '0'..='7' => read_digits(chars, c.to_digit(8).unwrap(), 8, 2) as u8,
         'x' if chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) => {
-            let mut n = 0;
-            for _ in 0..2 {
-                match chars.peek().and_then(|c| c.to_digit(16)) {
-                    Some(d) => {
-                        n = n * 16 + d;
-                        chars.next();
-                    }
-                    None => break,
-                }
-            }
-            n as u8
+            read_digits(chars, 0, 16, 2) as u8
         }
         other => {
             if !"\\\"'".contains(other) {

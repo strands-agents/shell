@@ -150,7 +150,7 @@ fn parse_format(fmt: &str) -> Result<Format, String> {
 }
 
 /// Whether the shell's execution deadline has passed.
-fn past_deadline() -> bool {
+pub(super) fn past_deadline() -> bool {
     io::with_process(|p| p.deadline).is_some_and(|deadline| Instant::now() >= deadline)
 }
 
@@ -277,7 +277,7 @@ async fn cmd_seq(_os: &dyn Kernel, args: &[String]) -> CommandResult {
 }
 
 /// Writes `text`, returning false when the reader has gone away.
-async fn write_chunk(w: &mut crate::os::FdWriter, text: &str) -> std::io::Result<bool> {
+pub(super) async fn write_chunk(w: &mut crate::os::FdWriter, text: &str) -> std::io::Result<bool> {
     match w.write_all(text.as_bytes()).await {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),

@@ -16,7 +16,7 @@ Options:
       --nocheck-order       do not check that the input is correctly sorted
       --output-delimiter=STR  separate columns with STR";
 
-type Reader = BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>;
+type Reader = BufReader<crate::os::FdReader>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum CheckOrder {
@@ -115,12 +115,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
     }
     let mut inputs = Vec::with_capacity(2);
     for path in &files {
-        let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if path == "-" {
-            Box::new(io::stdin()?)
-        } else {
-            let fd = io::open(os, path, OpenFlags::read()).await?;
-            Box::new(io::take_reader(fd)?)
-        };
+        let reader = io::open_or_stdin(os, Some(path).filter(|p| *p != "-")).await?;
         inputs.push(Input::new(BufReader::new(reader)).await?);
     }
 
