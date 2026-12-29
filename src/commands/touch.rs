@@ -53,11 +53,7 @@ async fn cmd_touch(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('r') | Long("reference") => {
                 sources.push(Source::Reference(parser.value()?.string()?));
             }
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

@@ -274,11 +274,7 @@ async fn cmd_curl(os: &dyn Kernel, args: &[String]) -> CommandResult {
             }
             // This `curl` never expands `{}` or `[]` in a URL, so globbing is always off.
             Short('g') | Long("globoff") => {}
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => url = Some(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

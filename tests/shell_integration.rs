@@ -4425,6 +4425,13 @@ expect!(whoami_follows_user, "USER=agent whoami", "agent");
 expect!(whoami_unset_user, "unset USER; whoami", "lash");
 expect!(whoami_empty_user, "USER= whoami", "lash");
 expect!(whoami_help, "whoami --help | head -1", "Usage: whoami");
+expect_output!(
+    help_ends_with_a_newline_and_succeeds,
+    "whoami --help",
+    "Usage: whoami\nPrint the user name of the shell's user.\n",
+    "",
+    0
+);
 shell_test!(
     whoami_extra_operand,
     "whoami x",

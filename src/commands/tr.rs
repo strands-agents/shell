@@ -79,11 +79,7 @@ async fn cmd_tr(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('d') => delete = true,
             Short('s') => squeeze = true,
             Short('c') | Short('C') => complement = true,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => sets.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

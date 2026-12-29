@@ -479,11 +479,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 scripts.push(v.to_string_lossy().into_owned());
             }
             Value(v) => files.push(v.to_string_lossy().into_owned()),
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{HELP}")?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             _ => {}
         }
     }

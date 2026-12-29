@@ -127,11 +127,7 @@ async fn cmd_nl(os: &dyn Kernel, args: &[String]) -> CommandResult {
                     .filter(|w| (1..=usize::from(u16::MAX)).contains(w))
                     .ok_or_else(|| format!("invalid line number field width: '{value}'"))?;
             }
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

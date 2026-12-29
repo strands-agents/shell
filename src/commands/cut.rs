@@ -48,11 +48,7 @@ async fn cmd_cut(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('f') => field_spec = parser.value()?.string()?,
             Short('c') => char_spec = parser.value()?.string()?,
             Short('s') => suppress = true,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

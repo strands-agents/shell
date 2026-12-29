@@ -167,11 +167,7 @@ async fn cmd_seq(_os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('s') | Long("separator") => separator = parser.value()?.string()?,
             Short('f') | Long("format") => format = Some(parser.value()?.string()?),
             Short('w') | Long("equal-width") => equal_width = true,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => operands.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

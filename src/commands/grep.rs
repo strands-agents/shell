@@ -665,11 +665,7 @@ async fn grep_reader<R: tokio::io::AsyncRead + Unpin + Send>(
 async fn cmd_grep(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut opts = match parse_args(args) {
         Ok(Some(o)) => o,
-        Ok(None) => {
-            let mut w = io::stdout()?;
-            wprintln!(w, "{}", HELP)?;
-            return Ok(0);
-        }
+        Ok(None) => return super::print_help(HELP).await,
         Err(e) => return Err(e),
     };
     let re = if opts.perl {

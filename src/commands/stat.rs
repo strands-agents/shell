@@ -72,11 +72,7 @@ async fn cmd_stat(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 escapes = true;
             }
             Short('t') | Long("terse") => terse = true,
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

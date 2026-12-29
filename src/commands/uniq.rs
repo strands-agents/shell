@@ -51,11 +51,7 @@ async fn cmd_uniq(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('i') => ignore_case = true,
             Short('f') => skip_fields = parser.value()?.parse()?,
             Short('s') => skip_chars = parser.value()?.parse()?,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

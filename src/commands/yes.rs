@@ -16,11 +16,7 @@ async fn cmd_yes(_os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut words = Vec::new();
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => words.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

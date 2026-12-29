@@ -80,11 +80,7 @@ async fn cmd_tree(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 }
             },
             Long("noreport") => report = false,
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => dirs.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

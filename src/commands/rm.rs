@@ -80,11 +80,7 @@ async fn cmd_rm(os: &dyn Kernel, args: &[String]) -> CommandResult {
         match arg {
             Short('f') => force = true,
             Short('r') | Short('R') => recursive = true,
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

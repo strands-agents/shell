@@ -39,11 +39,7 @@ async fn cmd_base64(os: &dyn Kernel, args: &[String]) -> CommandResult {
                     .parse()
                     .map_err(|_| format!("invalid wrap size: '{val}'"))?;
             }
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) if file.is_none() => file = Some(val.string()?),
             Value(val) => return Err(format!("extra operand '{}'", val.string()?).into()),
             _ => return Err(arg.unexpected().into()),
