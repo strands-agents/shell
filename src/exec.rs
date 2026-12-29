@@ -314,7 +314,12 @@ async fn run_script(os: Arc<dyn Kernel>, proc: &mut Process, args: &[String]) ->
         os::read_to_string_limited(&mut { reader }, proc.max_output).await
     };
     match content.await {
-        Ok(content) => run_sourced(os, proc, &content, &script, script.clone(), args).await,
+        Ok(content) => {
+            if file.is_some() {
+                proc.set_plain_env("BASH_SOURCE", &script);
+            }
+            run_sourced(os, proc, &content, &script, script.clone(), args).await
+        }
         Err(e) => {
             proc.err_msg(&format!("strands-shell: {script}: {e}"));
             126
@@ -3471,6 +3476,8 @@ async fn run_special(
             } else {
                 None
             };
+            let caller = proc.get_env("BASH_SOURCE").map(str::to_string);
+            proc.set_plain_env("BASH_SOURCE", &args[0]);
             proc.depth += 1;
             let (exit, should_exit) = Box::pin(execute_source_file(
                 os.clone(),
@@ -3480,6 +3487,10 @@ async fn run_special(
             ))
             .await;
             proc.depth -= 1;
+            match caller {
+                Some(caller) => proc.set_plain_env("BASH_SOURCE", &caller),
+                None => proc.unset_env("BASH_SOURCE"),
+            };
             if let Some(saved) = saved_args {
                 proc.args = saved;
             }

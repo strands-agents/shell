@@ -1,0 +1,17 @@
+status: 0
+stderr: empty
+--- stdout
+in app, from app/run.sh
+lib names.sh
+main a
+string []
+stdin []
+in app, from ./app/run.sh
+lib names.sh
+main b
+string []
+stdin []
+in app, from app/run.sh
+lib names.sh
+string []
+stdin []

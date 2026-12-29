@@ -11966,6 +11966,10 @@ fn bash_runs_a_script_as_sh_does() {
                 "bash\nn a\n",
             ),
             ("command -v bash && which bash", "bash\nbash\n"),
+            (
+                "echo 'echo $BASH_SOURCE' > /tmp/s; . /tmp/s; echo \"[$BASH_SOURCE]\"",
+                "/tmp/s\n[]\n",
+            ),
         ])
         .await;
     }));
