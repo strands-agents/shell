@@ -1,7 +1,6 @@
 use crate::builtins::glob_match;
 use crate::os::FdWriter;
 use crate::prelude::*;
-use std::future::Future;
 use std::pin::Pin;
 
 const HELP: &str = "Usage: tree [OPTION]... [DIRECTORY]...

@@ -17,7 +17,6 @@ async fn random_suffix(os: &dyn Kernel, len: usize) -> String {
     if let Ok(fd) = os.open(&mut proc, "/dev/urandom", OpenFlags::read()).await
         && let Ok(mut reader) = proc.take_reader(fd)
     {
-        use tokio::io::AsyncReadExt;
         let _ = reader.read_exact(&mut buf).await;
     }
     buf.iter()

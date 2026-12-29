@@ -1,7 +1,6 @@
 use super::ls::human_size;
 use crate::os::FdWriter;
 use crate::prelude::*;
-use std::future::Future;
 use std::pin::Pin;
 
 const HELP: &str = "Usage: du [OPTION]... [FILE]...

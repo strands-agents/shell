@@ -53,7 +53,6 @@ mod wc;
 mod whoami;
 mod yes;
 
-use std::future::Future;
 use std::pin::Pin;
 
 use crate::os::Kernel;
