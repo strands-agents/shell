@@ -638,11 +638,6 @@ fn collect_var(
                 let word = collect_brace_word(chars)?;
                 Ok(Some(WordPart::VarOp(name, op, word, false)))
             }
-            // `${10}`: only one digit is read as the name, so keep the old behaviour here.
-            Some(ch) if ch.is_ascii_digit() && name.bytes().all(|b| b.is_ascii_digit()) => {
-                while chars.next().is_some_and(|ch| ch != '}') {}
-                Ok(Some(WordPart::Var(name)))
-            }
             _ => {
                 let mut rest = String::new();
                 for ch in chars.by_ref() {
@@ -744,7 +739,6 @@ fn collect_brace_word_until(
 ) -> Result<(Vec<WordPart>, bool), String> {
     let mut parts = Vec::new();
     let mut lit = String::new();
-    let mut depth = 1; // we're inside one ${
     let mut slash = false;
     while let Some(&ch) = chars.peek() {
         if at_slash && ch == '/' {
@@ -752,13 +746,8 @@ fn collect_brace_word_until(
             slash = true;
             break;
         } else if ch == '}' {
-            depth -= 1;
-            if depth == 0 {
-                chars.next();
-                break;
-            }
-            lit.push(ch);
             chars.next();
+            break;
         } else if ch == '$' {
             chars.next();
             match collect_dollar(chars)? {
@@ -766,9 +755,6 @@ fn collect_brace_word_until(
                     if !lit.is_empty() {
                         parts.push(WordPart::Literal(std::mem::take(&mut lit)));
                     }
-                    if matches!(&part, WordPart::VarOp(..)) {
-                        depth += 0;
-                    } // nested ${ already consumed }
                     parts.push(part);
                 }
                 None => lit.push('$'),
@@ -1431,7 +1417,6 @@ fn is_stop(tok: &Token, stop: &[&str], at_command_start: bool) -> bool {
 fn collect_compound_pipe(
     tokens: &[Token],
     i: &mut usize,
-    _pipeline_tokens: &mut Vec<&Token>,
     item: Item,
     negated: bool,
 ) -> Result<Item, String> {
@@ -1604,8 +1589,7 @@ fn parse_command_line<'a>(
                 let rest = expect_word(rest, "}")?;
                 i = tokens.len() - rest.len();
                 let item = Item::Group(group);
-                let item =
-                    collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
+                let item = collect_compound_pipe(tokens, &mut i, item, negated)?;
                 negated = false;
                 result.push((item, None));
                 continue;
@@ -1650,8 +1634,7 @@ fn parse_command_line<'a>(
                 }
                 i = tokens.len() - rest.len();
                 let item = Item::Subshell(group);
-                let item =
-                    collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
+                let item = collect_compound_pipe(tokens, &mut i, item, negated)?;
                 negated = false;
                 result.push((item, None));
                 continue;
@@ -1659,8 +1642,7 @@ fn parse_command_line<'a>(
             Token::Word(w) if w == "[[" && at_start => {
                 let (item, rest) = parse_conditional(&tokens[i + 1..])?;
                 i = tokens.len() - rest.len();
-                let item =
-                    collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
+                let item = collect_compound_pipe(tokens, &mut i, item, negated)?;
                 negated = false;
                 result.push((item, None));
                 continue;
@@ -1668,8 +1650,7 @@ fn parse_command_line<'a>(
             Token::Word(w) if w == "if" && at_start => {
                 let (item, rest) = parse_if(&tokens[i + 1..])?;
                 i = tokens.len() - rest.len();
-                let item =
-                    collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
+                let item = collect_compound_pipe(tokens, &mut i, item, negated)?;
                 negated = false;
                 result.push((item, None));
                 continue;
@@ -1678,8 +1659,7 @@ fn parse_command_line<'a>(
                 let is_until = w == "until";
                 let (item, rest) = parse_while_until(&tokens[i + 1..], is_until)?;
                 i = tokens.len() - rest.len();
-                let item =
-                    collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
+                let item = collect_compound_pipe(tokens, &mut i, item, negated)?;
                 negated = false;
                 result.push((item, None));
                 continue;
@@ -1687,8 +1667,7 @@ fn parse_command_line<'a>(
             Token::Word(w) if w == "for" && at_start => {
                 let (item, rest) = parse_for(&tokens[i + 1..])?;
                 i = tokens.len() - rest.len();
-                let item =
-                    collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
+                let item = collect_compound_pipe(tokens, &mut i, item, negated)?;
                 negated = false;
                 result.push((item, None));
                 continue;
@@ -1696,8 +1675,7 @@ fn parse_command_line<'a>(
             Token::Word(w) if w == "case" && at_start => {
                 let (item, rest) = parse_case(&tokens[i + 1..])?;
                 i = tokens.len() - rest.len();
-                let item =
-                    collect_compound_pipe(tokens, &mut i, &mut pipeline_tokens, item, negated)?;
+                let item = collect_compound_pipe(tokens, &mut i, item, negated)?;
                 negated = false;
                 result.push((item, None));
                 continue;
@@ -1794,8 +1772,7 @@ fn parse_pipeline_into_compound<'a>(
     pipeline_tokens.clear();
     let (compound, rest) = parse_compound(&tokens[*i..])?;
     *i = tokens.len() - rest.len();
-    let (compound, tail) = match collect_compound_pipe(tokens, i, pipeline_tokens, compound, false)?
-    {
+    let (compound, tail) = match collect_compound_pipe(tokens, i, compound, false)? {
         Item::CompoundPipeline { compound, tail, .. } => (*compound, tail),
         compound => (compound, Vec::new()),
     };
@@ -1854,7 +1831,7 @@ fn pipe_compound_into_compound<'a>(
     } else {
         let (next, rest) = parse_compound(&tokens[*i..])?;
         *i = tokens.len() - rest.len();
-        collect_compound_pipe(tokens, i, &mut tail_tokens, next, false)?
+        collect_compound_pipe(tokens, i, next, false)?
     };
     let call = Command {
         env: Vec::new(),

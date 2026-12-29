@@ -94,7 +94,6 @@ impl Worker {
                     return;
                 }
             };
-            let _ = &runtime; // ensure runtime stays alive for jobs below
             while let Ok(job) = rx.recv() {
                 job(&mut shell, &runtime);
             }

@@ -240,9 +240,6 @@ fn parse_unary(args: &[String], pos: &mut usize) -> Result<Expr, String> {
 }
 
 fn parse_primary(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    if *pos >= args.len() {
-        return Ok(Expr::True);
-    }
     let tok = &args[*pos];
     match tok.as_str() {
         "-name" => {

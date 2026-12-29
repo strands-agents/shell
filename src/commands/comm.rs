@@ -186,11 +186,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
             }
         }
     }
-    if inputs.iter().any(|input| input.warned) {
-        let ew = match &mut stderr {
-            Some(ew) => ew,
-            None => stderr.insert(io::stderr()?),
-        };
+    if let Some(ew) = &mut stderr {
         wprintln!(ew, "comm: input is not in sorted order")?;
         return Ok(1);
     }

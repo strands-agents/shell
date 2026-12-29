@@ -54,7 +54,6 @@ Options:
 #[command("date")]
 async fn cmd_date(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut parser = lexopt::Parser::from_args(args);
-    let mut _utc = false;
     let mut format = String::new();
     let mut date = None;
 
@@ -66,7 +65,7 @@ async fn cmd_date(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 return Ok(0);
             }
             Short('d') | Long("date") => date = Some(parser.value()?.string()?),
-            Short('u') => _utc = true,
+            Short('u') => {}
             Value(val) => {
                 let s = val.string()?;
                 if let Some(fmt) = s.strip_prefix('+') {
