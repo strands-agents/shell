@@ -232,10 +232,6 @@ impl Kernel for MemKernel {
         false
     }
 
-    async fn glob(&self, _proc: &Process, _pattern: &str) -> Vec<String> {
-        Vec::new()
-    }
-
     fn isatty(&self, _fd: i32) -> bool {
         false
     }
@@ -408,11 +404,6 @@ impl Kernel for CountingKernel {
         self.inner.is_executable(proc, path).await
     }
 
-    #[allow(deprecated)]
-    async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
-        self.inner.glob(proc, pattern).await
-    }
-
     fn isatty(&self, fd: i32) -> bool {
         self.inner.isatty(fd)
     }
@@ -502,11 +493,6 @@ impl Kernel for CredentialKernel {
 
     async fn is_executable(&self, proc: &Process, path: &str) -> bool {
         self.inner.is_executable(proc, path).await
-    }
-
-    #[allow(deprecated)]
-    async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
-        self.inner.glob(proc, pattern).await
     }
 
     fn isatty(&self, fd: i32) -> bool {
@@ -775,6 +761,15 @@ fn mkdir_p_looks_up_each_ancestor_once() {
         assert_eq!(kernel.lookups_of(path), 1, "{kind} {path}");
     }
     assert_eq!(kernel.lookups_of("/work"), 2, "existing /work");
+}
+
+/// `MemKernel` has no `glob`: a kernel gets wildcards from `list_dir` alone.
+#[test]
+fn wildcards_expand_on_a_kernel_without_glob() {
+    let mut shell = shell_over(&MemKernel::new());
+    let out = block_on(shell.run("echo *.txt /work/n*"));
+    assert_eq!(out.stdout, "notes.txt /work/notes.txt\n");
+    assert_eq!(out.stderr, "");
 }
 
 /// Run `command` over a tree with files the kernel refuses to look up and a folder it refuses
