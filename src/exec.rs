@@ -11,7 +11,8 @@ use crate::command_fallback;
 use crate::commands;
 use crate::io::{CURRENT_KERNEL, CURRENT_PROCESS};
 use crate::os::{
-    self, CommandRequest, FdReader, Kernel, OpenFlags, Process, STDERR, STDIN, STDOUT, TakenFd,
+    self, CommandRequest, DirEntry, FdReader, Kernel, OpenFlags, Process, STDERR, STDIN, STDOUT,
+    TakenFd,
 };
 use crate::parser::{self, CondTerm, Connector, Item, Redirect, Word, WordPart};
 
@@ -555,11 +556,10 @@ async fn expand_word_split(os: Arc<dyn Kernel>, proc: &mut Process, word: &Word)
     let mut result = Vec::new();
     for seg in segments {
         let fields = ifs_split(seg, &ifs);
-        for (f, do_glob) in fields {
-            if do_glob {
-                glob_expand(os.as_ref(), proc, &f, &mut result).await;
-            } else {
-                result.push(f);
+        for (f, pattern) in fields {
+            match pattern {
+                Some(pattern) => glob_expand(os.as_ref(), proc, f, &pattern, &mut result).await,
+                None => result.push(f),
             }
         }
     }
@@ -707,8 +707,9 @@ fn refuse_array(proc: &mut Process) {
     proc.nounset_error = true;
 }
 
-/// Perform IFS field splitting on a single segment.
-fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
+/// Perform IFS field splitting on a single segment. A field that holds an unquoted wildcard comes
+/// with its pattern, where a backslash marks each quoted special character.
+fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, Option<String>)> {
     let Segment {
         buf,
         splittable,
@@ -716,26 +717,12 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
         has_nonsplit,
     } = seg;
 
-    // Check if any glob metachar is in a globbable position
-    let has_glob = buf
-        .bytes()
-        .zip(globbable.iter())
-        .any(|(b, &g)| g && (b == b'*' || b == b'?' || b == b'['));
-
     if buf.is_empty() {
         return if has_nonsplit {
-            vec![(buf, false)]
+            vec![(buf, None)]
         } else {
             vec![]
         };
-    }
-
-    if !splittable.iter().any(|&s| s) {
-        return vec![(buf, has_glob)];
-    }
-
-    if ifs.is_empty() {
-        return vec![(buf, has_glob)];
     }
 
     let ifs_ws: Vec<char> = ifs.chars().filter(|c| " \t\n".contains(*c)).collect();
@@ -751,14 +738,11 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
     let is_ifs_ws = |ch: char| ifs_ws.contains(&ch);
     let is_splittable_at = |ci: usize| splittable[char_byte_offsets[ci]];
     // Text from an unquoted expansion also globs (e.g., $PAT where PAT="*.txt").
-    let is_glob_at = |ci: usize| {
-        matches!(chars[ci], '*' | '?' | '[')
-            && (globbable[char_byte_offsets[ci]] || is_splittable_at(ci))
-    };
+    let is_unquoted_at = |ci: usize| globbable[char_byte_offsets[ci]] || is_splittable_at(ci);
 
-    let mut fields: Vec<(String, bool)> = Vec::new();
+    let mut fields: Vec<(String, Option<String>)> = Vec::new();
     let mut current = String::new();
-    let mut current_glob = false;
+    let mut pattern = String::new();
     let mut i = 0;
 
     while i < chars.len() && is_splittable_at(i) && is_ifs_ws(chars[i]) {
@@ -767,9 +751,10 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
 
     while i < chars.len() {
         if is_splittable_at(i) && is_ifs(chars[i]) {
+            let pattern = std::mem::take(&mut pattern);
             fields.push((
                 std::mem::take(&mut current),
-                std::mem::take(&mut current_glob),
+                first_wildcard(&pattern).map(|_| pattern),
             ));
             while i < chars.len() && is_splittable_at(i) && is_ifs_ws(chars[i]) {
                 i += 1;
@@ -782,13 +767,16 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
             }
         } else {
             current.push(chars[i]);
-            current_glob |= is_glob_at(i);
+            if chars[i] == '\\' || (!is_unquoted_at(i) && "*?[]!^-".contains(chars[i])) {
+                pattern.push('\\');
+            }
+            pattern.push(chars[i]);
             i += 1;
         }
     }
 
     if !current.is_empty() || fields.is_empty() {
-        fields.push((current, current_glob));
+        fields.push((current, first_wildcard(&pattern).map(|_| pattern)));
     }
 
     if fields.len() == 1 && fields[0].0.is_empty() && !has_nonsplit {
@@ -798,15 +786,120 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
     fields
 }
 
-/// Expand glob metacharacters in a field using the Kernel abstraction.
-/// If matches are found, add them sorted; otherwise add the original field unchanged.
-async fn glob_expand(os: &dyn Kernel, proc: &Process, field: &str, result: &mut Vec<String>) {
-    let matches = os.glob(proc, field).await;
-    if matches.is_empty() {
-        result.push(field.to_string());
-    } else {
-        result.extend(matches);
+/// Byte index of the first unquoted wildcard in `pattern`. A `[` with no `]` after it is plain text.
+fn first_wildcard(pattern: &str) -> Option<usize> {
+    let mut chars = pattern.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '*' | '?' => return Some(i),
+            '[' if pattern[i..].contains(']') => return Some(i),
+            _ => {}
+        }
     }
+    None
+}
+
+/// Drop the backslashes that mark quoted characters in a pattern.
+fn unescape_pattern(pattern: &str) -> String {
+    let mut text = String::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        text.extend(if ch == '\\' { chars.next() } else { Some(ch) });
+    }
+    text
+}
+
+/// Add the paths that match `pattern`, sorted, or `field` unchanged when there are none.
+///
+/// From the first wildcard on, every part of the pattern is looked up in the listing of its
+/// folder, and the kernel is asked about each match, so a kernel that refuses either keeps the
+/// path out. Folders are listed depth first, so only the open ones are held in memory. Once a
+/// limit is reached the matches are dropped; the executor reports it before it uses the words.
+async fn glob_expand(
+    os: &dyn Kernel,
+    proc: &mut Process,
+    field: String,
+    pattern: &str,
+    result: &mut Vec<String>,
+) {
+    let first = first_wildcard(pattern).unwrap_or(pattern.len());
+    let start = pattern[..first].rfind('/').map_or(0, |i| i + 1);
+    let parts: Vec<&str> = pattern[start..]
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    let only_dirs = pattern.ends_with('/');
+    let mut found = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    // Open folders: path, entries left, and the index of the part that names an entry.
+    let mut open: Vec<(String, std::vec::IntoIter<DirEntry>, usize)> = Vec::new();
+    let mut next = Some((unescape_pattern(&pattern[..start]), 0));
+    while let Some((mut path, at)) = next.take() {
+        match parts.get(at) {
+            Some(&part) => {
+                let dir = if path.is_empty() { "." } else { &path };
+                let entries = match os.list_dir(proc, dir).await {
+                    // A listing leaves these two out.
+                    Ok(_) if matches!(part, "." | "..") => vec![DirEntry {
+                        name: part.to_string(),
+                        is_dir: true,
+                        is_file: false,
+                    }],
+                    Ok(entries) => entries,
+                    // A folder that cannot be listed has no matches, as in bash.
+                    Err(_) => Vec::new(),
+                };
+                open.push((path, entries.into_iter(), at));
+            }
+            None => {
+                if only_dirs {
+                    path.push('/');
+                }
+                match os.try_stat(proc, &path).await {
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        refused.push(path)
+                    }
+                    Ok(stat) if only_dirs && !stat.is_dir => {}
+                    // A listed name that is missing is a link without a target.
+                    Err(_) if only_dirs => {}
+                    _ => found.push(path),
+                }
+            }
+        }
+        while let Some((dir, entries, at)) = open.last_mut() {
+            if proc.check_limits().is_some() {
+                result.push(field);
+                return;
+            }
+            let Some(entry) = entries.next() else {
+                open.pop();
+                continue;
+            };
+            let (part, last) = (parts[*at], *at + 1 == parts.len());
+            if (last && !only_dirs || !entry.is_file)
+                && (part.starts_with('.') || !entry.name.starts_with('.'))
+                && escaped_glob_match(part, &entry.name)
+            {
+                let slash = if last { "" } else { "/" };
+                next = Some((format!("{dir}{}{slash}", entry.name), *at + 1));
+                break;
+            }
+        }
+    }
+    if let Some(name) = refused.iter().min() {
+        let (n, es) = (refused.len(), if refused.len() == 1 { "" } else { "es" });
+        proc.err_msg(&format!(
+            "strands-shell: {field}: {n} match{es} left out, permission denied ({name})"
+        ));
+    }
+    if found.is_empty() {
+        found.push(field);
+    }
+    found.sort();
+    result.append(&mut found);
 }
 
 /// Pre-expand $-prefixed references in an arithmetic expression.
@@ -3303,6 +3396,10 @@ fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool) -> bool {
         } else if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == val[vi]) {
             pi += 1;
             vi += 1;
+            // `?` takes a whole UTF-8 character.
+            while pat[pi - 1] == b'?' && vi < val.len() && val[vi] & 0xC0 == 0x80 {
+                vi += 1;
+            }
         } else if star_p != usize::MAX {
             pi = star_p + 1;
             star_v += 1;

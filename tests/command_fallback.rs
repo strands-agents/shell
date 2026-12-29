@@ -84,6 +84,7 @@ impl Kernel for HostKernel {
         self.inner.is_executable(proc, path).await
     }
 
+    #[allow(deprecated)]
     async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
         self.inner.glob(proc, pattern).await
     }

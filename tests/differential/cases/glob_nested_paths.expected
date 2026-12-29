@@ -1,0 +1,24 @@
+status: 0
+stderr: empty
+--- stdout
+d/x.txt link/x.txt
+d/x.txt e/y.txt link/x.txt
+d/s/x.txt link/s/x.txt
+d/s/x.txt
+./x.txt
+/x.txt
+d/ e/ link/
+d/x.txt link/x.txt
+d/ e/ link/
+d//x.txt
+d/../x.txt e/../x.txt link/../x.txt
+d/./x.txt link/./x.txt
+d/. e/. link/.
+d/../x.txt
+gone
+file
+*/none
+x.txt/*
+x*/
+x*/*
+none/*

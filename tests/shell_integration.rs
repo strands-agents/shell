@@ -18037,3 +18037,29 @@ fn yes_stops_at_the_output_limit() {
         assert!(out.stdout.ends_with("done\n"), "stdout={:?}", out.stdout);
     }));
 }
+
+#[test]
+fn a_wildcard_stops_at_the_time_limit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        for i in 0..9_000 {
+            let path = format!("/tmp/{}{i}", "a".repeat(250));
+            shell.write_file(&path, b"").await.unwrap();
+        }
+        // Each name is slow to rule out, so the time limit has to be checked between names.
+        let pattern = format!("/tmp/*{}b", "a".repeat(125));
+        let start = std::time::Instant::now();
+        let out = shell.run(&format!("echo {pattern}; echo later")).await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!((out.status, out.stdout.as_str()), (1, ""));
+        assert_eq!(out.stderr, "strands-shell: execution timeout exceeded\n");
+    }));
+}

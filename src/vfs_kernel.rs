@@ -725,11 +725,7 @@ impl Kernel for VfsKernel {
         #[cfg(unix)]
         if let Some(bind) = Self::host_bind(&vfs, &abs) {
             drop(vfs);
-            let entries = host_beneath::list(self.host_target(&bind, true)?)?;
-            return Ok(entries
-                .into_iter()
-                .map(|(name, is_dir)| DirEntry { name, is_dir })
-                .collect());
+            return host_beneath::list(self.host_target(&bind, true)?);
         }
         #[cfg(not(unix))]
         if let Some((host_path, _ro, _)) = Self::resolve_host(&vfs, &abs) {
@@ -741,6 +737,7 @@ impl Kernel for VfsKernel {
                 entries.push(DirEntry {
                     name: entry.file_name().to_string_lossy().into_owned(),
                     is_dir,
+                    is_file: entry.file_type().is_ok_and(|t| t.is_file()),
                 });
             }
             return Ok(entries);
@@ -751,11 +748,12 @@ impl Kernel for VfsKernel {
         Ok(entries
             .into_iter()
             .map(|(name, child_ino)| {
-                let is_dir = vfs
-                    .get(child_ino)
-                    .map(|i| matches!(i.data, InodeData::Dir(_)))
-                    .unwrap_or(false);
-                DirEntry { name, is_dir }
+                let data = vfs.get(child_ino).map(|i| &i.data);
+                DirEntry {
+                    name,
+                    is_dir: matches!(data, Ok(InodeData::Dir(_))),
+                    is_file: matches!(data, Ok(InodeData::File(_) | InodeData::HostFile(..))),
+                }
             })
             .collect())
     }
@@ -3050,6 +3048,7 @@ mod glob_tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn glob_stops_at_the_deadline() {
         let mut vfs = Vfs::new();
         for path in ["/b.txt", "/a.txt", "/c.log"] {

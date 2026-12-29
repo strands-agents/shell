@@ -43,6 +43,9 @@ impl Drop for Tasks {
 pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
+    /// Whether the entry is known to be a regular file, not a link to one. A wildcard such as
+    /// `*/x` skips it, and tries to list any other entry that is not a directory.
+    pub is_file: bool,
 }
 
 /// File metadata returned by Kernel::stat().
@@ -1608,6 +1611,9 @@ pub trait Kernel: Send + Sync {
     ///
     /// An implementation can return an incomplete list once a limit is reached, so call
     /// [`Process::check_limits`] before using the matches.
+    #[deprecated(
+        note = "the shell expands wildcards through `list_dir` and `try_stat`, and never calls this"
+    )]
     async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String>;
     /// Check if a file descriptor refers to a terminal.
     fn isatty(&self, fd: i32) -> bool;

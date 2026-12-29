@@ -159,12 +159,14 @@ impl Kernel for MemKernel {
             out.push(DirEntry {
                 name: dir.rsplit('/').next().unwrap().to_string(),
                 is_dir: true,
+                is_file: false,
             });
         }
         for file in tree.files.keys().filter(|f| parent(f) == abs) {
             out.push(DirEntry {
                 name: file.rsplit('/').next().unwrap().to_string(),
                 is_dir: false,
+                is_file: true,
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -314,8 +316,8 @@ impl Kernel for MemKernel {
     }
 }
 
-/// A `MemKernel` that records each path lookup, and answers [`Kernel::try_stat`]
-/// with one lookup.
+/// A `MemKernel` that records each path lookup and listing, answers [`Kernel::try_stat`]
+/// with one lookup, and refuses to list `/work/private`.
 struct CountingKernel {
     inner: Arc<MemKernel>,
     lookups: Mutex<Vec<String>>,
@@ -356,6 +358,11 @@ impl Kernel for CountingKernel {
     }
 
     async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>> {
+        let abs = vfs::absolute(&proc.cwd, path)?;
+        self.lookups.lock().unwrap().push(format!("list {abs}"));
+        if abs == "/work/private" {
+            return Err(refused(&abs));
+        }
         self.inner.list_dir(proc, path).await
     }
 
@@ -401,6 +408,7 @@ impl Kernel for CountingKernel {
         self.inner.is_executable(proc, path).await
     }
 
+    #[allow(deprecated)]
     async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
         self.inner.glob(proc, pattern).await
     }
@@ -496,6 +504,7 @@ impl Kernel for CredentialKernel {
         self.inner.is_executable(proc, path).await
     }
 
+    #[allow(deprecated)]
     async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
         self.inner.glob(proc, pattern).await
     }
@@ -766,6 +775,118 @@ fn mkdir_p_looks_up_each_ancestor_once() {
         assert_eq!(kernel.lookups_of(path), 1, "{kind} {path}");
     }
     assert_eq!(kernel.lookups_of("/work"), 2, "existing /work");
+}
+
+/// Run `command` over a tree with files the kernel refuses to look up and a folder it refuses
+/// to list. Returns the output, and each lookup and listing the command caused.
+fn run_with_wildcards(command: &str) -> (Output, Vec<String>) {
+    let kernel = CountingKernel::new();
+    let dyn_kernel: Arc<dyn Kernel> = kernel.clone();
+    {
+        let mut tree = kernel.inner.tree.lock().unwrap();
+        tree.files.clear();
+        for dir in ["private", "public"] {
+            tree.dirs.insert(format!("/work/{dir}"));
+        }
+        for file in [
+            "a.txt",
+            "b.txt",
+            "blind",
+            "sealed",
+            "private/key",
+            "public/key",
+        ] {
+            tree.files.insert(format!("/work/{file}"), file.into());
+        }
+    }
+    let mut shell = Shell::with_kernel(dyn_kernel);
+    let out = block_on(shell.run(command));
+    let lookups = std::mem::take(&mut *kernel.lookups.lock().unwrap());
+    (out, lookups)
+}
+
+#[test]
+fn a_wildcard_does_not_pass_through_a_folder_that_may_not_be_listed() {
+    for (command, stdout) in [
+        ("echo p*/key", "public/key\n"),
+        ("echo p*/*", "public/key\n"),
+        ("cat p*/key", "public/key"),
+        (
+            "echo pri*/key pri*/* pri*/../a.txt",
+            "pri*/key pri*/* pri*/../a.txt\n",
+        ),
+        // A path with no wildcard before the folder needs no listing.
+        ("cat private/key", "private/key"),
+    ] {
+        let (out, _) = run_with_wildcards(command);
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            (stdout, ""),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_match_is_left_out_and_reported() {
+    for (command, stdout, stderr) in [
+        (
+            "echo [ab]*",
+            "a.txt b.txt\n",
+            "strands-shell: [ab]*: 1 match left out, permission denied (blind)\n",
+        ),
+        (
+            "for f in *; do echo $f; done",
+            "a.txt\nb.txt\nprivate\npublic\n",
+            "strands-shell: *: 2 matches left out, permission denied (blind)\n",
+        ),
+        // With every match refused, the command gets the pattern.
+        (
+            "echo bl* a*",
+            "bl* a.txt\n",
+            "strands-shell: bl*: 1 match left out, permission denied (blind)\n",
+        ),
+        (
+            "x=$(echo s*); echo $x\\*",
+            "s**\n",
+            "strands-shell: s*: 1 match left out, permission denied (sealed)\n",
+        ),
+    ] {
+        let (out, _) = run_with_wildcards(command);
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            (stdout, stderr),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_asks_for_each_folder_and_each_match_once() {
+    for (command, expected) in [
+        (
+            "echo *.txt",
+            &["list /work", "/work/a.txt", "/work/b.txt"][..],
+        ),
+        // No plain file is listed or looked up on the way to `key`.
+        (
+            "echo */key",
+            &[
+                "list /work",
+                "list /work/private",
+                "list /work/public",
+                "/work/public/key",
+            ],
+        ),
+        ("echo a*/", &["list /work"]),
+        ("echo '*' [ \\*", &[]),
+    ] {
+        let (_, mut lookups) = run_with_wildcards(command);
+        lookups.sort();
+        let mut expected = expected.to_vec();
+        expected.sort();
+        assert_eq!(lookups, expected, "{command}");
+    }
 }
 
 #[test]
