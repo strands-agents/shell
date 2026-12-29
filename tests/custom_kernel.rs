@@ -78,7 +78,9 @@ fn under(path: &str, root: &str) -> bool {
 }
 
 fn lookup_refused(path: &str) -> bool {
-    under(path, "/work/sealed") || under(path, "/work/blind")
+    ["/work/sealed", "/work/blind", "/t/sealed"]
+        .iter()
+        .any(|root| under(path, root))
 }
 
 fn refused(path: &str) -> io::Error {
@@ -313,7 +315,7 @@ impl Kernel for MemKernel {
 }
 
 /// A `MemKernel` that records each path lookup and listing, answers [`Kernel::try_stat`]
-/// with one lookup, and refuses to list `/work/private`.
+/// with one lookup, and refuses to list each folder named `private*`.
 struct CountingKernel {
     inner: Arc<MemKernel>,
     lookups: Mutex<Vec<String>>,
@@ -356,7 +358,7 @@ impl Kernel for CountingKernel {
     async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>> {
         let abs = vfs::absolute(&proc.cwd, path)?;
         self.lookups.lock().unwrap().push(format!("list {abs}"));
-        if abs == "/work/private" {
+        if abs.contains("/private") {
             return Err(refused(&abs));
         }
         self.inner.list_dir(proc, path).await
@@ -783,6 +785,7 @@ fn run_with_wildcards(command: &str) -> (Output, Vec<String>) {
         for dir in ["private", "public"] {
             tree.dirs.insert(format!("/work/{dir}"));
         }
+        tree.dirs.insert("/t".into());
         for file in [
             "a.txt",
             "b.txt",
@@ -792,6 +795,14 @@ fn run_with_wildcards(command: &str) -> (Output, Vec<String>) {
             "public/key",
         ] {
             tree.files.insert(format!("/work/{file}"), file.into());
+        }
+        for dir in [
+            "open", "sealed", "private1", "private2", "private3", "private4",
+        ] {
+            tree.dirs.insert(format!("/t/{dir}"));
+            for file in 1..=5 {
+                tree.files.insert(format!("/t/{dir}/{file}"), Vec::new());
+            }
         }
     }
     let mut shell = Shell::with_kernel(dyn_kernel);
@@ -803,9 +814,10 @@ fn run_with_wildcards(command: &str) -> (Output, Vec<String>) {
 #[test]
 fn a_wildcard_does_not_pass_through_a_folder_that_may_not_be_listed() {
     for (command, stdout) in [
-        ("echo p*/key", "public/key\n"),
-        ("echo p*/*", "public/key\n"),
-        ("cat p*/key", "public/key"),
+        ("echo pub*/key", "public/key\n"),
+        ("cat pub*/key", "public/key"),
+        // With no match at all, the refused folders are not reported.
+        ("echo /t/pri*/1 p*/none", "/t/pri*/1 p*/none\n"),
         (
             "echo pri*/key pri*/* pri*/../a.txt",
             "pri*/key pri*/* pri*/../a.txt\n",
@@ -828,29 +840,60 @@ fn a_refused_match_is_left_out_and_reported() {
         (
             "echo [ab]*",
             "a.txt b.txt\n",
-            "strands-shell: [ab]*: 1 match left out, permission denied (blind)\n",
+            "strands-shell: [ab]*: 1 path left out, permission denied (blind)\n",
         ),
         (
             "for f in *; do echo $f; done",
             "a.txt\nb.txt\nprivate\npublic\n",
-            "strands-shell: *: 2 matches left out, permission denied (blind)\n",
+            "strands-shell: *: 2 paths left out, permission denied (blind, sealed)\n",
         ),
         // With every match refused, the command gets the pattern.
         (
             "echo bl* a*",
             "bl* a.txt\n",
-            "strands-shell: bl*: 1 match left out, permission denied (blind)\n",
+            "strands-shell: bl*: 1 path left out, permission denied (blind)\n",
         ),
         (
             "x=$(echo s*); echo $x\\*",
             "s**\n",
-            "strands-shell: s*: 1 match left out, permission denied (sealed)\n",
+            "strands-shell: s*: 1 path left out, permission denied (sealed)\n",
+        ),
+        // The line counts every path and names the first three.
+        (
+            "echo /t/sealed/[1-3]",
+            "/t/sealed/[1-3]\n",
+            "strands-shell: /t/sealed/[1-3]: 3 paths left out, permission denied \
+             (/t/sealed/1, /t/sealed/2, /t/sealed/3)\n",
+        ),
+        (
+            "echo /t/sealed/*",
+            "/t/sealed/*\n",
+            "strands-shell: /t/sealed/*: 5 paths left out, permission denied \
+             (/t/sealed/1, /t/sealed/2, /t/sealed/3)\n",
+        ),
+        // A folder that may not be listed counts too, when there is a match or a refused one.
+        (
+            "echo p*/key",
+            "public/key\n",
+            "strands-shell: p*/key: 1 path left out, permission denied (private/)\n",
+        ),
+        (
+            "echo /t/[op]*/1",
+            "/t/open/1\n",
+            "strands-shell: /t/[op]*/1: 4 paths left out, permission denied \
+             (/t/private1/, /t/private2/, /t/private3/)\n",
+        ),
+        (
+            "echo /t/*[d1]/1",
+            "/t/*[d1]/1\n",
+            "strands-shell: /t/*[d1]/1: 2 paths left out, permission denied \
+             (/t/private1/, /t/sealed/1)\n",
         ),
     ] {
         let (out, _) = run_with_wildcards(command);
         assert_eq!(
-            (out.stdout.as_str(), out.stderr.as_str()),
-            (stdout, stderr),
+            (out.status, out.stdout.as_str(), out.stderr.as_str()),
+            (0, stdout, stderr),
             "{command}"
         );
     }

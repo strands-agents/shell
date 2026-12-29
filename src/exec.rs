@@ -853,6 +853,7 @@ async fn glob_expand(
     let only_dirs = pattern.ends_with('/');
     let mut found = Vec::new();
     let mut refused: Vec<String> = Vec::new();
+    let mut unlisted = Vec::new();
     // Open folders: path, entries left, and the index of the part that names an entry.
     let mut open: Vec<(String, std::vec::IntoIter<DirEntry>, usize)> = Vec::new();
     let mut next = Some((unescape_pattern(&pattern[..start]), 0));
@@ -869,7 +870,12 @@ async fn glob_expand(
                     }],
                     Ok(entries) => entries,
                     // A folder that cannot be listed has no matches, as in bash.
-                    Err(_) => Vec::new(),
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            unlisted.push(path.clone());
+                        }
+                        Vec::new()
+                    }
                 };
                 open.push((path, entries.into_iter(), at));
             }
@@ -908,10 +914,16 @@ async fn glob_expand(
             }
         }
     }
-    if let Some(name) = refused.iter().min() {
-        let (n, es) = (refused.len(), if refused.len() == 1 { "" } else { "es" });
+    // Folders that may not be listed are reported only when the word has a match, or a refused one.
+    if !found.is_empty() || !refused.is_empty() {
+        refused.append(&mut unlisted);
+    }
+    if !refused.is_empty() {
+        refused.sort();
+        let (n, plural) = (refused.len(), if refused.len() == 1 { "" } else { "s" });
+        let names = refused[..n.min(3)].join(", ");
         proc.err_msg(&format!(
-            "strands-shell: {field}: {n} match{es} left out, permission denied ({name})"
+            "strands-shell: {field}: {n} path{plural} left out, permission denied ({names})"
         ));
     }
     if found.is_empty() {
