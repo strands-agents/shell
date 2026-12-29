@@ -14,3 +14,5 @@ echo "\*" "\$x" "\\"
 case 'a\b' in a\\b) echo backslash ;; *) echo other ;; esac
 case abc in a*) echo glob ;; *) echo other ;; esac
 case abc in "a*") echo glob ;; *) echo quoted ;; esac
+mkdir d; touch d/a.txt b1; t=d; echo $t/*.txt
+x='*.txt b'; echo $x\*
