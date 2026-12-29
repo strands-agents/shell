@@ -973,9 +973,24 @@ impl Kernel for VfsKernel {
         let Ok(abs_pattern) = vfs::absolute(&proc.cwd, pattern) else {
             return Vec::new();
         };
-        let vfs = self.vfs.lock().await;
-        let mut results = Vec::new();
-        glob_vfs(&vfs, &abs_pattern, &mut results);
+        // Listing through `list_dir` covers direct binds and keeps their symlink containment.
+        let mut results = vec![String::new()];
+        for part in abs_pattern.split('/').filter(|part| !part.is_empty()) {
+            let mut matches = Vec::new();
+            for dir in results {
+                let path = if dir.is_empty() { "/" } else { &dir };
+                let Ok(entries) = self.list_dir(proc, path).await else {
+                    continue; // not a directory
+                };
+                matches.extend(
+                    entries
+                        .iter()
+                        .filter(|entry| glob_match_entry(part, &entry.name))
+                        .map(|entry| format!("{dir}/{}", entry.name)),
+                );
+            }
+            results = matches;
+        }
         // Convert back to relative if pattern was relative
         if !pattern.starts_with('/') {
             let cwd = format!("{}/", proc.cwd.display());
@@ -1824,51 +1839,10 @@ fn make_dev_urandom_fd(proc: &mut Process, flags: &OpenFlags) -> io::Result<Fd> 
 
 // --- glob matching for VFS ---
 
-fn glob_vfs(vfs: &Vfs, pattern: &str, results: &mut Vec<String>) {
-    let parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    glob_recurse(vfs, vfs::Ino::from(1u64), "/", &parts, 0, results);
-}
-
-fn glob_recurse(
-    vfs: &Vfs,
-    dir_ino: vfs::Ino,
-    dir_path: &str,
-    parts: &[&str],
-    idx: usize,
-    results: &mut Vec<String>,
-) {
-    if idx >= parts.len() {
-        results.push(dir_path.to_string());
-        return;
-    }
-    let pat = parts[idx];
-    let is_last = idx == parts.len() - 1;
-
-    let entries = match vfs.read_dir(dir_ino) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-
-    for (name, child_ino) in &entries {
-        if !glob_match_simple(pat, name) {
-            continue;
-        }
-        let child_path = if dir_path == "/" {
-            format!("/{name}")
-        } else {
-            format!("{dir_path}/{name}")
-        };
-        if is_last {
-            results.push(child_path);
-        } else {
-            // Must be a directory to continue
-            if let Ok(inode) = vfs.get(*child_ino)
-                && matches!(inode.data, InodeData::Dir(_))
-            {
-                glob_recurse(vfs, *child_ino, &child_path, parts, idx + 1, results);
-            }
-        }
-    }
+/// Whether a directory entry matches one component of a pattern. As in bash, a leading `.` has
+/// to be matched by a literal one, so `*` leaves out `.git`.
+fn glob_match_entry(pattern: &str, name: &str) -> bool {
+    (pattern.starts_with('.') || !name.starts_with('.')) && glob_match_simple(pattern, name)
 }
 
 /// Simple glob matching (supports * and ?).
