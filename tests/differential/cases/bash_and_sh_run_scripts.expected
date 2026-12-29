@@ -1,0 +1,21 @@
+status: 0
+stderr: empty
+--- stdout
+2 a
+0 
+1 x
+name a
+errexit 1
+pipefail 1
+ran
+[#!/bin/sh] 0
+ran
+[#!/bin/bash] 0
+ran
+[#!/usr/bin/env sh] 0
+ran
+[#!/usr/bin/env bash] 0
+[#!/bin/sh -e] 1
+[#!/bin/bash -e] 1
+ran
+[] 0

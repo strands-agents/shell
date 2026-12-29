@@ -49,6 +49,11 @@ pub trait CommandFallback: Send + Sync {
     /// functions, registered commands, `sh`, and `lash` still win, and a
     /// served name that `run` declines still fails with status 127. Shell
     /// never asks about a name that contains `/`. The default serves no name.
+    ///
+    /// Shell runs a bash script itself, in its own language, unless the handler
+    /// serves `bash`. A handler that does gets `bash FILE` as `bash`, and an
+    /// executable script with a `#!/bin/bash` line as `/bin/bash`. A path that
+    /// the caller types, such as `/bin/bash FILE`, is not `bash` in either case.
     fn serves(&self, _name: &str) -> bool {
         false
     }

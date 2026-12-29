@@ -336,6 +336,8 @@ Grant only the access your agent needs.
 
 Strands Shell supports builtins, commands, and Bourne-compatible shell features such as pipes, loops, functions, and subshells.
 
+`sh` and `bash` run a script in the shell itself: a file, a `-c` string, or stdin. So does an executable script with no `#!` line, or with one that names `sh` or `bash` in `/bin`, `/usr/bin`, or through `/usr/bin/env`. The script's own commands are the ones above, and [some bash syntax](docs/command-compatibility.md#command-specifications-and-compliance) isn't supported.
+
 The commands agents use constantly: `grep`, `find`, `cat`, `head`, `tail`, `jq` for reading and searching. `sed`, `sort`, `tr`, `cut` for transforming output. `cp`, `mv`, `rm`, `mkdir` for managing files. `curl` for HTTP (SSRF-guarded, credentials auto-injected). `lua` for scripting when shell gets awkward.
 
 See [Command behaviors](docs/command-compatibility.md) for each command’s reference and known deviations.

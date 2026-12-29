@@ -134,6 +134,7 @@ fn shell_tool_description() -> String {
          process substitution `<(...)`, brace expansion `{{a,b}}`, here-strings `<<<`, \
          `(( ))`, `$'...'`, or `PIPESTATUS`; use `[ ]` or `[[ ]]`, `$(( ))`, `case`, and \
          `set -o pipefail` instead. \
+         `sh` and `bash` run a script file, a `-c` string or stdin in this same dialect. \
          Commands: {commands}; also find, xargs, and lua; plus the usual sh builtins \
          (cd, export, set, read, printf, test, ...) but no `kill` or job control. \
          Other commands may be available; check with `command -v NAME`. \

@@ -11895,9 +11895,9 @@ expect_output!(
 );
 expect_output!(
     sh_short_option_is_not_a_script,
-    "sh -x a",
+    "sh -n a",
     "",
-    "sh: -x: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    "sh: -n: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
     2
 );
 expect!(
@@ -11910,6 +11910,124 @@ expect!(
     "cd /tmp; echo 'echo hi $1' > ./-s; sh -- -s b",
     "hi b"
 );
+
+expect_output!(
+    bash_login_option_is_refused,
+    "bash -lc 'echo no'",
+    "",
+    "bash: -lc: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    2
+);
+expect_output!(
+    sh_option_name_missing,
+    "echo 'echo no' | sh -o",
+    "",
+    "sh: -o: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    2
+);
+
+#[test]
+fn set_options_come_before_the_script() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        assert_prints(&[
+            ("sh -ec 'false; echo no'; echo $?", "1\n"),
+            ("bash -c -e 'false; echo no'; echo $?", "1\n"),
+            (
+                "bash -euo pipefail -c 'false | true; echo no'; echo $?",
+                "1\n",
+            ),
+            (
+                "echo 'echo \"$- $1\"' > /tmp/s; bash -e -u /tmp/s a; bash -eu +u /tmp/s b",
+                "eu a\ne b\n",
+            ),
+            (
+                "for name in sh bash; do printf \"#!/bin/$name -e\\nfalse\\necho no\\n\" > /tmp/s; chmod +x /tmp/s; /tmp/s; echo $?; done",
+                "1\n1\n",
+            ),
+        ])
+        .await;
+    }));
+}
+
+// ── bash scripts ────────────────────────────────────────────────────
+
+#[test]
+fn bash_runs_a_script_as_sh_does() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        assert_prints(&[
+            (
+                "echo 'echo \"$0 $1\"' > /tmp/s; bash /tmp/s a; echo x | xargs bash /tmp/s",
+                "/tmp/s a\n/tmp/s x\n",
+            ),
+            (
+                "bash -c 'echo $0'; bash -c 'echo \"$0 $1\"' n a",
+                "bash\nn a\n",
+            ),
+            ("command -v bash && which bash", "bash\nbash\n"),
+        ])
+        .await;
+    }));
+}
+
+#[test]
+fn a_shell_without_a_file_reads_its_script_from_stdin() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        assert_prints(&[
+            (
+                "echo 'echo hi' > /tmp/s; sh < /tmp/s; bash - < /tmp/s",
+                "hi\nhi\n",
+            ),
+            ("echo 'echo \"$0 $1\"' | bash -s -- -a", "bash -a\n"),
+            ("bash <<'E'\nexit 3\nE\necho $?", "3\n"),
+            // The script is read to its end first, so its commands find stdin empty.
+            ("printf 'cat\\necho end\\n' | sh", "end\n"),
+            // With no stdin there is no script.
+            ("sh; echo $?", "0\n"),
+        ])
+        .await;
+    }));
+}
+
+#[test]
+fn an_executable_script_runs_in_the_shell_that_its_first_line_names() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for line in [
+            "#!/bin/sh\n",
+            "#!/bin/bash\n",
+            "#! /usr/bin/bash\n",
+            "#!/usr/bin/env bash\n",
+            "#!/usr/bin/env sh\n",
+            "\n",
+            "",
+        ] {
+            let mut shell = Shell::builder().build().unwrap();
+            let script = format!("{line}echo \"$0 $1\"; exit 3\n");
+            shell.write_file("/tmp/s", script.as_bytes()).await.unwrap();
+            let out = shell.run("chmod +x /tmp/s; /tmp/s a").await;
+            assert_eq!(out.stdout, "/tmp/s a\n", "{line:?}: {}", out.stderr);
+            assert_eq!(out.status, 3, "{line:?}");
+        }
+    }));
+}
+
+#[test]
+fn an_executable_that_holds_no_script_is_not_run() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        // An empty file can stand for a program that the kernel runs by its path.
+        for content in [&b"\x7fELF\0echo no\n"[..], b""] {
+            let mut shell = Shell::builder().build().unwrap();
+            shell.write_file("/tmp/s", content).await.unwrap();
+            let out = shell.run("chmod +x /tmp/s; /tmp/s").await;
+            assert_eq!(out.stderr, "strands-shell: /tmp/s: command not found\n");
+            assert_eq!(out.status, 127);
+        }
+    }));
+}
 
 #[test]
 fn script_args_and_isolation_unchanged() {
