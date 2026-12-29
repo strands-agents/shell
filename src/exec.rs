@@ -558,8 +558,10 @@ async fn expand_word_split(os: Arc<dyn Kernel>, proc: &mut Process, word: &Word)
         let fields = ifs_split(seg, &ifs);
         for (f, pattern) in fields {
             match pattern {
-                Some(pattern) => glob_expand(os.as_ref(), proc, f, &pattern, &mut result).await,
-                None => result.push(f),
+                Some(pattern) if !pattern.split('/').any(has_class) => {
+                    glob_expand(os.as_ref(), proc, f, &pattern, &mut result).await
+                }
+                _ => result.push(f),
             }
         }
     }
@@ -767,7 +769,7 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, Option<String>)> {
             }
         } else {
             current.push(chars[i]);
-            if chars[i] == '\\' || (!is_unquoted_at(i) && "*?[]!^-".contains(chars[i])) {
+            if chars[i] == '\\' || (!is_unquoted_at(i) && "*?[]!^-:=".contains(chars[i])) {
                 pattern.push('\\');
             }
             pattern.push(chars[i]);
@@ -800,6 +802,23 @@ fn first_wildcard(pattern: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether a bracket in `part` holds a class such as `[:digit:]`, which file names do not support.
+fn has_class(part: &str) -> bool {
+    let (p, mut i, mut first) = (part.as_bytes(), 0, 0);
+    while i < p.len() {
+        let next = p.get(i + 1).unwrap_or(&0);
+        match p[i] {
+            b'\\' => i += 1,
+            b'[' if first == 0 => first = i + 1 + b"!^".contains(next) as usize,
+            b'[' if b":=.".contains(next) => return true,
+            b']' if i > first => first = 0,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Drop the backslashes that mark quoted characters in a pattern.
@@ -3140,7 +3159,7 @@ async fn expand_pattern(os: Arc<dyn Kernel>, proc: &mut Process, word: &Word) ->
             WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_) | WordPart::Tilde(_)
         ) {
             for ch in text.chars() {
-                if matches!(ch, '\\' | '*' | '?' | '[') {
+                if "\\*?[]!^-".contains(ch) {
                     pattern.push('\\');
                 }
                 pattern.push(ch);
@@ -3365,10 +3384,12 @@ fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool) -> bool {
             }
         } else if pi < pat.len() && pat[pi] == b'[' {
             // Character class
-            if let Some((matched, end)) = glob_bracket(pat, pi, val[vi], escapes) {
-                if matched {
+            let (ch, after) = char_at(val, vi);
+            if let Some((matched, end)) = glob_bracket(pat, pi, ch, escapes) {
+                // A `*` can end inside a character, where no set matches.
+                if matched && ch[0] & 0xC0 != 0x80 {
                     pi = end;
-                    vi += 1;
+                    vi = after;
                 } else if star_p != usize::MAX {
                     pi = star_p + 1;
                     star_v += 1;
@@ -3394,12 +3415,12 @@ fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool) -> bool {
             star_v = vi;
             pi += 1;
         } else if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == val[vi]) {
+            vi = if pat[pi] == b'?' {
+                char_at(val, vi).1
+            } else {
+                vi + 1
+            };
             pi += 1;
-            vi += 1;
-            // `?` takes a whole UTF-8 character.
-            while pat[pi - 1] == b'?' && vi < val.len() && val[vi] & 0xC0 == 0x80 {
-                vi += 1;
-            }
         } else if star_p != usize::MAX {
             pi = star_p + 1;
             star_v += 1;
@@ -3414,10 +3435,17 @@ fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool) -> bool {
     pi == pat.len()
 }
 
+/// The bytes of the UTF-8 character at `i`, which sort as characters do, and the index after it.
+fn char_at(text: &[u8], i: usize) -> (&[u8], usize) {
+    let rest = text[i + 1..].iter().take_while(|&&b| b & 0xC0 == 0x80);
+    let end = i + 1 + rest.count();
+    (&text[i..end], end)
+}
+
 /// Parse a bracket expression `[...]` starting at `pat[start]`.
 /// Returns `Some((matched, end_index))` where `end_index` is past the `]`,
 /// or `None` if the bracket is malformed (no closing `]`).
-fn glob_bracket(pat: &[u8], start: usize, ch: u8, escapes: bool) -> Option<(bool, usize)> {
+fn glob_bracket(pat: &[u8], start: usize, ch: &[u8], escapes: bool) -> Option<(bool, usize)> {
     let mut i = start + 1;
     let negate = i < pat.len() && (pat[i] == b'!' || pat[i] == b'^');
     if negate {
@@ -3426,9 +3454,9 @@ fn glob_bracket(pat: &[u8], start: usize, ch: u8, escapes: bool) -> Option<(bool
     // One set member at `i` and the index after it; `\x` is `x` when escapes are on.
     let member = |i: usize| {
         if escapes && pat[i] == b'\\' && i + 1 < pat.len() {
-            (pat[i + 1], i + 2)
+            char_at(pat, i + 1)
         } else {
-            (pat[i], i + 1)
+            char_at(pat, i)
         }
     };
     // First char after `[` (or `[!`) can be `]` as a literal

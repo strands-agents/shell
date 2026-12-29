@@ -18063,3 +18063,27 @@ fn a_wildcard_stops_at_the_time_limit() {
         assert_eq!(out.stderr, "strands-shell: execution timeout exceeded\n");
     }));
 }
+
+#[test]
+fn a_file_pattern_with_a_named_class_stays_as_typed() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let files = "1a '[a]x' a1 'a]x' 'd]x'";
+        shell
+            .run(&format!("mkdir /tmp/c; cd /tmp/c; touch {files}"))
+            .await;
+        for pattern in ["[[:digit:]]*", "[[=a=]]*", "[[.-.]a]*", "*[!x[:digit:]]*"] {
+            let out = shell
+                .run(&format!("echo {pattern}; rm -f {pattern}; echo *"))
+                .await;
+            let expected = format!("{pattern}\n1a [a]x a1 a]x d]x\n");
+            assert_eq!(out.stdout, expected, "{pattern}");
+        }
+        // These hold the same characters, but no class.
+        let out = shell
+            .run("echo [:d]*; echo [d:]]*; echo [[a:]*; echo \"[[:digit:]\"]*")
+            .await;
+        assert_eq!(out.stdout, "d]x\nd]x\n[a]x a1 a]x\n[[:digit:]]*\n");
+    }));
+}
