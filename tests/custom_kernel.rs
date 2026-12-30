@@ -145,6 +145,7 @@ impl Kernel for MemKernel {
         proc.alloc_fd(FdKind::ChannelReader {
             rx,
             buf: Bytes::new(),
+            end: None,
         })
     }
 
