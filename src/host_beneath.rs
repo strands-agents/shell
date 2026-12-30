@@ -517,7 +517,15 @@ fn open_at(
 ) -> io::Result<File> {
     // SAFETY: directory is open (or AT_FDCWD) and name is NUL-terminated. The descriptor is
     // checked.
-    let descriptor = unsafe { libc::openat(directory, name.as_ptr(), flags, mode) };
+    let open = || unsafe { libc::openat(directory, name.as_ptr(), flags, mode) };
+    let mut descriptor = open();
+    // macOS: ENOENT when another thread creates the same file at that moment. Then it exists.
+    if descriptor < 0
+        && flags & libc::O_CREAT != 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::NotFound
+    {
+        descriptor = open();
+    }
     if descriptor < 0 {
         return Err(io::Error::last_os_error());
     }

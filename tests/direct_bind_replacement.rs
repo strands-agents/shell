@@ -303,3 +303,18 @@ fn a_link_that_leaves_the_bind_and_comes_back_is_refused() {
         assert_eq!(out.stdout, "F", "{}", show(&out));
     }));
 }
+
+/// macOS refused one of two writers that create a file together, so `cmd > log 2> log` failed.
+#[test]
+fn two_writers_can_create_one_file_together() {
+    let layout = Layout::new("create_together");
+    let (rt, local) = rt();
+    let out = rt.block_on(local.run_until(async {
+        let mut shell = layout.shell();
+        let script =
+            "for i in $(seq 20); do { echo a; echo a >&2; } > /t/$i 2> /t/$i; cat /t/$i; done";
+        shell.run(script).await
+    }));
+    assert_eq!((out.status, out.stderr.as_str()), (0, ""));
+    assert_eq!(out.stdout, "a\n".repeat(20));
+}
