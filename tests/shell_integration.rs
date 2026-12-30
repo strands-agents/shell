@@ -13186,6 +13186,58 @@ fn vfs_glob_nested_dir() {
     }));
 }
 
+/// Run the commands in a new shell and return the last output, or fail after 10 seconds. The shell
+/// has its own thread, so that a slow command fails the test instead of holding it up.
+fn run_within_10s(commands: [String; 2]) -> strands_shell::Output {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (rt, local) = rt();
+        rt.block_on(local.run_until(async {
+            let mut shell = Shell::builder().build().unwrap();
+            shell.run(&commands[0]).await;
+            tx.send(shell.run(&commands[1]).await)
+        }))
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+}
+
+#[test]
+fn vfs_glob_many_stars_without_a_match() {
+    let name = "a".repeat(64);
+    let pattern = format!("{}b", "*?".repeat(20));
+    let out = run_within_10s([
+        format!("mkdir /tmp/gs && touch /tmp/gs/{name}"),
+        format!("cd /tmp/gs; p='{pattern}'; echo $p"),
+    ]);
+    assert_eq!(out.stdout, format!("{pattern}\n"));
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 0);
+}
+
+// The substitution uses up the time limit, so `*` is expanded after it has passed. Whatever that
+// expansion returns, it never reaches the command.
+#[test]
+fn vfs_glob_after_the_time_limit_does_not_run_the_command() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        shell.run("mkdir /tmp/gl && touch /tmp/gl/a").await;
+        let out = shell.run("cd /tmp/gl; echo $(sleep 5) *").await;
+        assert_eq!(out.stdout, "");
+        assert!(
+            out.stderr
+                .lines()
+                .any(|line| line == "strands-shell: execution timeout exceeded"),
+            "{:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }));
+}
+
 // ── exec.rs: remaining uncovered areas ──────────────────────────────
 
 // Nested $(()) in word expansion (lines 457-460)
@@ -14056,6 +14108,19 @@ expect!(
     "mkdir /tmp/ge && echo x > /tmp/ge/a.txt && echo x > /tmp/ge/b.log && grep -r --exclude '*.log' x /tmp/ge",
     "/tmp/ge/a.txt:x"
 );
+
+#[test]
+fn grep_include_glob_many_stars_without_a_match() {
+    let name = "a".repeat(64);
+    let pattern = format!("{}b", "*?".repeat(20));
+    let out = run_within_10s([
+        format!("mkdir /tmp/gm && echo x > /tmp/gm/{name}"),
+        format!("grep -r --include '{pattern}' x /tmp/gm"),
+    ]);
+    assert_eq!(out.stdout, "");
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 1);
+}
 
 // ── ls coverage ─────────────────────────────────────────────────────
 
