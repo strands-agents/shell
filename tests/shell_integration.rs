@@ -2715,6 +2715,16 @@ find_actions!(
     "/tmp/w/old.tmp\n"
 );
 find_actions!(
+    find_exec_rm_before_a_false_and_test_removes_every_file,
+    "-type f -exec rm {} ';' -name '*.tmp'; ls /tmp/w",
+    ""
+);
+find_actions!(
+    find_exec_rm_after_not_removes_every_file,
+    "-type f ! -exec rm {} ';'; ls /tmp/w",
+    ""
+);
+find_actions!(
     find_action_inside_not_runs_when_reached,
     "! '(' -name '*.tmp' -print ')' -name '*.txt' -exec echo txt {} ';'",
     "txt /tmp/w/keep.txt\n/tmp/w/old.tmp\n"
@@ -2729,6 +2739,32 @@ find_actions!(
     "-name '*.tmp' -o '(' -name '*.t*' ! -name nomatch ')'",
     "/tmp/w/keep.txt\n/tmp/w/old.tmp\n"
 );
+
+// A failed -exec or -delete counts as true, where GNU find takes the -o branch.
+find_actions!(
+    find_failed_exec_counts_as_true,
+    "-type f -exec false {} ';' -o -type f -print",
+    ""
+);
+
+#[test]
+fn find_failed_delete_counts_as_true() {
+    for (expr, stdout) in [
+        ("-name d -delete -print", "/tmp/w/d\n"),
+        ("-name d -delete -o -name d -print", ""),
+    ] {
+        let out = find_run(
+            "mkdir -p /tmp/w/d && touch /tmp/w/d/f",
+            &format!("find /tmp/w {expr}"),
+        );
+        assert_eq!(out.stdout, stdout, "{expr}");
+        assert_eq!(
+            out.stderr.trim(),
+            "find: cannot delete '/tmp/w/d': directory not empty"
+        );
+        assert_eq!(out.status, 1);
+    }
+}
 
 // ── find -delete ─────────────────────────────────────────────────────
 

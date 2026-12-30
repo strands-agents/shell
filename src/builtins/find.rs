@@ -391,6 +391,9 @@ fn eval_expr<'a>(
         Expr::Newer(_, reference) => {
             matches!((st.modified, reference), (Some(t), Some(r)) if t > *r)
         }
+        // Every action counts as true, even one that fails, so `visit` can run
+        // them after evaluation. To use an action's result here, it would have
+        // to run during evaluation.
         Expr::Print | Expr::Print0 | Expr::Exec(..) | Expr::Delete => {
             reached.push(expr);
             true
