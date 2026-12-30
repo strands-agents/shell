@@ -64,6 +64,11 @@ pub(crate) fn serves(os: &dyn Kernel, name: &str) -> bool {
     !name.contains('/') && os.command_fallback().is_some_and(|f| f.serves(name))
 }
 
+/// Whether `name` runs although no table or `PATH` folder holds it: `bash`, or a served name.
+pub(crate) fn is_listed(os: &dyn Kernel, name: &str) -> bool {
+    name == "bash" || serves(os, name)
+}
+
 /// The command's redirected stdin.
 pub struct CommandInput {
     inner: Option<FdReader>,

@@ -11890,14 +11890,14 @@ expect_output!(
     lash_long_option_is_not_a_script,
     "lash --help",
     "",
-    "lash: --help: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    "lash: --help: option not supported; use sh FILE or sh -c CMD\n",
     2
 );
 expect_output!(
     sh_short_option_is_not_a_script,
     "sh -n a",
     "",
-    "sh: -n: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    "sh: -n: option not supported; use sh FILE or sh -c CMD\n",
     2
 );
 expect!(
@@ -11915,14 +11915,14 @@ expect_output!(
     bash_login_option_is_refused,
     "bash -lc 'echo no'",
     "",
-    "bash: -lc: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    "bash: -lc: option not supported; use sh FILE or sh -c CMD\n",
     2
 );
 expect_output!(
     sh_option_name_missing,
     "echo 'echo no' | sh -o",
     "",
-    "sh: -o: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside\n",
+    "sh: -o: option requires an argument\n",
     2
 );
 
@@ -11933,6 +11933,8 @@ fn set_options_come_before_the_script() {
         assert_prints(&[
             ("sh -ec 'false; echo no'; echo $?", "1\n"),
             ("bash -c -e 'false; echo no'; echo $?", "1\n"),
+            ("bash -o no-such-name -c 'echo no' 2>/dev/null; echo $?", "2\n"),
+            ("sh +c 'echo no' 2>/dev/null; echo $?", "2\n"),
             (
                 "bash -euo pipefail -c 'false | true; echo no'; echo $?",
                 "1\n",
@@ -11953,6 +11955,23 @@ fn set_options_come_before_the_script() {
 // ── bash scripts ────────────────────────────────────────────────────
 
 #[test]
+fn a_script_runs_its_own_exit_trap_when_it_ends() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        assert_prints(&[
+            (
+                "echo 'trap \"echo bye \\$?\" EXIT; echo hi; exit 3' > /tmp/s; bash /tmp/s; echo $?",
+                "hi\nbye 3\n3\n",
+            ),
+            ("sh -c 'trap \"echo bye\" EXIT; echo hi'", "hi\nbye\n"),
+            // The caller's trap is not the script's.
+            ("trap 'echo mine' EXIT; sh -c 'echo hi'; echo after", "hi\nafter\nmine\n"),
+        ])
+        .await;
+    }));
+}
+
+#[test]
 fn bash_runs_a_script_as_sh_does() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
@@ -11965,7 +11984,10 @@ fn bash_runs_a_script_as_sh_does() {
                 "bash -c 'echo $0'; bash -c 'echo \"$0 $1\"' n a",
                 "bash\nn a\n",
             ),
-            ("command -v bash && which bash", "bash\nbash\n"),
+            (
+                "command -v bash && which bash && type bash && hash bash",
+                "bash\nbash\nbash is a shell builtin\n",
+            ),
             (
                 "echo 'echo $BASH_SOURCE' > /tmp/s; . /tmp/s; echo \"[$BASH_SOURCE]\"",
                 "/tmp/s\n[]\n",
@@ -11986,8 +12008,9 @@ fn a_shell_without_a_file_reads_its_script_from_stdin() {
             ),
             ("echo 'echo \"$0 $1\"' | bash -s -- -a", "bash -a\n"),
             ("bash <<'E'\nexit 3\nE\necho $?", "3\n"),
-            // The script is read to its end first, so its commands find stdin empty.
-            ("printf 'cat\\necho end\\n' | sh", "end\n"),
+            // The script is read to its end first, so a command finds stdin empty.
+            ("printf 'wc -l\\necho end\\n' | sh", "0\nend\n"),
+            ("printf 'read x || echo end\\n' | sh", "end\n"),
             // With no stdin there is no script.
             ("sh; echo $?", "0\n"),
         ])
@@ -12184,6 +12207,16 @@ async fn run_on_open_stdin(
 }
 
 #[test]
+fn a_shell_without_a_file_does_not_wait_for_outside_input() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let script = "sh; bash -s a; echo \"after $?\"";
+        let (_, out) = run_on_open_stdin(script, OpenStdin::Outside, b"echo no\n").await;
+        assert_eq!((&*out.stdout, &*out.stderr), ("after 0\n", ""));
+    }));
+}
+
+#[test]
 fn a_read_from_stdin_with_no_end_stops_at_the_deadline() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
@@ -12199,9 +12232,12 @@ fn a_read_from_stdin_with_no_end_stops_at_the_deadline() {
                 "grep x",
                 "grep x; touch /tmp/after",
                 "lua -e 'io.write(\"ran\")'; touch /tmp/after",
+                "sh; touch /tmp/after",
                 "x=$(cat); touch /tmp/after",
             ] {
-                if matches!(stdin, OpenStdin::Outside) && script.starts_with("lua") {
+                if matches!(stdin, OpenStdin::Outside)
+                    && (script.starts_with("lua") || script.starts_with("sh;"))
+                {
                     continue;
                 }
                 let started = std::time::Instant::now();

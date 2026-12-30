@@ -155,7 +155,7 @@ pub(crate) async fn lookup_command(
     if is_special(name)
         || crate::builtins::lookup(name).is_some()
         || crate::commands::lookup(name).is_some()
-        || (!function && (name == "bash" || command_fallback::serves(os, name)))
+        || (!function && command_fallback::is_listed(os, name))
     {
         return Some(CommandLookup::Builtin);
     }
@@ -252,7 +252,7 @@ async fn resolve_executable(
 /// | Option | Effect |
 /// | --- | --- |
 /// | `-c` | Runs the first word after the options as the script. The next word is `$0`. |
-/// | `-s`, or no FILE | Reads the whole script from stdin before it runs. |
+/// | `-s`, or no FILE | Reads the whole script from stdin before it runs. Input from outside the shell is empty, as for `lua`. |
 /// | `-e`, `-u`, `-x`, `-o NAME`, and each with `+` | As in `set`. |
 /// | `-`, `--` | Ends the options. |
 async fn run_script(os: Arc<dyn Kernel>, proc: &mut Process, args: &[String]) -> i32 {
@@ -268,10 +268,17 @@ async fn run_script(os: Arc<dyn Kernel>, proc: &mut Process, args: &[String]) ->
         let (sign, flags) = option.split_at(1);
         let known = if sign == "-" { "euxocs" } else { "euxo" };
         let names = flags.matches('o').count();
-        if !flags.chars().all(|flag| known.contains(flag)) || names > words.len() {
+        if !flags.chars().all(|flag| known.contains(flag)) {
             // An option is not a script path, so `sh --help` is not looked up as a file.
             proc.err_msg(&format!(
-                "{}: {option}: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside",
+                "{}: {option}: option not supported; use sh FILE or sh -c CMD",
+                proc.arg0
+            ));
+            return 2;
+        }
+        if names > words.len() {
+            proc.err_msg(&format!(
+                "{}: {option}: option requires an argument",
                 proc.arg0
             ));
             return 2;
@@ -300,7 +307,10 @@ async fn run_script(os: Arc<dyn Kernel>, proc: &mut Process, args: &[String]) ->
     let file = words.split_first().filter(|_| !from_stdin);
     let (script, args) = match file {
         Some((path, args)) => (path.clone(), args),
-        None if proc.has_fd(STDIN) => (proc.arg0.clone(), words),
+        // Input fed from outside the shell can stay open, so it reads as empty here.
+        None if proc.has_fd(STDIN) && !proc.reads_outside_input(STDIN) => {
+            (proc.arg0.clone(), words)
+        }
         None => return 0,
     };
     let content = async {
@@ -317,6 +327,9 @@ async fn run_script(os: Arc<dyn Kernel>, proc: &mut Process, args: &[String]) ->
         Ok(content) => {
             if file.is_some() {
                 proc.set_plain_env("BASH_SOURCE", &script);
+            } else {
+                // The script took all of stdin, so its commands read the end.
+                proc.set_channel_reader(STDIN, os::pipe(1).1);
             }
             run_sourced(os, proc, &content, &script, script.clone(), args).await
         }
@@ -340,7 +353,8 @@ async fn run_sourced(
     let saved_args = std::mem::replace(&mut proc.args, args.to_vec());
     let saved_arg0 = std::mem::replace(&mut proc.arg0, arg0);
     proc.depth += 1;
-    let (exit, _) = execute_source_file(os, proc, content, Some(origin)).await;
+    let (exit, _) = execute_source_file(os.clone(), proc, content, Some(origin)).await;
+    run_exit_trap(os, proc).await;
     proc.depth -= 1;
     proc.args = saved_args;
     proc.arg0 = saved_arg0;
@@ -360,13 +374,17 @@ pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i
     } else {
         execute_with_reader(os.clone(), proc, input, &mut |_| None).await
     };
-    // Run EXIT trap if one is set (only at top-level depth)
-    if proc.depth == 0
-        && let Some(cmd) = proc.traps.remove("EXIT")
-    {
-        let _ = Box::pin(execute_with_reader(os, proc, &cmd, &mut |_| None)).await;
+    if proc.depth == 0 {
+        run_exit_trap(os, proc).await;
     }
     result
+}
+
+/// Run the action that `trap ... EXIT` set, once.
+async fn run_exit_trap(os: Arc<dyn Kernel>, proc: &mut Process) {
+    if let Some(cmd) = proc.traps.remove("EXIT") {
+        let _ = Box::pin(execute_with_reader(os, proc, &cmd, &mut |_| None)).await;
+    }
 }
 
 /// Execute and capture all stdout/stderr output. Returns (exit_code, stdout, stderr).
@@ -4654,6 +4672,7 @@ async fn run_pipeline(
                 state_proc.arg0 = name.clone();
                 // A child shell starts with only the exported variables.
                 state_proc.keep_exported_only();
+                state_proc.traps.clear();
                 // A child shell starts with default options, not the parent's `set` flags,
                 // and a tested context around `sh` doesn't reach the child's own `set -e`.
                 state_proc.opt_errexit = false;
