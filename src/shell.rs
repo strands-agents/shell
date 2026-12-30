@@ -1348,7 +1348,29 @@ async fn create_dir_recursive(kernel: &dyn Kernel, proc: &Process, path: &str) -
 
 #[cfg(test)]
 mod tests {
-    use super::parent_dir;
+    use super::{Shell, parent_dir};
+    use crate::prelude::*;
+
+    #[command("crashes")]
+    async fn cmd_crashes(_os: &dyn Kernel, _args: &[String]) -> CommandResult {
+        panic!("a bug in this command")
+    }
+
+    #[tokio::test]
+    async fn a_command_that_panics_fails() {
+        let local = tokio::task::LocalSet::new();
+        let out = local
+            .run_until(async {
+                let mut shell = Shell::builder().build().unwrap();
+                shell.run("crashes && echo went on; echo $?").await
+            })
+            .await;
+        assert_eq!(out.stdout, "1\n");
+        assert_eq!(
+            out.stderr,
+            "strands-shell: a command stopped on an internal error\n"
+        );
+    }
 
     #[test]
     fn parent_dir_of_root_is_none() {
