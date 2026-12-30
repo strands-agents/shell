@@ -354,7 +354,7 @@ async fn run_sourced(
     let saved_arg0 = std::mem::replace(&mut proc.arg0, arg0);
     proc.depth += 1;
     let (exit, _) = execute_source_file(os.clone(), proc, content, Some(origin)).await;
-    run_exit_trap(os, proc).await;
+    let exit = run_exit_trap(os, proc, exit).await;
     proc.depth -= 1;
     proc.args = saved_args;
     proc.arg0 = saved_arg0;
@@ -366,7 +366,7 @@ async fn run_sourced(
 pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i32, bool) {
     proc.pending_exit = false;
     proc.refused_array = false;
-    let result = if proc.max_input > 0 && input.len() > proc.max_input {
+    let (mut code, exits) = if proc.max_input > 0 && input.len() > proc.max_input {
         proc.err_msg("strands-shell: input too large");
         (1, false)
     } else if input.contains('\n') {
@@ -375,15 +375,23 @@ pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i
         execute_with_reader(os.clone(), proc, input, &mut |_| None).await
     };
     if proc.depth == 0 {
-        run_exit_trap(os, proc).await;
+        code = run_exit_trap(os, proc, code).await;
     }
-    result
+    (code, exits)
 }
 
-/// Run the action that `trap ... EXIT` set, once.
-async fn run_exit_trap(os: Arc<dyn Kernel>, proc: &mut Process) {
-    if let Some(cmd) = proc.traps.remove("EXIT") {
-        let _ = Box::pin(execute_with_reader(os, proc, &cmd, &mut |_| None)).await;
+/// Run the action that `trap ... EXIT` set, once, and return the status that the shell ends with:
+/// that of an `exit` in the action, or `code`.
+async fn run_exit_trap(os: Arc<dyn Kernel>, proc: &mut Process, code: i32) -> i32 {
+    let Some(action) = proc.traps.remove("EXIT") else {
+        return code;
+    };
+    proc.exit_before_trap = Some(code);
+    let result = Box::pin(execute_with_reader(os, proc, &action, &mut |_| None)).await;
+    proc.exit_before_trap = None;
+    match result {
+        (status, true) => status,
+        _ => code,
     }
 }
 
@@ -3832,7 +3840,7 @@ async fn execute_pipeline_checked(
                         // so index defensively rather than `args[0]`.
                         args.first().and_then(|s| s.parse().ok()).unwrap_or(1)
                     } else {
-                        proc.last_exit
+                        proc.exit_before_trap.unwrap_or(proc.last_exit)
                     };
                     return Err(ControlFlow::Exit(n));
                 }

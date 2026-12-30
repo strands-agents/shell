@@ -228,6 +228,8 @@ pub struct Process {
     pub env: Arc<HashMap<String, String>>,
     pub functions: Arc<HashMap<String, crate::parser::CommandLine>>,
     pub last_exit: i32,
+    /// The status before the running EXIT trap, which a plain `exit` in it keeps.
+    pub(crate) exit_before_trap: Option<i32>,
     pub arg0: String,
     pub args: Vec<String>,
     /// Shell option flags.
@@ -492,6 +494,7 @@ impl Process {
             env: Arc::new(env),
             functions: Arc::new(HashMap::new()),
             last_exit: 0,
+            exit_before_trap: None,
             arg0: "lash".into(),
             args: Vec::new(),
             opt_errexit: false,
@@ -548,6 +551,7 @@ impl Process {
             env: Arc::new(HashMap::new()),
             functions: Arc::new(HashMap::new()),
             last_exit: 0,
+            exit_before_trap: None,
             arg0: String::new(),
             args: Vec::new(),
             opt_errexit: false,
@@ -664,6 +668,7 @@ impl Process {
             env: self.env.clone(),
             functions: self.functions.clone(),
             last_exit: self.last_exit,
+            exit_before_trap: None,
             arg0: self.arg0.clone(),
             args: self.args.clone(),
             opt_errexit: self.opt_errexit,

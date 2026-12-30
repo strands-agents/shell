@@ -11963,7 +11963,13 @@ fn a_script_runs_its_own_exit_trap_when_it_ends() {
                 "echo 'trap \"echo bye \\$?\" EXIT; echo hi; exit 3' > /tmp/s; bash /tmp/s; echo $?",
                 "hi\nbye 3\n3\n",
             ),
-            ("sh -c 'trap \"echo bye\" EXIT; echo hi'", "hi\nbye\n"),
+            ("sh -c 'trap \"echo bye\" 0; echo hi'", "hi\nbye\n"),
+            // An `exit` in the trap sets the status, and one without a number keeps it.
+            ("sh -c 'trap \"exit 5\" EXIT; echo hi'; echo $?", "hi\n5\n"),
+            (
+                "sh -c 'trap \"echo bye; exit\" EXIT; exit 3'; echo $?",
+                "bye\n3\n",
+            ),
             // The caller's trap is not the script's.
             ("trap 'echo mine' EXIT; sh -c 'echo hi'; echo after", "hi\nafter\nmine\n"),
         ])
