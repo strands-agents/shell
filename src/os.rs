@@ -1617,21 +1617,6 @@ pub trait Kernel: Send + Sync {
     }
     /// Check if a path is an executable file.
     async fn is_executable(&self, proc: &Process, path: &str) -> bool;
-    /// Expand a glob pattern relative to the process cwd. Returns sorted matches. The default
-    /// returns none.
-    ///
-    /// The shell never calls this, so a check made only here has no effect on wildcards. Make it
-    /// in [`Kernel::list_dir`] and [`Kernel::try_stat`]. Implementing this method gives no
-    /// deprecation warning; only calling it does.
-    ///
-    /// An implementation can return an incomplete list once a limit is reached, so call
-    /// [`Process::check_limits`] before using the matches.
-    #[deprecated(
-        note = "the shell never calls this; it expands wildcards through `list_dir` and `try_stat`, so move any check there"
-    )]
-    async fn glob(&self, _proc: &Process, _pattern: &str) -> Vec<String> {
-        Vec::new()
-    }
     /// Check if a file descriptor refers to a terminal.
     fn isatty(&self, fd: i32) -> bool;
     /// Remove a file.

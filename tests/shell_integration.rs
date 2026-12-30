@@ -14340,7 +14340,7 @@ expect!(
     "x"
 );
 
-// ── glob matching (vfs_kernel.rs glob_vfs, glob_match) ──────────────
+// ── glob matching (exec.rs glob_expand, glob_match) ──────────────
 
 expect!(
     glob_star_v3,

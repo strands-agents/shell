@@ -769,9 +769,9 @@ fn mkdir_p_looks_up_each_ancestor_once() {
     assert_eq!(kernel.lookups_of("/work"), 2, "existing /work");
 }
 
-/// `MemKernel` has no `glob`: a kernel gets wildcards from `list_dir` alone.
+/// A kernel has no method of its own for wildcards.
 #[test]
-fn wildcards_expand_on_a_kernel_without_glob() {
+fn wildcards_expand_on_a_custom_kernel() {
     let mut shell = shell_over(&MemKernel::new());
     let out = block_on(shell.run("echo *.txt /work/n*"));
     assert_eq!(out.stdout, "notes.txt /work/notes.txt\n");
