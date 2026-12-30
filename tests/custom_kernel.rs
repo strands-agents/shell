@@ -315,9 +315,9 @@ impl Kernel for MemKernel {
 }
 
 /// A `MemKernel` that records each path lookup and listing, answers [`Kernel::try_stat`]
-/// with one lookup, and refuses to list each folder named `private*`. Without `knows_files`, it
-/// lists no entry as a regular file. After `reads_left` listings, lookups and opens it refuses the
-/// rest.
+/// with one lookup, and refuses to list each folder named `private*`. It looks up
+/// `/work/vanished` as missing. Without `knows_files`, it lists no entry as a regular file. After
+/// `reads_left` listings, lookups and opens it refuses the rest.
 struct CountingKernel {
     inner: Arc<MemKernel>,
     lookups: Mutex<Vec<String>>,
@@ -418,6 +418,9 @@ impl Kernel for CountingKernel {
         self.spend_read(&abs)?;
         if lookup_refused(&abs) {
             return Err(refused(&abs));
+        }
+        if abs == "/work/vanished" {
+            return Err(not_found());
         }
         let stat = self.inner.stat(proc, &abs).await;
         if stat.exists {
@@ -947,6 +950,21 @@ fn a_refused_folder_is_left_out_and_reported() {
             "{command}"
         );
     }
+}
+
+/// A name that is listed but missing when looked up stays, as nothing looks it up. Only a pattern
+/// that ends in `/` does, and leaves it out.
+#[test]
+fn a_listed_match_that_is_missing_keeps_its_name() {
+    let kernel = CountingKernel::new();
+    let dir = "/work/vanished".to_string();
+    kernel.inner.tree.lock().unwrap().dirs.insert(dir.clone());
+    let (out, lookups) = run_with_wildcards_on(kernel, "echo van*; echo van*/");
+    assert_eq!(
+        (out.stdout.as_str(), out.stderr.as_str()),
+        ("vanished\nvan*/\n", "")
+    );
+    assert_eq!(lookups, ["list /work", "list /work", &dir]);
 }
 
 /// A kernel that cannot tell which entries are files is asked to list them, and its answer for a
