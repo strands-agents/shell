@@ -18167,6 +18167,35 @@ fn wildcards_expand_in_a_direct_bind() {
     }));
 }
 
+/// The matches of `*/` end in a slash, which is not part of the folder's name.
+#[test]
+fn mv_and_cp_keep_the_name_of_each_folder_that_a_wildcard_matches() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_wildcard_mv_cp");
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/w")
+            .build()
+            .unwrap();
+        for folder in ["/tmp/m", "/w"] {
+            for (command, left) in [("cp -r", "../src/api ../src/web"), ("mv", "../src/*")] {
+                let out = shell
+                    .run(&format!(
+                        "mkdir -p {folder}/src/api {folder}/src/web {folder}/dst; cd {folder}/src; \
+                         echo a > api/a.c; echo w > web/w.c; {command} */ ../dst; echo $?; \
+                         cd ../dst; echo */*; echo ../src/*; cd ..; rm -r src dst"
+                    ))
+                    .await;
+                assert_eq!(
+                    (out.stdout.as_str(), out.stderr.as_str()),
+                    (format!("0\napi/a.c web/w.c\n{left}\n").as_str(), ""),
+                    "{command} in {folder}"
+                );
+            }
+        }
+    }));
+}
+
 #[test]
 fn a_file_pattern_with_a_named_class_stays_as_typed() {
     let (rt, local) = rt();

@@ -70,7 +70,7 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
             continue;
         }
         let target = if dest_is_dir {
-            let name = src.rsplit('/').next().unwrap_or(src);
+            let name = src.trim_end_matches('/').rsplit('/').next().unwrap_or(src);
             format!("{}/{}", dest, name)
         } else {
             dest.clone()
