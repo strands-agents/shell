@@ -1,0 +1,27 @@
+status: 0
+stderr: empty
+--- stdout
+y
+X
+X
+aXb
+[X
+aXbXc
+x---
+c
+d
+a
+b
+a
+b
+c
+d
+e
+-removed
+ context
+?
++added
+-removed
+ context
++<+x>
+Q

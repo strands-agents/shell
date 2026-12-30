@@ -1,0 +1,8 @@
+printf '1\n2\n3\n4\n' | sed '2,2d'
+printf '1\n2\n3\n4\n' | sed -n '2,2p'
+printf '1\n2\n3\n4\n5\n' | sed '4,2d'
+printf 'x\n2\nx\n4\n5\n' | sed '/x/,1d'
+printf 'a\nb\nc\n' | sed '2,2!d'
+printf '1\n2\n3\n4\n5\n' | sed -e '3d' -e '2,3s/$/x/'
+printf '1\n2\n3\n4\n' | sed '2,3c new'
+printf 'foo\nfoo\n' | sed '0,/foo/s/foo/bar/'
