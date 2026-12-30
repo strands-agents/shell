@@ -3824,6 +3824,73 @@ fn compound_pipe_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+#[test]
+fn substitution_stderr_from_cli() {
+    let dir = TestDir::new("substitution_stderr_cli");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("-c")
+        .arg(
+            "x=$(ls /nonexistent-dir); echo \"rc=$?\"; x=$(nosuchcmd); echo \"rc=$?\"; \
+             f() { echo ferr >&2; echo fout; }; x=$(f; y=$(echo inner >&2)); echo \"x=$x\"; \
+             x=$({ echo cap >&2; } 2>&1; ls /nonexistent-dir 2>/dev/null); echo \"x=$x\"",
+        )
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "rc=2\nrc=127\nx=fout\nx=cap\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ls: cannot access '/nonexistent-dir': No such file or directory\n\
+         strands-shell: nosuchcmd: command not found\nferr\ninner\n"
+    );
+    assert!(out.status.success());
+}
+
+expect_output!(
+    substitution_stderr_reaches_output,
+    "x=$(ls /nonexistent-dir); echo \"rc=$?\"; x=$(nosuchcmd); echo \"rc=$?\"; \
+     f() { echo ferr >&2; echo fout; }; x=$(f; y=$(echo inner >&2)); echo \"x=$x\"; \
+     x=$({ echo cap >&2; } 2>&1; ls /nonexistent-dir 2>/dev/null); echo \"x=$x\"",
+    "rc=2\nrc=127\nx=fout\nx=cap\n",
+    "ls: cannot access '/nonexistent-dir': No such file or directory\n\
+     strands-shell: nosuchcmd: command not found\nferr\ninner\n",
+    0
+);
+
+#[test]
+fn substitution_limit_message_is_printed_once() {
+    let script = "x=$(x=$(x=$(x=$(x=$(echo hi)))))";
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().max_depth(3).build().unwrap();
+        let out = shell.run(script).await;
+        assert_eq!(
+            out.stderr,
+            "strands-shell: maximum recursion depth exceeded\n"
+        );
+    }));
+
+    let dir = TestDir::new("substitution_limit_once_cli");
+    let config = dir.join("limits.toml");
+    std::fs::write(&config, "[limits]\nmax_depth = 3\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_strands-shell"))
+        .arg("--config")
+        .arg(&config)
+        .arg("-c")
+        .arg(script)
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "strands-shell: maximum recursion depth exceeded\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
 /// Runs `script` through the CLI binary and returns its stdout (#383).
 fn compound_pipe_into_function_cli(name: &str, script: &str) -> String {
     let dir = TestDir::new(name);
@@ -7795,6 +7862,35 @@ fn timeout_still_fires_within_a_command() {
     }));
 }
 
+expect_streams!(
+    sleep_rejects_a_nan_or_negative_interval,
+    "sleep nan; echo $?; sleep -- -1; echo $?",
+    "1\n1\n",
+    "strands-shell: sleep: invalid time interval 'nan'\n\
+     strands-shell: sleep: invalid time interval '-1'\n"
+);
+
+// GNU sleep waits forever for an interval too long to represent.
+#[test]
+fn timeout_interrupts_a_sleep_too_long_for_a_duration() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for interval in ["inf", "1e300", "18446744073709551615"] {
+            let mut shell = Shell::builder()
+                .timeout(std::time::Duration::from_millis(100))
+                .build()
+                .unwrap();
+            let out = shell.run(&format!("sleep {interval}")).await;
+            assert_eq!(out.status, 1, "sleep {interval}");
+            assert_eq!(
+                out.stderr.trim(),
+                "strands-shell: sleep: execution timeout exceeded",
+                "sleep {interval}"
+            );
+        }
+    }));
+}
+
 // A sleep cut short by the deadline did not happen, so it must fail
 // with the timeout error rather than exit 0.
 #[test]
@@ -8303,6 +8399,113 @@ fn max_depth_blocks_deep_eval() {
         );
     }));
 }
+
+// ── nesting limit ─────────────────────────────────────────────────
+
+/// `{ }` groups around `echo in`, using `levels` levels of nesting. The command line is the first.
+fn nesting_groups(levels: usize) -> String {
+    let groups = levels - 1;
+    format!("{}echo in{}", "{ ".repeat(groups), "; }".repeat(groups))
+}
+
+/// The most levels one command may use.
+const NESTING_LIMIT: usize = 32;
+
+#[test]
+fn nesting_at_the_limit_runs() {
+    // Running a level takes more stack than parsing it, so this test uses its own larger thread.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let (rt, local) = rt();
+            rt.block_on(local.run_until(async {
+                let mut shell = Shell::builder().build().unwrap();
+                let out = shell.run(&nesting_groups(NESTING_LIMIT)).await;
+                assert_eq!(out.stdout, "in\n");
+                assert_eq!(out.status, 0);
+            }));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn nesting_over_the_limit_is_an_error_and_the_shell_goes_on() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run(&nesting_groups(NESTING_LIMIT + 1)).await;
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.stderr, "strands-shell: nesting too deep\n");
+        assert_eq!(out.status, 1);
+        let out = shell.run("echo next").await;
+        assert_eq!(out.stdout, "next\n");
+        assert_eq!(out.status, 0);
+    }));
+}
+
+shell_test!(
+    nesting_over_the_limit_names_the_line,
+    &format!("echo first\n{}", nesting_groups(NESTING_LIMIT + 1)),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "first\n");
+        assert_eq!(out.stderr, "strands-shell: line 2: nesting too deep\n");
+        assert_eq!(out.status, 1);
+    }
+);
+
+shell_test!(
+    nesting_over_the_limit_in_a_substitution_is_empty,
+    &format!("echo \"[$({})]\"", nesting_groups(NESTING_LIMIT + 1)),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "[]\n");
+    }
+);
+
+shell_test!(
+    nesting_over_the_limit_in_eval_is_an_error,
+    &format!(
+        "eval '{}'; echo \"status $?\"",
+        nesting_groups(NESTING_LIMIT + 1)
+    ),
+    |_shell: &mut Shell, out: strands_shell::Output| {
+        assert_eq!(out.stdout, "status 1\n");
+        assert_eq!(out.stderr, "strands-shell: nesting too deep\n");
+    }
+);
+
+/// `command` with a here-document whose body nests `${v:-x}` to `levels` levels.
+fn nesting_heredoc(command: &str, levels: usize) -> String {
+    format!(
+        "{command} <<E\n{}x{}\nE\n",
+        "${v:-".repeat(levels),
+        "}".repeat(levels)
+    )
+}
+
+#[test]
+fn nesting_over_the_limit_in_a_heredoc_stops_the_command() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run(&nesting_heredoc("echo ran", NESTING_LIMIT + 1))
+            .await;
+        assert_eq!(out.stderr, "strands-shell: nesting too deep\n");
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.status, 1);
+        let out = shell.run("echo next").await;
+        assert_eq!(out.stdout, "next\n");
+        assert_eq!(out.status, 0);
+    }));
+}
+
+expect!(
+    nesting_at_the_limit_in_a_heredoc_expands,
+    &nesting_heredoc("cat", NESTING_LIMIT),
+    "x"
+);
 
 // ── sort from multiple files ──────────────────────────────────────
 expect!(
@@ -9774,6 +9977,16 @@ expect!(
 // ── set builtin: additional coverage ──────────────────────────────
 expect!(set_positional, "set -- a b c; echo $1 $2 $3", "a b c");
 expect!(set_positional_count, "set -- x y; echo $#", "2");
+expect!(
+    positional_two_digit_braced,
+    "set -- a b c d e f g h i jjjj k; echo \"${10} ${11} ${12:-none} [${12:+set}] ${#10} $10\"",
+    "jjjj k none [] 4 a0"
+);
+expect!(
+    positional_two_digit_in_function,
+    "f() { echo \"${10}\"; }; f 1 2 3 4 5 6 7 8 9 TEN",
+    "TEN"
+);
 expect!(set_dash_reset, "set -e; set +e; false; echo ok", "ok");
 
 // ── cd: additional coverage ───────────────────────────────────────
@@ -12973,6 +13186,58 @@ fn vfs_glob_nested_dir() {
     }));
 }
 
+/// Run the commands in a new shell and return the last output, or fail after 10 seconds. The shell
+/// has its own thread, so that a slow command fails the test instead of holding it up.
+fn run_within_10s(commands: [String; 2]) -> strands_shell::Output {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (rt, local) = rt();
+        rt.block_on(local.run_until(async {
+            let mut shell = Shell::builder().build().unwrap();
+            shell.run(&commands[0]).await;
+            tx.send(shell.run(&commands[1]).await)
+        }))
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+}
+
+#[test]
+fn vfs_glob_many_stars_without_a_match() {
+    let name = "a".repeat(64);
+    let pattern = format!("{}b", "*?".repeat(20));
+    let out = run_within_10s([
+        format!("mkdir /tmp/gs && touch /tmp/gs/{name}"),
+        format!("cd /tmp/gs; p='{pattern}'; echo $p"),
+    ]);
+    assert_eq!(out.stdout, format!("{pattern}\n"));
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 0);
+}
+
+// The substitution uses up the time limit, so `*` is expanded after it has passed. Whatever that
+// expansion returns, it never reaches the command.
+#[test]
+fn vfs_glob_after_the_time_limit_does_not_run_the_command() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        shell.run("mkdir /tmp/gl && touch /tmp/gl/a").await;
+        let out = shell.run("cd /tmp/gl; echo $(sleep 5) *").await;
+        assert_eq!(out.stdout, "");
+        assert!(
+            out.stderr
+                .lines()
+                .any(|line| line == "strands-shell: execution timeout exceeded"),
+            "{:?}",
+            out.stderr
+        );
+        assert_eq!(out.status, 1);
+    }));
+}
+
 // ── exec.rs: remaining uncovered areas ──────────────────────────────
 
 // Nested $(()) in word expansion (lines 457-460)
@@ -13718,6 +13983,13 @@ expect!(
     "3 /tmp/wcb"
 );
 expect!(wc_stdin_lines_v2, "printf 'a\\nb\\n' | wc -l", "2");
+expect_output!(
+    wc_prints_a_single_count_of_a_single_input_unpadded,
+    "printf 'a\\nb\\n' > f; n=$(wc -l < f); echo \"[$n]\" $((n+1)); wc -c f",
+    "[2] 3\n4 f\n",
+    "",
+    0
+);
 expect!(
     wc_multiple_files,
     "echo a > /tmp/wm1 && echo bb > /tmp/wm2 && wc -c /tmp/wm1 /tmp/wm2 | tail -n 1",
@@ -13836,6 +14108,19 @@ expect!(
     "mkdir /tmp/ge && echo x > /tmp/ge/a.txt && echo x > /tmp/ge/b.log && grep -r --exclude '*.log' x /tmp/ge",
     "/tmp/ge/a.txt:x"
 );
+
+#[test]
+fn grep_include_glob_many_stars_without_a_match() {
+    let name = "a".repeat(64);
+    let pattern = format!("{}b", "*?".repeat(20));
+    let out = run_within_10s([
+        format!("mkdir /tmp/gm && echo x > /tmp/gm/{name}"),
+        format!("grep -r --include '{pattern}' x /tmp/gm"),
+    ]);
+    assert_eq!(out.stdout, "");
+    assert_eq!(out.stderr, "");
+    assert_eq!(out.status, 1);
+}
 
 // ── ls coverage ─────────────────────────────────────────────────────
 

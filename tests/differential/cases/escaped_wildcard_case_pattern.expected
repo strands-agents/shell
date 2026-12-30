@@ -1,0 +1,15 @@
+status: 0
+stderr: empty
+--- stdout
+star
+other
+question
+other
+bracket
+other
+star-prefix
+other
+member
+other
+cond-star
+cond-other

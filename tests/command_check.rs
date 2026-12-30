@@ -8,11 +8,15 @@
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use strands_shell::Shell;
+use strands_shell::exec::execute_capture;
+use strands_shell::mcp_client::{McpClient, NamedMcpClient};
 use strands_shell::os::{
     CommandContext, CommandFallback, CommandRequest, DirEntry, Fd, FileStat, HttpRequest,
     HttpResponse, Kernel, OpenFlags, Process,
@@ -1050,4 +1054,470 @@ fn a_refused_command_stage_stops_the_pipeline_before_any_stage_runs() {
         assert!(ran.lock().unwrap().is_empty());
         assert_eq!(shell.run("test -e /tmp/first").await.status, 1);
     });
+}
+
+/// A stdio server with three tools. It appends each line it reads after `tools/list` to
+/// the file its first argument names, and then answers it: `flagged` with a result marked
+/// `isError`, `failing` with an error reply, and anything else with the text `called`.
+#[cfg(unix)]
+const TOOLS_SERVER: &str = r#"read -r l
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0"}}}'
+read -r l
+read -r l
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{}},{"name":"flagged","inputSchema":{}},{"name":"failing","inputSchema":{}}]}}'
+id=3
+while read -r l; do
+  printf '%s\n' "$l" >> "$1"
+  case "$l" in
+    *'"name":"flagged"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"flagged by the tool\"}]}}" ;;
+    *'"name":"failing"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"the tool failed\"}}" ;;
+    *) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"called\"}]}}" ;;
+  esac
+  id=$((id + 1))
+done
+"#;
+
+/// Start [`TOOLS_SERVER`] writing the lines it reads to `log`, and run `script` in a Lua
+/// VM whose `tools` module is that server, under a kernel that refuses `denied` and, with
+/// `fail_record`, fails every `command_finished`. Returns the clients too, so the caller
+/// can go on talking to the server.
+#[cfg(unix)]
+async fn run_lua_with_tools_logging_to(
+    denied: &'static [&'static str],
+    fail_record: bool,
+    script: &str,
+    log: &str,
+) -> (i32, String, String, Vec<Event>, Rc<Vec<NamedMcpClient>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let inner = Shell::builder().build().unwrap().kernel().clone();
+    let kernel: Arc<dyn Kernel> = Arc::new(CheckingKernel {
+        inner,
+        events: events.clone(),
+        denied,
+        fail_record,
+    });
+    let args = strings(&["-c", TOOLS_SERVER, "sh", log]);
+    let client = McpClient::start("/bin/sh", &args).await.unwrap();
+    let clients = Rc::new(vec![NamedMcpClient {
+        module_name: "tools".to_string(),
+        client,
+    }]);
+    strands_shell::io::set_mcp_clients(clients.clone());
+    let mut proc = kernel.new_process();
+    let command = format!("lua -e '{script}'");
+    let (status, out, err) = execute_capture(kernel, &mut proc, &command).await;
+    let events = events.lock().unwrap().clone();
+    (status, out, err, events, clients)
+}
+
+/// Run `script` in a Lua VM whose `tools` module is [`TOOLS_SERVER`], under a kernel that
+/// refuses `denied`.
+#[cfg(unix)]
+fn run_lua_with_tools(
+    denied: &'static [&'static str],
+    script: &str,
+) -> (i32, String, String, Vec<Event>) {
+    block_on(async {
+        let (status, out, err, events, _clients) =
+            run_lua_with_tools_logging_to(denied, false, script, "/dev/null").await;
+        (status, out, err, events)
+    })
+}
+
+/// What one Lua script did with the tools of [`TOOLS_SERVER`].
+#[cfg(unix)]
+struct ToolRun {
+    status: i32,
+    stdout: String,
+    stderr: String,
+    /// The kernel's events for the `tools` module, in order.
+    events: Vec<Event>,
+    /// Every `tools/call` the server read while the script ran, in order, as
+    /// `(tool name, arguments)`.
+    received: Vec<(String, serde_json::Value)>,
+}
+
+/// Like [`run_lua_with_tools`], and also lists what the server read. After the script, one
+/// more call, to a tool named `end`, goes straight to the server; its reply shows that the
+/// server has read and logged everything sent before it.
+#[cfg(unix)]
+fn run_lua_listing_received_calls(denied: &'static [&'static str], script: &str) -> ToolRun {
+    run_lua_listing_received_calls_with(denied, false, script)
+}
+
+/// [`run_lua_listing_received_calls`] under a kernel that, with `fail_record`, fails every
+/// `command_finished`.
+#[cfg(unix)]
+fn run_lua_listing_received_calls_with(
+    denied: &'static [&'static str],
+    fail_record: bool,
+    script: &str,
+) -> ToolRun {
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let log = std::env::temp_dir().join(format!(
+        "lsh_tool_calls_{}_{}",
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&log, "").unwrap();
+    let (status, stdout, stderr, events) = block_on(async {
+        let (status, out, err, events, clients) =
+            run_lua_with_tools_logging_to(denied, fail_record, script, log.to_str().unwrap()).await;
+        clients[0]
+            .client
+            .call_tool("end", serde_json::json!({}))
+            .await
+            .unwrap();
+        (status, out, err, events)
+    });
+    let lines = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    let mut received: Vec<_> = lines
+        .lines()
+        .map(|line| {
+            let msg: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(msg["method"], "tools/call", "line: {line}");
+            (
+                msg["params"]["name"].as_str().unwrap().to_string(),
+                msg["params"]["arguments"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        received.pop(),
+        Some(("end".to_string(), serde_json::json!({}))),
+        "the server read: {lines}"
+    );
+    let events = events
+        .into_iter()
+        .filter(|e| match e {
+            Event::Check(p, ..) | Event::Finished(p, ..) | Event::Dropped(p, ..) => p == "tools",
+            Event::CheckFallback(..) => false,
+        })
+        .collect();
+    ToolRun {
+        status,
+        stdout,
+        stderr,
+        events,
+        received,
+    }
+}
+
+/// The whole of what `lua` wrote to stderr for an uncaught error, up to the Lua stack
+/// traceback that always follows the error's message.
+#[cfg(unix)]
+fn error_message(stderr: &str) -> &str {
+    let (message, _traceback) = stderr
+        .split_once("\nstack traceback:\n")
+        .unwrap_or_else(|| panic!("no traceback in stderr: {stderr}"));
+    message
+}
+
+/// The request the kernel sees for a call to `tool` of the `tools` module with `json`.
+#[cfg(unix)]
+fn tool_request(tool: &str, json: &str) -> (String, Vec<String>, PathBuf) {
+    (
+        "tools".to_string(),
+        strings(&[tool, json]),
+        PathBuf::from("/home/lash"),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_lua_tool_call_does_not_reach_the_server() {
+    let run = run_lua_listing_received_calls(
+        &["tools"],
+        r#"print(require("tools").echo({text = "hi"}))"#,
+    );
+    assert_eq!(run.received, []);
+    assert_eq!(
+        (run.status, run.stdout.as_str(), error_message(&run.stderr)),
+        (1, "", "tools.echo: denied by policy")
+    );
+    let (program, args, cwd) = tool_request("echo", r#"{"text":"hi"}"#);
+    assert_eq!(run.events, [Event::Check(program, args, cwd)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn allowed_lua_tool_call_is_checked_and_reported() {
+    let run = run_lua_listing_received_calls(&[], r#"print(require("tools").echo({text = "hi"}))"#);
+    assert_eq!(
+        run.received,
+        [("echo".to_string(), serde_json::json!({"text": "hi"}))]
+    );
+    assert_eq!(
+        (run.status, run.stdout.as_str(), run.stderr.as_str()),
+        (0, "called\n", "")
+    );
+    let (program, args, cwd) = tool_request("echo", r#"{"text":"hi"}"#);
+    assert_eq!(
+        run.events,
+        [
+            Event::Check(program.clone(), args.clone(), cwd.clone()),
+            Event::Finished(program, args, cwd, 0),
+        ]
+    );
+}
+
+/// A result the server marks `isError`, and an error reply, both fail the Lua call with
+/// the server's message and reach the kernel as status 1.
+#[cfg(unix)]
+#[test]
+fn lua_tool_call_that_fails_is_reported_with_status_1() {
+    for (tool, message) in [
+        ("flagged", "flagged by the tool"),
+        ("failing", "the tool failed"),
+    ] {
+        let script = format!(r#"print(require("tools").{tool}({{n = 1}}))"#);
+        let run = run_lua_listing_received_calls(&[], &script);
+        assert_eq!(
+            run.received,
+            [(tool.to_string(), serde_json::json!({"n": 1}))]
+        );
+        assert_eq!(
+            (run.status, run.stdout.as_str(), error_message(&run.stderr)),
+            (1, "", message),
+            "{tool}"
+        );
+        let (program, args, cwd) = tool_request(tool, r#"{"n":1}"#);
+        assert_eq!(
+            run.events,
+            [
+                Event::Check(program.clone(), args.clone(), cwd.clone()),
+                Event::Finished(program, args, cwd, 1),
+            ],
+            "{tool}"
+        );
+    }
+}
+
+/// When the kernel fails to record the result of a tool call, the Lua call fails with the
+/// kernel's error although the server has run the tool, and the script does not get the
+/// tool's result. Inside `pcall` the script can go on. This kernel fails to record every
+/// command, so the `lua` stage itself ends with 125 both times.
+#[cfg(unix)]
+#[test]
+fn lua_tool_call_fails_when_the_kernel_cannot_record_its_result() {
+    let run = run_lua_listing_received_calls_with(
+        &[],
+        true,
+        r#"print(require("tools").echo({text = "hi"}))"#,
+    );
+    assert_eq!(
+        run.received,
+        [("echo".to_string(), serde_json::json!({"text": "hi"}))]
+    );
+    assert_eq!(
+        (run.status, run.stdout.as_str(), error_message(&run.stderr)),
+        (125, "", "tools.echo: store unavailable")
+    );
+    let (program, args, cwd) = tool_request("echo", r#"{"text":"hi"}"#);
+    assert_eq!(
+        run.events,
+        [
+            Event::Check(program.clone(), args.clone(), cwd.clone()),
+            Event::Finished(program, args, cwd, 0),
+        ]
+    );
+
+    let run = run_lua_listing_received_calls_with(
+        &[],
+        true,
+        r#"print((pcall(require("tools").echo, {text = "hi"}))) print("went on")"#,
+    );
+    assert_eq!(
+        (run.status, run.stdout.as_str()),
+        (125, "false\nwent on\n"),
+        "stderr: {}",
+        run.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn abandoned_lua_tool_call_is_reported_as_dropped() {
+    let script = r#"local t = require("tools")
+local co = coroutine.create(function() return t.echo({text = "x"}) end)
+print(coroutine.resume(co))"#;
+    let (status, out, err, events) = run_lua_with_tools(&[], script);
+    assert_eq!(status, 0, "stdout: {out} stderr: {err}");
+    let request = (
+        "tools".to_string(),
+        vec!["echo".to_string(), r#"{"text":"x"}"#.to_string()],
+        PathBuf::from("/home/lash"),
+    );
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|e| match e {
+            Event::Finished(p, ..) | Event::Dropped(p, ..) => p == "tools",
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        [&Event::Dropped(request.0, request.1, request.2)],
+        "events: {events:?}"
+    );
+}
+
+/// Like [`run_lua_with_tools`], on its own thread, so a call that never ends fails the
+/// test after `secs` instead of stopping the suite.
+#[cfg(unix)]
+fn run_lua_with_tools_within(
+    script: &'static str,
+    secs: u64,
+) -> Option<(i32, String, String, Vec<Event>)> {
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(run_lua_with_tools(&[], script));
+    });
+    received.recv_timeout(Duration::from_secs(secs)).ok()
+}
+
+#[cfg(unix)]
+#[test]
+fn call_after_a_pending_call_in_a_live_coroutine_ends() {
+    let script = r#"local t = require("tools")
+local co = coroutine.create(function() return t.echo({text = "x"}) end)
+coroutine.resume(co)
+print(t.echo({text = "y"}))
+print(coroutine.resume(co))"#;
+    let (status, out, err, events) =
+        run_lua_with_tools_within(script, 10).expect("the second tool call ended");
+    assert_eq!(status, 0, "stdout: {out} stderr: {err}");
+    assert_eq!(out, "called\ntrue\tcalled\n", "events: {events:?}");
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, Event::Finished(p, ..) | Event::Dropped(p, ..) if p == "tools"))
+        .collect();
+    assert_eq!(reports.len(), 2, "events: {events:?}");
+    assert!(
+        reports.iter().all(|e| matches!(e, Event::Finished(.., 0))),
+        "events: {events:?}"
+    );
+}
+
+/// A call abandoned while its large request is still being written must not stop later
+/// calls to the same server.
+#[cfg(unix)]
+#[test]
+fn call_after_a_call_abandoned_mid_send_ends() {
+    let script = r#"local t = require("tools")
+local co = coroutine.create(function() return t.echo({text = string.rep("a", 300000)}) end)
+coroutine.resume(co)
+print(t.echo({text = "y"}))"#;
+    let (status, out, err, _) =
+        run_lua_with_tools_within(script, 15).expect("the second tool call ended");
+    assert_eq!(status, 0, "stdout: {out} stderr: {err}");
+    assert_eq!(out, "called\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn large_call_not_abandoned_ends() {
+    let script = r#"local t = require("tools")
+print(t.echo({text = string.rep("a", 300000)}))
+print(t.echo({text = "y"}))"#;
+    let (status, out, err, _) =
+        run_lua_with_tools_within(script, 15).expect("both tool calls ended");
+    assert_eq!(status, 0, "stdout: {out} stderr: {err}");
+    assert_eq!(out, "called\ncalled\n");
+}
+
+/// One call of a command hook: the hook, the program, and whether the request is a tool
+/// call.
+#[cfg(unix)]
+type Mark = (&'static str, String, bool);
+
+/// A kernel that records each call of a command hook.
+#[cfg(unix)]
+struct MarkKernel {
+    inner: Arc<dyn Kernel>,
+    marks: Arc<Mutex<Vec<Mark>>>,
+}
+
+#[cfg(unix)]
+impl MarkKernel {
+    fn mark(&self, hook: &'static str, request: &CommandRequest) {
+        self.marks.lock().unwrap().push((
+            hook,
+            request.program().to_string(),
+            request.is_tool_call(),
+        ));
+    }
+}
+
+#[cfg(unix)]
+forwarding_kernel!(MarkKernel {
+    async fn check_command(&self, request: &CommandRequest) -> io::Result<()> {
+        self.mark("check", request);
+        Ok(())
+    }
+
+    async fn command_finished(&self, request: &CommandRequest, _status: i32) -> io::Result<()> {
+        self.mark("finished", request);
+        Ok(())
+    }
+
+    fn command_dropped(&self, request: &CommandRequest) {
+        self.mark("dropped", request);
+    }
+});
+
+/// Run `command` in a shell whose `tools` module is [`TOOLS_SERVER`], and list what a
+/// [`MarkKernel`] recorded for the program `tools`.
+#[cfg(unix)]
+fn tool_call_marks(command: &str) -> Vec<(&'static str, bool)> {
+    let marks = Arc::new(Mutex::new(Vec::new()));
+    let inner = Shell::builder().build().unwrap().kernel().clone();
+    let kernel: Arc<dyn Kernel> = Arc::new(MarkKernel {
+        inner,
+        marks: marks.clone(),
+    });
+    let (status, _out, err) = block_on(async {
+        let args = strings(&["-c", TOOLS_SERVER, "sh", "/dev/null"]);
+        let client = McpClient::start("/bin/sh", &args).await.unwrap();
+        let clients = Rc::new(vec![NamedMcpClient {
+            module_name: "tools".to_string(),
+            client,
+        }]);
+        strands_shell::io::set_mcp_clients(clients.clone());
+        let mut proc = kernel.new_process();
+        execute_capture(kernel, &mut proc, command).await
+    });
+    assert_eq!(status, 0, "stderr: {err}");
+    let marks = marks.lock().unwrap();
+    marks
+        .iter()
+        .filter(|(_, program, _)| program == "tools")
+        .map(|(hook, _, tool_call)| (*hook, *tool_call))
+        .collect()
+}
+
+/// A kernel can tell a Lua tool call from a command with the module's name:
+/// `is_tool_call` is true for the tool call, in each hook, and false for the command.
+#[cfg(unix)]
+#[test]
+fn a_tool_call_is_marked_and_a_command_of_the_same_name_is_not() {
+    let marks = tool_call_marks(
+        r#"tools() { :; }; tools echo x; lua -e 'require("tools").echo({text = "hi"})'"#,
+    );
+    assert_eq!(
+        marks,
+        [
+            ("check", false),
+            ("finished", false),
+            ("check", true),
+            ("finished", true),
+        ]
+    );
+    let marks = tool_call_marks(
+        r#"lua -e 'local t = require("tools")
+local co = coroutine.create(function() return t.echo({text = "x"}) end)
+coroutine.resume(co)'"#,
+    );
+    assert_eq!(marks, [("check", true), ("dropped", true)]);
 }

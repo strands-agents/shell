@@ -1,0 +1,13 @@
+status: 0
+stderr: empty
+--- stdout
+aXbXcX abcabc abcabd
+abcabc
+aXbXcX abcabc
+banana
+aXbXcX abcabc abcabd banana notes.txt
+abcabc abcabd banana
+notes.txt
+a*b*c*z
+item: abcabc
+item: abcabd
