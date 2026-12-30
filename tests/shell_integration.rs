@@ -18050,7 +18050,8 @@ fn a_wildcard_stops_at_the_time_limit() {
             let path = format!("/tmp/{}{i}", "a".repeat(250));
             shell.write_file(&path, b"").await.unwrap();
         }
-        // Each name is slow to rule out, so the time limit has to be checked between names.
+        // Each name is slow to rule out, so the time limit has to be checked during the matching.
+        // The check between names and the one inside a match are each enough here.
         let pattern = format!("/tmp/*{}b", "a".repeat(125));
         let start = std::time::Instant::now();
         let out = shell.run(&format!("echo {pattern}; echo later")).await;
@@ -18135,13 +18136,16 @@ fn wildcards_expand_in_a_direct_bind() {
             mode(0o000).unwrap();
             // Root can list the folder all the same.
             let refused = std::fs::read_dir(&shut).is_err();
-            let out = shell.run("cd /w; echo */; echo */k").await;
+            let folders = shell.run("cd /w; echo */").await;
+            let out = shell.run("cd /w; echo */k").await;
             mode(0o755).unwrap();
+            assert_eq!(folders.stdout, "link/ open/ shut/\n");
+            assert_eq!(folders.stderr, "");
             if refused {
                 assert_eq!(
                     (out.stdout.as_str(), out.stderr.as_str()),
                     (
-                        "link/ open/ shut/\nlink/k open/k\n",
+                        "link/k open/k\n",
                         "strands-shell: */k: 1 path left out, permission denied (shut/)\n"
                     )
                 );

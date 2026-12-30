@@ -315,7 +315,8 @@ impl Kernel for MemKernel {
 }
 
 /// A `MemKernel` that records each path lookup and listing, answers [`Kernel::try_stat`]
-/// with one lookup, and refuses to list each folder named `private*`.
+/// with one lookup, and refuses to list each folder named `private*`. It lists
+/// `/work/vanished` but looks it up as missing.
 struct CountingKernel {
     inner: Arc<MemKernel>,
     lookups: Mutex<Vec<String>>,
@@ -393,6 +394,9 @@ impl Kernel for CountingKernel {
         let abs = vfs::absolute(&proc.cwd, path)?;
         if lookup_refused(&abs) {
             return Err(refused(&abs));
+        }
+        if abs == "/work/vanished" {
+            return Err(not_found());
         }
         let stat = self.inner.stat(proc, &abs).await;
         if stat.exists {
@@ -897,6 +901,16 @@ fn a_refused_match_is_left_out_and_reported() {
             "{command}"
         );
     }
+}
+
+#[test]
+fn a_listed_match_that_is_missing_keeps_its_name() {
+    let (out, lookups) = run_with_wildcards(": > vanished; echo van*");
+    assert_eq!(
+        (out.stdout.as_str(), out.stderr.as_str()),
+        ("vanished\n", "")
+    );
+    assert!(lookups.contains(&"/work/vanished".to_string()));
 }
 
 #[test]

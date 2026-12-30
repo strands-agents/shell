@@ -1598,8 +1598,11 @@ pub trait Kernel: Send + Sync {
     /// means it is missing.
     ///
     /// `mkdir -p` makes this one lookup for each ancestor and does not create a refused one.
-    /// A wildcard in a command makes it once for each match. `PermissionDenied` leaves the match
-    /// out, and the shell counts it in its "left out" line on stderr.
+    /// A wildcard in a command makes it once for each match. Only `PermissionDenied` leaves
+    /// the match out, and the shell counts it in its "left out" line on stderr. Any other error
+    /// keeps the name, except for a pattern that ends in `/`, which matches only directories. A
+    /// kernel that hides a path as missing must also leave it out of [`Kernel::list_dir`].
+    ///
     /// The default calls [`Kernel::stat`], then [`Kernel::canonicalize`] for a missing path, so
     /// refusing in `canonicalize` still works. A kernel that wraps another must forward this.
     async fn try_stat(&self, proc: &Process, path: &str) -> io::Result<FileStat> {
