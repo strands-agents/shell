@@ -18321,6 +18321,36 @@ fn expression_nesting_find_flat_lists_are_not_limited() {
 }
 
 #[test]
+fn expression_nesting_find_flat_list_runs_an_action_only_in_its_branch() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .run("mkdir /tmp/fb; touch /tmp/fb/hit /tmp/fb/other")
+            .await;
+        for at in [0, 1000, 1999] {
+            for end in ["\\;", "+"] {
+                let branch = format!("-name hit -exec echo ran {{}} {end}");
+                // The other branches match the other file, and the first of them prints it.
+                let mut list = vec!["-name other"; 2000];
+                list[usize::from(at == 0)] = "-name other -print";
+                list[at] = &branch;
+                let out = shell
+                    .run(&format!("find /tmp/fb {}", list.join(" -o ")))
+                    .await;
+                let mut lines: Vec<&str> = out.stdout.lines().collect();
+                lines.sort();
+                assert_eq!(
+                    (lines, out.stderr.as_str(), out.status),
+                    (vec!["/tmp/fb/other", "ran /tmp/fb/hit"], "", 0),
+                    "branch {at} {end}"
+                );
+            }
+        }
+    }));
+}
+
+#[test]
 fn expression_nesting_find_exec_words_are_not_limited() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
