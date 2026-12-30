@@ -722,7 +722,11 @@ async fn visit(
     exec_plus_cmd: &mut Option<Vec<String>>,
     failed: &mut bool,
 ) -> std::io::Result<()> {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path);
     // Listed now, so under -delete a directory emptied of its entries counts
     // as empty.
     let is_empty_dir = if st.is_dir {

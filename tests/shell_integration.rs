@@ -15714,6 +15714,12 @@ expect!(
     "mkdir -p /tmp/fe && touch /tmp/fe/empty && echo x > /tmp/fe/notempty && find /tmp/fe -empty -type f",
     "/tmp/fe/empty"
 );
+expect!(
+    find_matches_the_name_of_a_start_folder_that_ends_in_a_slash,
+    "mkdir -p /tmp/fs/api /tmp/fs/web; cd /tmp/fs; touch web/w.c; \
+     find */ -name 'w*'; find api/ -name api",
+    "web/\nweb/w.c\napi/"
+);
 
 // ── rm additional coverage ──────────────────────────────────────────
 
