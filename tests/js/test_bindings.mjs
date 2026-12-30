@@ -388,6 +388,13 @@ test('Shell.create rejects negative / non-finite timeout', async () => {
   }
 })
 
+test('Shell.create rejects a timeout that is too large', async () => {
+  await assert.rejects(() => Shell.create({ timeout: 1e300 }), {
+    message: 'timeout must be a positive, finite number of seconds small enough for the system clock (omit it for no timeout)',
+    code: 'InvalidArg',
+  })
+})
+
 test('Shell.create allows omitted timeout (no limit) and positive values', async () => {
   const noTimeout = await Shell.create({})
   assert.equal((await noTimeout.run('echo ok')).stdout.trim(), 'ok')
