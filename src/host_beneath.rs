@@ -472,8 +472,8 @@ pub(crate) fn file_stat(status: &libc::stat) -> FileStat {
         is_block_device: false,
         is_char_device: false,
         mode: status.st_mode as u32,
-        dev: 0,
-        ino: 0,
+        dev: status.st_dev as u64,
+        ino: status.st_ino as u64,
         modified: Some(time(status.st_mtime as i64, status.st_mtime_nsec as i64)),
         accessed: Some(time(status.st_atime as i64, status.st_atime_nsec as i64)),
     }
