@@ -472,8 +472,8 @@ pub(crate) fn file_stat(status: &libc::stat) -> FileStat {
         is_block_device: false,
         is_char_device: false,
         mode: status.st_mode as u32,
-        dev: 0,
-        ino: 0,
+        dev: status.st_dev as u64,
+        ino: status.st_ino as u64,
         modified: Some(time(status.st_mtime as i64, status.st_mtime_nsec as i64)),
         accessed: Some(time(status.st_atime as i64, status.st_atime_nsec as i64)),
     }
@@ -517,7 +517,15 @@ fn open_at(
 ) -> io::Result<File> {
     // SAFETY: directory is open (or AT_FDCWD) and name is NUL-terminated. The descriptor is
     // checked.
-    let descriptor = unsafe { libc::openat(directory, name.as_ptr(), flags, mode) };
+    let open = || unsafe { libc::openat(directory, name.as_ptr(), flags, mode) };
+    let mut descriptor = open();
+    // macOS: ENOENT when another thread creates the same file at that moment. Then it exists.
+    if descriptor < 0
+        && flags & libc::O_CREAT != 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::NotFound
+    {
+        descriptor = open();
+    }
     if descriptor < 0 {
         return Err(io::Error::last_os_error());
     }

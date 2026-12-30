@@ -190,9 +190,13 @@ fn record_all(cases: &[Case]) {
 }
 
 /// Runs the case in a fresh shell on its own thread, so a hang fails the case
-/// instead of blocking the whole test.
-fn run_strands(case: &Case) -> Result<Output, String> {
-    let script = case.script.clone();
+/// instead of blocking the whole test. With `dir`, the case works in that host directory.
+fn run_strands(case: &Case, dir: Option<&Path>) -> Result<Output, String> {
+    let script = match dir {
+        Some(_) => format!("cd /host\n{}", case.script),
+        None => case.script.clone(),
+    };
+    let dir = dir.map(|dir| dir.to_str().unwrap().to_string());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -201,8 +205,11 @@ fn run_strands(case: &Case) -> Result<Output, String> {
             .unwrap();
         let local = tokio::task::LocalSet::new();
         let out = rt.block_on(local.run_until(async {
-            let mut shell = Shell::builder().build().unwrap();
-            shell.run(&script).await
+            let mut builder = Shell::builder();
+            if let Some(dir) = &dir {
+                builder = builder.bind_direct(dir, "/host");
+            }
+            builder.build().unwrap().run(&script).await
         }));
         let _ = tx.send(out);
     });
@@ -259,9 +266,9 @@ fn indent(text: &str) -> String {
 
 /// Runs the case and describes how it differs from bash, or `None` if it
 /// matches.
-fn difference(case: &Case) -> Option<String> {
+fn difference(case: &Case, dir: Option<&Path>) -> Option<String> {
     let expected = parse_expected(case);
-    let actual = match run_strands(case) {
+    let actual = match run_strands(case, dir) {
         Ok(actual) => actual,
         Err(e) => return Some(e),
     };
@@ -303,7 +310,7 @@ fn differential() {
             println!("skip {}: {reason}", case.name);
             continue;
         }
-        match (&case.known_difference, difference(case)) {
+        match (&case.known_difference, difference(case, None)) {
             (None, None) => passed += 1,
             (None, Some(diff)) => failures.push(format!("{}: {diff}", case.name)),
             (Some(reason), Some(_)) => {
@@ -326,4 +333,19 @@ fn differential() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// A copy into itself once ran on without end, on the disk of the user.
+#[cfg(unix)]
+#[test]
+fn cp_and_mv_match_bash_in_a_direct_bind() {
+    for name in ["cp_destination", "mv_destination"] {
+        let case = parse_case(&cases_dir().join(format!("{name}.sh")));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("direct");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let difference = difference(&case, Some(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(difference, None, "{name}");
+    }
 }

@@ -1710,7 +1710,13 @@ fn host_meta_stat(meta: &std::fs::Metadata) -> FileStat {
                 }
             }
         },
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(meta),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(meta),
+        #[cfg(not(unix))]
         dev: 0,
+        #[cfg(not(unix))]
         ino: 0,
         modified: meta.modified().ok(),
         accessed: meta.accessed().ok(),

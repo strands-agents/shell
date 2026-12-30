@@ -1,3 +1,4 @@
+use super::destination::{Destination, report};
 use crate::prelude::*;
 
 const HELP: &str = "Usage: mv [-f] SOURCE... DEST
@@ -22,25 +23,15 @@ async fn cmd_mv(os: &dyn Kernel, args: &[String]) -> CommandResult {
             _ => return Err(arg.unexpected().into()),
         }
     }
-    if paths.len() < 2 {
-        return Err("mv: missing operand".into());
-    }
-    let dest = paths.last().unwrap().clone();
-    let sources = &paths[..paths.len() - 1];
-    let dest_is_dir = io::stat(os, &dest).await.is_dir;
-
-    if sources.len() > 1 && !dest_is_dir {
-        return Err("mv: target is not a directory".into());
-    }
-
+    let (mut destination, sources) = Destination::split(os, &paths, true).await?;
+    let mut errors = Vec::new();
     for src in sources {
-        let target = if dest_is_dir {
-            let name = src.rsplit('/').next().unwrap_or(src);
-            format!("{}/{}", dest, name)
-        } else {
-            dest.clone()
+        let stat = io::stat(os, src).await;
+        let result = match destination.target(os, src, &stat).await {
+            Ok(target) => io::rename(os, src, &target).await,
+            Err(error) => Err(error),
         };
-        io::rename(os, src, &target).await?;
+        errors.extend(result.err());
     }
-    Ok(0)
+    report("mv", &errors).await
 }

@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use strands_shell::Shell;
 
 fn rt() -> (tokio::runtime::Runtime, tokio::task::LocalSet) {
@@ -5569,9 +5569,17 @@ expect_output!(
     cp_reports_each_failing_source_and_copies_the_rest,
     "mkdir d e; echo hi > f; cp e missing f nope d; echo $?; ls d",
     "1\nf\n",
-    "cp: -r not specified; omitting directory 'e'\n\
+    "strands-shell: cp: -r not specified; omitting directory 'e'\n\
      strands-shell: cp: no such file or directory: /home/lash/missing\n\
      strands-shell: cp: no such file or directory: /home/lash/nope\n",
+    0
+);
+// GNU goes by the order of the folder, so how much it copies is not fixed.
+expect_output!(
+    cp_into_itself_copies_the_rest,
+    "mkdir a m z; touch a/f z/f; cp -r . m; echo $?; ls m m/a m/z",
+    "1\nm:\na\nz\n\nm/a:\nf\n\nm/z:\nf\n",
+    "strands-shell: cp: cannot copy a directory, '.', into itself\n",
     0
 );
 
@@ -5953,17 +5961,33 @@ fn du_human_sizes_on_a_direct_bind() {
 
 #[cfg(unix)]
 #[test]
+fn a_direct_bind_tells_its_files_apart() {
+    let dir = ls_fixture("identity", &[("a", 1, LS_T0), ("b", 1, LS_T0)]);
+    std::fs::hard_link(dir.join("a"), dir.join("also-a")).unwrap();
+    let out = run_ls_fixture(
+        &dir,
+        "cd /fx; test a -ef b; echo $?; test a -ef also-a; echo $?",
+    );
+    assert_eq!(out.stdout, "1\n0\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn stat_default_output() {
     let dir = ls_fixture("stat_default", &[("f", 1536, LS_T0)]);
     let out = run_ls_fixture(&dir, "stat /fx/f");
+    let host = std::fs::metadata(dir.join("f")).unwrap();
+    let (dev, ino) = (host.dev(), host.ino());
     assert_eq!(
         out.stdout,
-        "  File: /fx/f\n  Size: 1536      \tBlocks: 3          IO Block: 4096   regular file\n\
-         Device: 0h/0d\tInode: 0           Links: 1\n\
+        format!(
+            "  File: /fx/f\n  Size: 1536      \tBlocks: 3          IO Block: 4096   regular file\n\
+         Device: {dev:x}h/{dev}d\tInode: {ino:<10}  Links: 1\n\
          Access: (0644/-rw-r--r--)  Uid: ( 1000/    lash)   Gid: ( 1000/    lash)\n\
          Access: 2020-01-01 00:00:00.000000000 +0000\n\
          Modify: 2020-01-01 00:00:00.000000000 +0000\n\
          Change: 2020-01-01 00:00:00.000000000 +0000\n Birth: -\n"
+        )
     );
     assert_eq!(out.stderr, "");
     assert_eq!(out.status, 0);
@@ -6046,9 +6070,13 @@ expect!(
 fn stat_terse() {
     let dir = ls_fixture("stat_terse", &[("f", 1536, LS_T0)]);
     let out = run_ls_fixture(&dir, "stat -t /fx/f");
+    let host = std::fs::metadata(dir.join("f")).unwrap();
+    let (dev, ino) = (host.dev(), host.ino());
     assert_eq!(
         out.stdout,
-        "/fx/f 1536 3 81a4 1000 1000 0 0 1 0 0 1577836800 1577836800 1577836800 0 4096\n"
+        format!(
+            "/fx/f 1536 3 81a4 1000 1000 {dev:x} {ino} 1 0 0 1577836800 1577836800 1577836800 0 4096\n"
+        )
     );
 }
 

@@ -8,6 +8,7 @@ mod cp;
 mod curl;
 mod cut;
 mod date;
+mod destination;
 mod diff;
 mod dirname;
 mod du;

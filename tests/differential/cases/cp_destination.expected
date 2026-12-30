@@ -1,0 +1,44 @@
+status: 0
+stderr: empty
+--- stdout
+cp a missing/ -> 1
+cp b missing/ -> 1
+cp a a -> 1
+a
+b
+cp -r dir/ empty/ -> 0
+empty:
+dir
+
+empty/dir:
+f
+in
+cp -r dir full -> 0
+f
+g
+in
+cp -r dir/. empty -> 0
+dir
+f
+in
+cp -r dir new/ -> 0
+f
+in
+cp -r dir a -> 1
+a
+cp -r dir dir/in/sub -> 1
+cp a new/ -> 0
+a
+f
+in
+cp one/f two/f both -> 1
+cp a a both/ -> 0
+a
+1
+cp -r up/down/.. out/in -> 0
+old
+R
+down
+cp -r . m -> 1
+cp -r self/a missing -> 0
+cp nope new/ -> 1
