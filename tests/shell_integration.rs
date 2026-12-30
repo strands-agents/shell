@@ -2630,6 +2630,142 @@ fn find_newer_missing_reference_fails() {
     );
 }
 
+// ── find actions run only where evaluation reaches them ──────────────
+
+/// Run `find /tmp/w EXPR`, where /tmp/w holds keep.txt and old.tmp, and check its output.
+macro_rules! find_actions {
+    ($name:ident, $expr:expr, $stdout:expr) => {
+        #[test]
+        fn $name() {
+            let out = find_run(
+                "mkdir /tmp/w && touch /tmp/w/keep.txt /tmp/w/old.tmp",
+                concat!("find /tmp/w ", $expr),
+            );
+            assert_eq!(out.stdout, $stdout);
+            assert_eq!(out.stderr, "");
+            assert_eq!(out.status, 0);
+        }
+    };
+}
+
+find_actions!(
+    find_exec_in_the_first_or_branch,
+    "-name '*.tmp' -exec echo ran {} ';' -o -name '*.txt' -exec true ';'",
+    "ran /tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_exec_in_the_second_or_branch,
+    "-name '*.txt' -exec true ';' -o -name '*.tmp' -exec echo ran {} ';'",
+    "ran /tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_exec_plus_in_the_first_or_branch,
+    "-name '*.tmp' -exec echo ran {} + -o -name '*.txt' -exec true ';'",
+    "ran /tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_exec_plus_in_the_second_or_branch,
+    "-name '*.txt' -exec true ';' -o -name '*.tmp' -exec echo ran {} +",
+    "ran /tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_print_in_the_first_or_branch,
+    "-name '*.tmp' -print -o -name '*.txt' -exec true ';'",
+    "/tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_print_in_the_second_or_branch,
+    "-name '*.txt' -exec true ';' -o -name '*.tmp' -print",
+    "/tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_print0_in_the_first_or_branch,
+    "-name '*.tmp' -print0 -o -name '*.txt' -exec true ';'",
+    "/tmp/w/old.tmp\0"
+);
+find_actions!(
+    find_print0_in_the_second_or_branch,
+    "-name '*.txt' -exec true ';' -o -name '*.tmp' -print0",
+    "/tmp/w/old.tmp\0"
+);
+// Each command gets only its own paths, and they run in expression order.
+find_actions!(
+    find_exec_plus_in_both_or_branches,
+    "-name '*.tmp' -exec echo tmp {} + -o -name '*.txt' -exec echo txt {} +",
+    "tmp /tmp/w/old.tmp\ntxt /tmp/w/keep.txt\n"
+);
+find_actions!(
+    find_exec_rm_keeps_the_file_of_the_other_branch,
+    "-name '*.tmp' -exec rm {} ';' -o -name '*.txt' -print; ls /tmp/w",
+    "/tmp/w/keep.txt\nkeep.txt\n"
+);
+find_actions!(
+    find_delete_and_print_in_different_or_branches,
+    "-name '*.tmp' -delete -o -name '*.txt' -print; ls /tmp/w",
+    "/tmp/w/keep.txt\nkeep.txt\n"
+);
+find_actions!(
+    find_action_after_a_false_and_test_does_not_run,
+    "-type f '(' -type d -print -o -name keep.txt -exec true ';' ')'",
+    ""
+);
+find_actions!(
+    find_action_before_a_false_and_test_runs,
+    "-name '*.tmp' -print -name nomatch",
+    "/tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_exec_rm_before_a_false_and_test_removes_every_file,
+    "-type f -exec rm {} ';' -name '*.tmp'; ls /tmp/w",
+    ""
+);
+find_actions!(
+    find_exec_rm_after_not_removes_every_file,
+    "-type f ! -exec rm {} ';'; ls /tmp/w",
+    ""
+);
+find_actions!(
+    find_action_inside_not_runs_when_reached,
+    "! '(' -name '*.tmp' -print ')' -name '*.txt' -exec echo txt {} ';'",
+    "txt /tmp/w/keep.txt\n/tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_or_after_a_true_action_does_not_print_twice,
+    "-type f -print -o -print",
+    "/tmp/w\n/tmp/w/keep.txt\n/tmp/w/old.tmp\n"
+);
+find_actions!(
+    find_without_an_action_prints_each_match_once,
+    "-name '*.tmp' -o '(' -name '*.t*' ! -name nomatch ')'",
+    "/tmp/w/keep.txt\n/tmp/w/old.tmp\n"
+);
+
+// A failed -exec or -delete counts as true, where GNU find takes the -o branch.
+find_actions!(
+    find_failed_exec_counts_as_true,
+    "-type f -exec false {} ';' -o -type f -print",
+    ""
+);
+
+#[test]
+fn find_failed_delete_counts_as_true() {
+    for (expr, stdout) in [
+        ("-name d -delete -print", "/tmp/w/d\n"),
+        ("-name d -delete -o -name d -print", ""),
+    ] {
+        let out = find_run(
+            "mkdir -p /tmp/w/d && touch /tmp/w/d/f",
+            &format!("find /tmp/w {expr}"),
+        );
+        assert_eq!(out.stdout, stdout, "{expr}");
+        assert_eq!(
+            out.stderr.trim(),
+            "find: cannot delete '/tmp/w/d': directory not empty"
+        );
+        assert_eq!(out.status, 1);
+    }
+}
+
 // ── find -delete ─────────────────────────────────────────────────────
 
 #[test]
