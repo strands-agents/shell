@@ -830,31 +830,14 @@ fn collect_brace_word_until(
     Ok((parts, slash))
 }
 
-/// Collect a $(...) command substitution. Assumes the opening `(` has been consumed.
-/// Handles nested parentheses.
+/// Collect the text of a $(...) command substitution. Assumes the opening `(` has been consumed.
 fn collect_dollar_paren(
     chars: &mut std::iter::Peekable<std::str::Chars>,
 ) -> Result<String, String> {
-    let mut cmd = String::new();
-    let mut depth = 1;
-    loop {
-        match chars.next() {
-            Some('(') => {
-                depth += 1;
-                cmd.push('(');
-            }
-            Some(')') => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-                cmd.push(')');
-            }
-            Some(c) => cmd.push(c),
-            None => return Err("unterminated $()".into()),
-        }
-    }
-    Ok(cmd)
+    let text = chars.clone();
+    read_tokens(chars, false, true)?;
+    let len = text.clone().count() - chars.clone().count() - 1;
+    Ok(text.take(len).collect())
 }
 
 /// Collect a double-quoted region. Assumes the opening `"` has been consumed.
@@ -959,24 +942,68 @@ pub fn collect_dollar_pub(
     collect_dollar(chars)
 }
 
-/// Tracks whether the tokenizer is between a command-position `[[` and its `]]`.
-#[derive(Default)]
-struct ConditionalTracker {
-    seen: usize,
-    after_command: bool,
-    inside: bool,
+/// A construct that a `)` belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    Paren,
+    /// A `case`, before its `in`.
+    CaseWord,
+    /// A `case`, where a pattern or `esac` is next.
+    CasePattern,
+    /// A `case`, in the commands after a pattern.
+    CaseArm,
 }
 
-impl ConditionalTracker {
+/// Tracks what the tokenizer is inside of.
+#[derive(Default)]
+struct Tracker {
+    seen: usize,
+    after_command: bool,
+    /// Whether it is between a command-position `[[` and its `]]`.
+    in_conditional: bool,
+    /// What is open, innermost last.
+    open: Vec<Open>,
+}
+
+impl Tracker {
     fn observe(&mut self, tokens: &[Token]) {
-        for tok in &tokens[self.seen..] {
+        for (i, tok) in tokens.iter().enumerate().skip(self.seen) {
             let command_start = !self.after_command;
             self.seen += 1;
-            if self.inside {
+            if self.in_conditional {
                 if *tok == Token::Word("]]".into()) {
-                    self.inside = false;
+                    self.in_conditional = false;
                 }
                 continue;
+            }
+            let is_word = |word: &str| matches!(tok, Token::Word(w) if w == word);
+            match self.open.last_mut() {
+                // The words up to the `)` are no commands, also when one is `case`
+                Some(open @ (Open::CaseWord | Open::CasePattern)) => {
+                    let in_list = matches!(tokens[i - 1], Token::LParen | Token::Pipe);
+                    match *open {
+                        Open::CaseWord if is_word("in") => *open = Open::CasePattern,
+                        Open::CasePattern if *tok == Token::RParen => *open = Open::CaseArm,
+                        Open::CasePattern if is_word("esac") && !in_list => {
+                            self.open.pop();
+                        }
+                        _ => {}
+                    }
+                    self.after_command = *tok != Token::RParen;
+                    continue;
+                }
+                Some(open @ Open::CaseArm) if *tok == Token::DoubleSemi => {
+                    *open = Open::CasePattern;
+                }
+                Some(Open::CaseArm) if command_start && is_word("esac") => {
+                    self.open.pop();
+                }
+                Some(Open::Paren) if *tok == Token::RParen => {
+                    self.open.pop();
+                }
+                _ if *tok == Token::LParen => self.open.push(Open::Paren),
+                _ if command_start && is_word("case") => self.open.push(Open::CaseWord),
+                _ => {}
             }
             self.after_command = match tok {
                 Token::Semi
@@ -988,7 +1015,7 @@ impl ConditionalTracker {
                 | Token::LParen
                 | Token::RParen => false,
                 Token::Word(w) if command_start && w == "[[" => {
-                    self.inside = true;
+                    self.in_conditional = true;
                     true
                 }
                 Token::Word(w)
@@ -1028,16 +1055,28 @@ fn pending_heredocs(tokens: &[Token]) -> Vec<(String, bool)> {
 /// [`tokenize`], also returning the here-doc body lines that follow a newline
 /// inside `input`: they are set aside, delimiters included, rather than tokenized.
 fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<String>), String> {
+    read_tokens(&mut input.chars().peekable(), more_input, false)
+}
+
+/// Read tokens to the end of `chars`, or in a `$(...)` to the `)` that closes it.
+fn read_tokens(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+    more_input: bool,
+    in_substitution: bool,
+) -> Result<(Vec<Token>, Vec<String>), String> {
     let mut tokens = Vec::new();
-    let mut chars = input.chars().peekable();
-    let mut conditional = ConditionalTracker::default();
+    let mut tracker = Tracker::default();
     let mut body_lines = Vec::new();
     let mut line_start = 0;
 
     while let Some(&c) = chars.peek() {
-        conditional.observe(&tokens);
+        tracker.observe(&tokens);
         match c {
-            '\n' if conditional.inside => {
+            ')' if in_substitution && tracker.open.is_empty() && !tracker.in_conditional => {
+                chars.next();
+                return Ok((tokens, body_lines));
+            }
+            '\n' if tracker.in_conditional => {
                 chars.next();
             }
             '#' => {
@@ -1055,6 +1094,7 @@ fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<Str
                 for (delim, strip) in pending_heredocs(&tokens[line_start..]) {
                     let mut closed = false;
                     while chars.peek().is_some() {
+                        let before_line = chars.clone();
                         let line: String = chars.by_ref().take_while(|&c| c != '\n').collect();
                         let check = if strip {
                             line.trim_start_matches('\t')
@@ -1062,6 +1102,17 @@ fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<Str
                             &line
                         };
                         closed = check.trim_end_matches('\r') == delim;
+                        // As bash does, take the `EOF)` that ends `$(cat <<EOF ...`
+                        let after_delim = check.strip_prefix(delim.as_str());
+                        if in_substitution && after_delim.is_some_and(|s| s.starts_with(')')) {
+                            closed = true;
+                            let tabs = line.len() - check.len();
+                            *chars = before_line;
+                            chars
+                                .by_ref()
+                                .take(tabs + delim.chars().count())
+                                .for_each(drop);
+                        }
                         body_lines.push(line);
                         if closed {
                             break;
@@ -1209,7 +1260,7 @@ fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<Str
                     if ch == '(' && parts.is_empty() && is_assignment_prefix(&literal) {
                         chars.next();
                         parts.push(WordPart::Literal(std::mem::take(&mut literal)));
-                        let list = collect_array_literal(&mut chars)?;
+                        let list = collect_array_literal(chars)?;
                         parts.push(WordPart::Literal(format!("({list})")));
                         continue;
                     }
@@ -1254,11 +1305,11 @@ fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<Str
                                 parts.push(WordPart::Literal(std::mem::take(&mut literal)));
                             }
                             chars.next();
-                            parts.push(collect_double_quoted(&mut chars)?);
+                            parts.push(collect_double_quoted(chars)?);
                         }
                         '$' => {
                             chars.next();
-                            match collect_dollar(&mut chars)? {
+                            match collect_dollar(chars)? {
                                 Some(part) => {
                                     if !literal.is_empty() {
                                         parts.push(WordPart::Literal(std::mem::take(&mut literal)));
@@ -1328,6 +1379,9 @@ fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<Str
         }
     }
 
+    if in_substitution {
+        return Err("unterminated $()".into());
+    }
     Ok((tokens, body_lines))
 }
 
@@ -2779,6 +2833,7 @@ mod tests {
             ("{ :; } | ", "{ :; }", "", 2),
             // Words are read before the command line is entered.
             ("${v:-", "x", "}", 0),
+            ("$(echo ", "x", ")", 0),
         ]
         .into_iter()
         .map(|(open, inner, close, other)| {

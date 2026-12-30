@@ -1,0 +1,23 @@
+status: 0
+stderr: non-empty
+--- stdout
+Fix the parser
+
+1) don't stop here
+2) or "here (
+a) echo not a command
+b) nested )
+1 f(x)
+g(x) ) )
+B) case esac
+in a subshell
+right)
+no patterns
+in
+one two
+f: a()
+yes
+(((
+14 )
+}(
+in a here-document )
