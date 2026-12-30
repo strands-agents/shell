@@ -13,11 +13,7 @@ async fn cmd_mv(os: &dyn Kernel, args: &[String]) -> CommandResult {
     while let Some(arg) = parser.next()? {
         match arg {
             Short('f') | Long("force") => {}
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => paths.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

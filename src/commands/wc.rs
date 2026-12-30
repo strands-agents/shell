@@ -55,11 +55,7 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('l') => opt_l = true,
             Short('w') => opt_w = true,
             Short('c') => opt_c = true,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -108,10 +104,7 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
         let c = match c {
             Ok(c) => c,
             Err(e) => {
-                if ew.is_none() {
-                    ew = Some(io::stderr()?);
-                }
-                let ew = ew.as_mut().expect("stderr was just taken");
+                let ew = io::stderr_once(&mut ew)?;
                 wprintln!(ew, "strands-shell: wc: {}", e)?;
                 continue;
             }

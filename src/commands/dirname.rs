@@ -9,11 +9,7 @@ async fn cmd_dirname(_os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut name = None;
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) if name.is_none() => name = Some(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

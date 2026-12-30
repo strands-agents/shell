@@ -24,11 +24,7 @@ async fn cmd_tail(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 from_start |= val.to_str().is_some_and(|s| s.starts_with('+'));
                 (_, count) = signed_count(val)?;
             }
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) if file.is_none() => file = Some(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

@@ -287,11 +287,7 @@ async fn cmd_ls(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('r') | Long("reverse") => reverse = true,
             Short('S') => sort = SortBy::Size,
             Short('t') => sort = SortBy::Time,
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => paths.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

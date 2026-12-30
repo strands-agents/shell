@@ -32,11 +32,7 @@ pub async fn run(os: &dyn Kernel, args: &[String], algo: &Algorithm) -> CommandR
             Short('c') | Long("check") => check = true,
             Long("quiet") => (quiet, status) = (true, false),
             Long("status") => (quiet, status) = (false, true),
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", help(algo))?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(&help(algo)).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

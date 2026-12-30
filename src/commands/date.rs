@@ -59,11 +59,7 @@ async fn cmd_date(os: &dyn Kernel, args: &[String]) -> CommandResult {
 
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Short('d') | Long("date") => date = Some(parser.value()?.string()?),
             Short('u') => {}
             Value(val) => {

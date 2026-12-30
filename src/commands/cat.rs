@@ -51,11 +51,7 @@ async fn cmd_cat(os: &dyn Kernel, args: &[String]) -> CommandResult {
     while let Some(arg) = parser.next()? {
         match arg {
             Short('n') => number = true,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -92,10 +88,7 @@ async fn cmd_cat(os: &dyn Kernel, args: &[String]) -> CommandResult {
             }
             Err(Failure::Write(e)) => (e, true),
         };
-        if ew.is_none() {
-            ew = Some(io::stderr()?);
-        }
-        let ew = ew.as_mut().expect("stderr was just taken");
+        let ew = io::stderr_once(&mut ew)?;
         wprintln!(ew, "strands-shell: cat: {}", e)?;
         if stop {
             break;

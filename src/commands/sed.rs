@@ -473,11 +473,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 scripts.push(v.to_string_lossy().into_owned());
             }
             Value(v) => files.push(v.to_string_lossy().into_owned()),
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{HELP}")?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             _ => {}
         }
     }
@@ -511,10 +507,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
             let fd = match io::open(os, file, OpenFlags::read()).await {
                 Ok(fd) => fd,
                 Err(e) => {
-                    if ew.is_none() {
-                        ew = Some(io::stderr()?);
-                    }
-                    let ew = ew.as_mut().expect("stderr was just taken");
+                    let ew = io::stderr_once(&mut ew)?;
                     wprintln!(ew, "strands-shell: sed: {}", e)?;
                     continue;
                 }
@@ -548,10 +541,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
             let fd = match io::open(os, file, OpenFlags::read()).await {
                 Ok(fd) => fd,
                 Err(e) => {
-                    if ew.is_none() {
-                        ew = Some(io::stderr()?);
-                    }
-                    let ew = ew.as_mut().expect("stderr was just taken");
+                    let ew = io::stderr_once(&mut ew)?;
                     wprintln!(ew, "strands-shell: sed: {}", e)?;
                     continue;
                 }

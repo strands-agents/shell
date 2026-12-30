@@ -34,11 +34,7 @@ async fn cmd_mktemp(os: &dyn Kernel, args: &[String]) -> CommandResult {
         match arg {
             Short('d') => dir_mode = true,
             Short('p') => parent = Some(parser.value()?.string()?),
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) if template.is_none() => template = Some(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

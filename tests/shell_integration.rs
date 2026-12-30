@@ -4554,6 +4554,27 @@ expect!(
     "/usr/local/bin"
 );
 
+// ── --help ──────────────────────────────────────────────────────────
+
+#[test]
+fn every_command_prints_its_help_and_succeeds() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for name in strands_shell::commands::names() {
+            // A builtin with the same name runs instead, and has no `--help`.
+            if matches!(name, "echo" | "false" | "pwd" | "true") {
+                continue;
+            }
+            let out = shell.run(&format!("{name} --help")).await;
+            assert_eq!((out.status, out.stderr.as_str()), (0, ""), "{name}");
+            assert!(out.stdout.starts_with("Usage: "), "{name}: {}", out.stdout);
+            assert!(out.stdout.ends_with('\n'), "{name}: {}", out.stdout);
+            assert!(!out.stdout.ends_with("\n\n"), "{name}: {}", out.stdout);
+        }
+    }));
+}
+
 // ── whoami ──────────────────────────────────────────────────────────
 
 expect!(whoami_default, "whoami", "lash");

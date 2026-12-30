@@ -26,11 +26,7 @@ async fn cmd_realpath(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut relative_base = None;
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Short('e') | Long("canonicalize-existing") => mode = Mode::Existing,
             Short('m') | Long("canonicalize-missing") => mode = Mode::Missing,
             Short('q') | Long("quiet") => quiet = true,
@@ -85,10 +81,7 @@ async fn cmd_realpath(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Err(e) => {
                 status = 1;
                 if !quiet {
-                    if errors.is_none() {
-                        errors = Some(io::stderr()?);
-                    }
-                    let ew = errors.as_mut().expect("stderr was just taken");
+                    let ew = io::stderr_once(&mut errors)?;
                     wprintln!(ew, "realpath: {}: {}", quote(path), e)?;
                 }
                 continue;

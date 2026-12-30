@@ -98,11 +98,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
                     delimiter.push('\0');
                 }
             }
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -175,10 +171,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 && prev > cur
             {
                 input.warned = true;
-                let ew = match &mut stderr {
-                    Some(ew) => ew,
-                    None => stderr.insert(io::stderr()?),
-                };
+                let ew = io::stderr_once(&mut stderr)?;
                 wprintln!(ew, "comm: file {} is not in sorted order", i + 1)?;
                 if check == CheckOrder::Enabled {
                     return Ok(1);

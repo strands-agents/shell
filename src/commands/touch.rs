@@ -53,11 +53,7 @@ async fn cmd_touch(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('r') | Long("reference") => {
                 sources.push(Source::Reference(parser.value()?.string()?));
             }
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -91,10 +87,7 @@ async fn cmd_touch(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut ew = None;
     for path in &files {
         if let Err(error) = touch_one(os, path, times, explicit, no_create).await {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
+            let ew = io::stderr_once(&mut ew)?;
             wprintln!(ew, "touch: {}: {}", path, error)?;
         }
     }

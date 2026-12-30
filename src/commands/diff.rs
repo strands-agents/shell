@@ -606,11 +606,7 @@ async fn cmd_diff(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut err = io::stderr()?;
     let (opts, operands) = match parse(args) {
         Ok(Some(parsed)) => parsed,
-        Ok(None) => {
-            let mut w = io::stdout()?;
-            wprintln!(w, "{}", HELP)?;
-            return Ok(0);
-        }
+        Ok(None) => return super::print_help(HELP).await,
         Err(msg) => {
             wprintln!(err, "diff: {msg}\n{TRY_HELP}")?;
             return Ok(2);

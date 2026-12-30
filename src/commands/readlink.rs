@@ -61,11 +61,7 @@ async fn cmd_readlink(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut newline = true;
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Short('f') | Long("canonicalize") => mode = Some(Mode::AllButLast),
             Short('e') | Long("canonicalize-existing") => mode = Some(Mode::Existing),
             Short('m') | Long("canonicalize-missing") => mode = Some(Mode::Missing),
