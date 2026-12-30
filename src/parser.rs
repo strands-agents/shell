@@ -942,6 +942,11 @@ pub fn collect_dollar_pub(
     collect_dollar(chars)
 }
 
+/// The words that a command, or after `in` a pattern or a list, follows on the same or a later line.
+const KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "while", "until", "do", "in", "{", "!",
+];
+
 /// A construct that a `)` belongs to.
 #[derive(Clone, Copy, PartialEq)]
 enum Open {
@@ -959,6 +964,10 @@ enum Open {
 struct Tracker {
     seen: usize,
     after_command: bool,
+    /// Whether the last token is a keyword such as `then`, which a command or a pattern follows.
+    after_keyword: bool,
+    /// The tokens of a `for` or `function` so far. Its third may be a keyword.
+    header: usize,
     /// Whether it is between a command-position `[[` and its `]]`.
     in_conditional: bool,
     /// What is open, innermost last.
@@ -981,6 +990,7 @@ impl Tracker {
                 // The words up to the `)` are no commands, also when one is `case`
                 Some(open @ (Open::CaseWord | Open::CasePattern)) => {
                     let in_list = matches!(tokens[i - 1], Token::LParen | Token::Pipe);
+                    self.after_keyword = *open == Open::CaseWord && is_word("in");
                     match *open {
                         Open::CaseWord if is_word("in") => *open = Open::CasePattern,
                         Open::CasePattern if *tok == Token::RParen => *open = Open::CaseArm,
@@ -1005,30 +1015,28 @@ impl Tracker {
                 _ if command_start && is_word("case") => self.open.push(Open::CaseWord),
                 _ => {}
             }
-            self.after_command = match tok {
-                Token::Semi
-                | Token::DoubleSemi
-                | Token::And
-                | Token::Or
-                | Token::Pipe
-                | Token::Amp
-                | Token::LParen
-                | Token::RParen => false,
-                Token::Word(w) if command_start && w == "[[" => {
-                    self.in_conditional = true;
-                    true
-                }
-                Token::Word(w)
-                    if command_start
-                        && matches!(
-                            w.as_str(),
-                            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "{" | "!"
-                        ) =>
-                {
-                    false
-                }
-                _ => true,
+            let is_third = self.header == 2;
+            self.header = match self.header {
+                _ if command_start && (is_word("for") || is_word("function")) => 1,
+                1 => 2,
+                _ => 0,
             };
+            self.after_keyword = (command_start || is_third)
+                && matches!(tok, Token::Word(w) if KEYWORDS.contains(&w.as_str()));
+            self.in_conditional = command_start && is_word("[[");
+            // A list follows `in`, not a command
+            self.after_command = (!self.after_keyword || is_word("in"))
+                && !matches!(
+                    tok,
+                    Token::Semi
+                        | Token::DoubleSemi
+                        | Token::And
+                        | Token::Or
+                        | Token::Pipe
+                        | Token::Amp
+                        | Token::LParen
+                        | Token::RParen
+                );
         }
     }
 }
@@ -1132,14 +1140,7 @@ fn read_tokens(
                         | Some(Token::Pipe) | Some(Token::Amp) => {}
                         Some(Token::DoubleSemi) => {}
                         Some(Token::LParen) => {}
-                        Some(Token::Word(w))
-                            if matches!(
-                                w.as_str(),
-                                "in" | "do" | "then" | "else" | "elif" | "{" | "!"
-                            ) && !matches!(
-                                tokens.iter().rev().nth(1),
-                                Some(Token::HereDoc | Token::HereDocStrip)
-                            ) => {}
+                        _ if tracker.after_keyword => {}
                         _ => tokens.push(Token::Semi),
                     }
                 }
