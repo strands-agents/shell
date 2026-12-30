@@ -613,14 +613,17 @@ fn setup_sandbox(
                     } else {
                         OpenFlags::write
                     };
-                    let buf: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
+                    // `None` once the handle is closed
+                    let buf = Rc::new(RefCell::new(Some(Vec::<u8>::new())));
+                    let closed = || LuaError::external("attempt to use a closed file");
                     let ft = lua.create_table()?;
 
                     let b = buf.clone();
                     ft.set(
                         "write",
                         lua.create_function(move |_, (_self, args): (LuaValue, LuaMultiValue)| {
-                            let mut w = b.borrow_mut();
+                            let mut buf = b.borrow_mut();
+                            let w = buf.as_mut().ok_or_else(closed)?;
                             for val in args.iter() {
                                 match val {
                                     LuaValue::String(s) => w.extend_from_slice(&s.as_bytes()),
@@ -651,7 +654,7 @@ fn setup_sandbox(
                             let cwd2 = cwd2.clone();
                             let env2 = env2.clone();
                             async move {
-                                let data = b.borrow().clone();
+                                let data = b.borrow_mut().take().ok_or_else(closed)?;
                                 let mut wp = Process::new(cwd2.into(), (*env2).clone());
                                 let fd = k2
                                     .open(&mut wp, &path_s2, flags())
@@ -666,9 +669,7 @@ fn setup_sandbox(
                                     .await
                                     .map_err(|e| LuaError::external(format!("{path_s2}: {e}")))?;
                                 drop(writer);
-                                // Yield to let the VFS flush task drain the channel
-                                tokio::task::yield_now().await;
-                                // A host file is written once its writer closes
+                                // Wait until the content is in the file, on the host or in the VFS
                                 let failures = wp.settle_host_writes().await;
                                 if !failures.is_empty() {
                                     return Err(LuaError::external(failures.join("; ")));

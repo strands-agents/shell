@@ -696,6 +696,11 @@ lua_expect!(
     "echo a > /tmp/la.txt; lua -e 'local f=io.open(\"/tmp/la.txt\",\"a\") f:write(\"b\") f:close() f=io.open(\"/tmp/new.txt\",\"a\") f:write(\"c\") f:close()'; cat /tmp/la.txt /tmp/new.txt",
     "a\nbc"
 );
+lua_expect!(
+    lua_a_closed_file_takes_no_more_writes,
+    "echo a > /tmp/lc.txt; lua -e 'local f=io.open(\"/tmp/lc.txt\",\"a\") f:write(\"b\") f:close() for _, use in ipairs{f.close, f.write} do local ok, e = pcall(use, f, \"c\") print(ok, (tostring(e):match(\"attempt to use a closed file\"))) end'; cat /tmp/lc.txt",
+    "false\tattempt to use a closed file\nfalse\tattempt to use a closed file\na\nb"
+);
 
 /// A host file was written after `close` returned, so a script read the old content or no file.
 #[cfg(unix)]
@@ -719,7 +724,11 @@ fn lua_reads_back_the_host_file_that_it_closed() {
     }));
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!((out.status, out.stderr.as_str()), (0, ""));
-    assert!(out.stdout.starts_with("false\t"), "{}", out.stdout);
+    assert!(
+        out.stdout.starts_with("false\t/t/none/f: "),
+        "{}",
+        out.stdout
+    );
 }
 
 // ── io.open error paths ─────────────────────────────────────────────
