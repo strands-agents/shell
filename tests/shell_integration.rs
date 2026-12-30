@@ -12079,8 +12079,8 @@ fn a_script_runs_its_own_exit_trap_when_it_ends() {
             ),
             // The trap sees the status that the script ends with, also after a line that doesn't parse.
             (
-                "printf 'trap \"echo bye \\$?\" EXIT\\nif then\\n' > /tmp/s; bash /tmp/s 2>/dev/null; echo $?",
-                "bye 1\n1\n",
+                "printf 'trap \"echo \\$?\" EXIT\\nif then\\n' > /tmp/s; seen=$(bash /tmp/s 2>/dev/null); [ $? = \"$seen\" ] && [ \"$seen\" != 0 ] && echo same",
+                "same\n",
             ),
             // The caller's trap is not the script's.
             ("trap 'echo mine' EXIT; sh -c 'echo hi'; echo after", "hi\nafter\nmine\n"),

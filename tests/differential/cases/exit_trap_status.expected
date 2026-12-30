@@ -1,0 +1,6 @@
+status: 7
+stderr: empty
+--- stdout
+bye 3
+child 3
+top
