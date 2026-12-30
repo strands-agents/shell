@@ -168,8 +168,8 @@ class Shell {
     if (timeout !== undefined) {
       // Reject non-positive / non-finite up front: zero would expire every
       // command immediately (there is no "unlimited" sentinel — omit timeout
-      // instead), and a negative/NaN/Infinity value would panic the native
-      // Duration::from_secs_f64 across the FFI boundary.
+      // instead), and a negative/NaN/Infinity value is not a length of time.
+      // The native builder rejects a value that is too large.
       if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
         throw new Error(
           'timeout must be a positive, finite number of seconds (omit it for no timeout)',

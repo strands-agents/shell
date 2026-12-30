@@ -7,7 +7,7 @@
 //! objects into the builder calls exposed here and maps `NativeShellError`
 //! (carrying a `.kind`) onto the typed exceptions.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -353,7 +353,16 @@ impl ShellBuilder {
 
     /// Set timeout in seconds.
     fn timeout(slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
-        chain(slf, |b| b.timeout(Duration::from_secs_f64(seconds)))
+        // The deadline is the current time plus this, so the sum must fit too.
+        let duration = Duration::try_from_secs_f64(seconds)
+            .ok()
+            .filter(|d| Instant::now().checked_add(*d).is_some())
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "timeout must be a positive, finite number of seconds small enough for the system clock (omit it for no timeout)",
+                )
+            })?;
+        chain(slf, |b| b.timeout(duration))
     }
 
     /// Set max recursion depth for functions/subshells.
