@@ -315,13 +315,14 @@ impl Kernel for MemKernel {
 }
 
 /// A `MemKernel` that records each path lookup and listing, answers [`Kernel::try_stat`]
-/// with one lookup, and refuses to list each folder named `private*`. It lists
-/// `/work/vanished` but looks it up as missing. Without `knows_files`, it lists no entry as a
-/// regular file.
+/// with one lookup, and refuses to list each folder named `private*`. Without `knows_files`, it
+/// lists no entry as a regular file. After `reads_left` listings, lookups and opens it refuses the
+/// rest.
 struct CountingKernel {
     inner: Arc<MemKernel>,
     lookups: Mutex<Vec<String>>,
     knows_files: bool,
+    reads_left: Mutex<usize>,
 }
 
 impl CountingKernel {
@@ -330,7 +331,14 @@ impl CountingKernel {
             inner: MemKernel::new(),
             lookups: Mutex::new(Vec::new()),
             knows_files: true,
+            reads_left: Mutex::new(usize::MAX),
         })
+    }
+
+    fn spend_read(&self, abs: &str) -> io::Result<()> {
+        let mut left = self.reads_left.lock().unwrap();
+        *left = left.checked_sub(1).ok_or_else(|| refused(abs))?;
+        Ok(())
     }
 
     fn record(&self, proc: &Process, path: &str) {
@@ -356,12 +364,20 @@ impl Kernel for CountingKernel {
     }
 
     async fn open(&self, proc: &mut Process, path: &str, flags: OpenFlags) -> io::Result<Fd> {
+        let abs = vfs::absolute(&proc.cwd, path)?;
+        if flags.read {
+            self.spend_read(&abs)?;
+            if lookup_refused(&abs) {
+                return Err(refused(&abs));
+            }
+        }
         self.inner.open(proc, path, flags).await
     }
 
     async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>> {
         let abs = vfs::absolute(&proc.cwd, path)?;
         self.lookups.lock().unwrap().push(format!("list {abs}"));
+        self.spend_read(&abs)?;
         if abs.contains("/private") {
             return Err(refused(&abs));
         }
@@ -399,11 +415,9 @@ impl Kernel for CountingKernel {
     async fn try_stat(&self, proc: &Process, path: &str) -> io::Result<FileStat> {
         self.record(proc, path);
         let abs = vfs::absolute(&proc.cwd, path)?;
+        self.spend_read(&abs)?;
         if lookup_refused(&abs) {
             return Err(refused(&abs));
-        }
-        if abs == "/work/vanished" {
-            return Err(not_found());
         }
         let stat = self.inner.stat(proc, &abs).await;
         if stat.exists {
@@ -848,60 +862,82 @@ fn a_wildcard_does_not_pass_through_a_folder_that_may_not_be_listed() {
     }
 }
 
+/// A match the kernel refuses reaches the command, which reports the refusal as it does for a typed
+/// name.
 #[test]
-fn a_refused_match_is_left_out_and_reported() {
+fn a_refused_match_is_left_to_the_command() {
+    for (command, status, stdout, stderr) in [
+        ("for f in b*; do echo $f; done", 0, "b.txt\nblind\n", ""),
+        ("echo s*", 0, "sealed\n", ""),
+        (
+            "cat [ab]*",
+            1,
+            "a.txtb.txt",
+            "strands-shell: cat: refused '/work/blind'\n",
+        ),
+        (
+            "cat /t/sealed/[12]",
+            1,
+            "",
+            "strands-shell: cat: refused '/t/sealed/1'\nstrands-shell: cat: refused '/t/sealed/2'\n",
+        ),
+    ] {
+        let (out, _) = run_with_wildcards(command);
+        assert_eq!(
+            (out.status, out.stdout.as_str(), out.stderr.as_str()),
+            (status, stdout, stderr),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_names_more_files_than_the_kernel_allows_reads() {
+    let mut kernel = CountingKernel::new();
+    Arc::get_mut(&mut kernel).unwrap().reads_left = Mutex::new(3);
+    let (out, _) = run_with_wildcards_on(kernel, "echo /t/open/*");
+    assert_eq!(
+        (out.stdout.as_str(), out.stderr.as_str()),
+        ("/t/open/1 /t/open/2 /t/open/3 /t/open/4 /t/open/5\n", "")
+    );
+}
+
+#[test]
+fn a_refused_folder_is_left_out_and_reported() {
     for (command, stdout, stderr) in [
-        (
-            "echo [ab]*",
-            "a.txt b.txt\n",
-            "strands-shell: [ab]*: 1 path left out, permission denied (blind)\n",
-        ),
-        (
-            "for f in *; do echo $f; done",
-            "a.txt\nb.txt\nprivate\npublic\n",
-            "strands-shell: *: 2 paths left out, permission denied (blind, sealed)\n",
-        ),
-        // With every match refused, the command gets the pattern.
-        (
-            "echo bl* a*",
-            "bl* a.txt\n",
-            "strands-shell: bl*: 1 path left out, permission denied (blind)\n",
-        ),
-        (
-            "x=$(echo s*); echo $x\\*",
-            "s**\n",
-            "strands-shell: s*: 1 path left out, permission denied (sealed)\n",
-        ),
-        // The line counts every path and names the first three.
-        (
-            "echo /t/sealed/[1-3]",
-            "/t/sealed/[1-3]\n",
-            "strands-shell: /t/sealed/[1-3]: 3 paths left out, permission denied \
-             (/t/sealed/1, /t/sealed/2, /t/sealed/3)\n",
-        ),
-        (
-            "echo /t/sealed/*",
-            "/t/sealed/*\n",
-            "strands-shell: /t/sealed/*: 5 paths left out, permission denied \
-             (/t/sealed/1, /t/sealed/2, /t/sealed/3)\n",
-        ),
-        // A folder that may not be listed counts too, when there is a match or a refused one.
         (
             "echo p*/key",
             "public/key\n",
             "strands-shell: p*/key: 1 path left out, permission denied (private/)\n",
         ),
         (
-            "echo /t/[op]*/1",
+            "echo */*",
+            "public/key\n",
+            "strands-shell: */*: 1 path left out, permission denied (private/)\n",
+        ),
+        (
+            "cat */key",
+            "public/key",
+            "strands-shell: */key: 1 path left out, permission denied (private/)\n",
+        ),
+        // The line counts every folder and names the first three.
+        (
+            "for f in /t/[op]*/1; do echo $f; done",
             "/t/open/1\n",
             "strands-shell: /t/[op]*/1: 4 paths left out, permission denied \
              (/t/private1/, /t/private2/, /t/private3/)\n",
         ),
+        // A pattern that ends in `/` asks about each match, and a refused one counts too.
         (
-            "echo /t/*[d1]/1",
-            "/t/*[d1]/1\n",
-            "strands-shell: /t/*[d1]/1: 2 paths left out, permission denied \
-             (/t/private1/, /t/sealed/1)\n",
+            "echo /t/[os]*/",
+            "/t/open/\n",
+            "strands-shell: /t/[os]*/: 1 path left out, permission denied (/t/sealed/)\n",
+        ),
+        // With every match refused, the command gets the pattern.
+        (
+            "echo /t/s*/",
+            "/t/s*/\n",
+            "strands-shell: /t/s*/: 1 path left out, permission denied (/t/sealed/)\n",
         ),
     ] {
         let (out, _) = run_with_wildcards(command);
@@ -911,16 +947,6 @@ fn a_refused_match_is_left_out_and_reported() {
             "{command}"
         );
     }
-}
-
-#[test]
-fn a_listed_match_that_is_missing_keeps_its_name() {
-    let (out, lookups) = run_with_wildcards(": > vanished; echo van*");
-    assert_eq!(
-        (out.stdout.as_str(), out.stderr.as_str()),
-        ("vanished\n", "")
-    );
-    assert!(lookups.contains(&"/work/vanished".to_string()));
 }
 
 /// A kernel that cannot tell which entries are files is asked to list them, and its answer for a
@@ -941,23 +967,30 @@ fn a_wildcard_tries_to_list_entries_that_may_be_folders() {
 }
 
 #[test]
-fn a_wildcard_asks_for_each_folder_and_each_match_once() {
+fn a_wildcard_asks_only_for_each_folder() {
     for (command, expected) in [
-        (
-            "echo *.txt",
-            &["list /work", "/work/a.txt", "/work/b.txt"][..],
-        ),
+        ("echo *.txt", &["list /work"][..]),
         // No plain file is listed or looked up on the way to `key`.
         (
             "echo */key",
+            &["list /work", "list /work/private", "list /work/public"],
+        ),
+        // A typed part is looked up in the listing too.
+        (
+            "echo /*/public/k*",
             &[
+                "list /",
+                "list /ro",
+                "list /t",
                 "list /work",
-                "list /work/private",
                 "list /work/public",
-                "/work/public/key",
             ],
         ),
-        ("echo a*/", &["list /work"]),
+        // Only a pattern that ends in `/` asks about its matches.
+        (
+            "echo a*/ pub*/",
+            &["list /work", "list /work", "/work/public"],
+        ),
         ("echo '*' [ \\*", &[]),
     ] {
         let (_, mut lookups) = run_with_wildcards(command);

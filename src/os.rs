@@ -1582,7 +1582,9 @@ pub trait Kernel: Send + Sync {
     /// A wildcard in a command lists every folder from its first wildcard on. Refusing one with
     /// [`io::ErrorKind::PermissionDenied`] keeps its paths out of the matches. If the word has
     /// another match or a refused one, the shell counts the folder in its "left out" line on stderr.
-    /// Any other error keeps its paths out too, and the shell prints nothing about it.
+    /// Any other error keeps its paths out too, and the shell prints nothing about it. Any name in a
+    /// listing can reach the command as a match, without another question to the kernel unless the
+    /// pattern ends in `/`.
     async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>>;
     async fn change_dir(&self, proc: &mut Process, path: &str) -> io::Result<()>;
     /// Stat a file (follows symlinks). Returns default (exists=false) on error.
@@ -1603,10 +1605,10 @@ pub trait Kernel: Send + Sync {
     /// means it is missing.
     ///
     /// `mkdir -p` makes this one lookup for each ancestor and does not create a refused one.
-    /// A wildcard in a command makes it once for each match. Only `PermissionDenied` leaves
-    /// the match out, and the shell counts it in its "left out" line on stderr. Any other error
-    /// keeps the name, except for a pattern that ends in `/`, which matches only directories. A
-    /// kernel that hides a path as missing must also leave it out of [`Kernel::list_dir`].
+    /// A wildcard in a command makes it only when the pattern ends in `/`, once for each match, to
+    /// keep the directories. An error leaves the match out, and the shell counts a refused one
+    /// in its "left out" line on stderr. A kernel that hides a path as missing must also leave it
+    /// out of [`Kernel::list_dir`].
     ///
     /// The default calls [`Kernel::stat`], then [`Kernel::canonicalize`] for a missing path, so
     /// refusing in `canonicalize` still works. A kernel that wraps another must forward this.

@@ -834,9 +834,10 @@ fn unescape_pattern(pattern: &str) -> String {
 /// Add the paths that match `pattern`, sorted, or `field` unchanged when there are none.
 ///
 /// From the first wildcard on, every part of the pattern is looked up in the listing of its
-/// folder, and the kernel is asked about each match, so a kernel that refuses either keeps the
-/// path out. Folders are listed depth first, so only the open ones are held in memory. Once a
-/// limit is reached the matches are dropped; the executor reports it before it uses the words.
+/// folder, so a kernel that refuses to list a folder keeps its paths out. The kernel is asked
+/// about a match itself only when the pattern ends in `/`. Folders are listed depth first, so only
+/// the open ones are held in memory. Once a limit is reached the matches are dropped; the executor
+/// reports it before it uses the words.
 async fn glob_expand(
     os: &dyn Kernel,
     proc: &mut Process,
@@ -879,20 +880,18 @@ async fn glob_expand(
                 };
                 open.push((path, entries.into_iter(), at));
             }
-            None => {
-                if only_dirs {
-                    path.push('/');
-                }
+            None if only_dirs => {
+                path.push('/');
                 match os.try_stat(proc, &path).await {
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                         refused.push(path)
                     }
-                    Ok(stat) if only_dirs && !stat.is_dir => {}
-                    // A listed name that is missing is a link without a target.
-                    Err(_) if only_dirs => {}
-                    _ => found.push(path),
+                    Ok(stat) if stat.is_dir => found.push(path),
+                    // A file, or a link without a target.
+                    _ => {}
                 }
             }
+            None => found.push(path),
         }
         while let Some((dir, entries, at)) = open.last_mut() {
             if proc.check_limits().is_some() {
