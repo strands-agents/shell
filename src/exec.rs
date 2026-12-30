@@ -387,6 +387,7 @@ async fn run_exit_trap(os: Arc<dyn Kernel>, proc: &mut Process, code: i32) -> i3
         return code;
     };
     proc.exit_before_trap = Some(code);
+    proc.last_exit = code;
     let result = Box::pin(execute_with_reader(os, proc, &action, &mut |_| None)).await;
     proc.exit_before_trap = None;
     match result {
