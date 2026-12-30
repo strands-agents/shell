@@ -608,6 +608,11 @@ fn setup_sandbox(
                     make_read_handle(&lua, content.into_bytes())
                 } else {
                     // Write mode: buffer content, flush on close via kernel
+                    let flags = if mode.starts_with('a') {
+                        OpenFlags::append
+                    } else {
+                        OpenFlags::write
+                    };
                     let buf: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
                     let ft = lua.create_table()?;
 
@@ -649,7 +654,7 @@ fn setup_sandbox(
                                 let data = b.borrow().clone();
                                 let mut wp = Process::new(cwd2.into(), (*env2).clone());
                                 let fd = k2
-                                    .open(&mut wp, &path_s2, OpenFlags::write())
+                                    .open(&mut wp, &path_s2, flags())
                                     .await
                                     .map_err(|e| LuaError::external(format!("{path_s2}: {e}")))?;
                                 let mut writer = wp
@@ -663,6 +668,11 @@ fn setup_sandbox(
                                 drop(writer);
                                 // Yield to let the VFS flush task drain the channel
                                 tokio::task::yield_now().await;
+                                // A host file is written once its writer closes
+                                let failures = wp.settle_host_writes().await;
+                                if !failures.is_empty() {
+                                    return Err(LuaError::external(failures.join("; ")));
+                                }
                                 Ok(())
                             }
                         })?,
