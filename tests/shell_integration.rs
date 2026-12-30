@@ -18076,15 +18076,21 @@ fn a_wildcard_stops_at_the_time_limit_within_one_long_name() {
         let path = format!("/tmp/{}", "a".repeat(60_000));
         shell.write_file(&path, b"").await.unwrap();
         let pattern = format!("/tmp/*{}b", "a".repeat(30_000));
-        let start = std::time::Instant::now();
-        let out = shell.run(&format!("echo {pattern}; echo later")).await;
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(1),
-            "{:?}",
-            start.elapsed()
-        );
-        assert_eq!((out.status, out.stdout.as_str()), (1, ""));
-        assert_eq!(out.stderr, "strands-shell: execution timeout exceeded\n");
+        for command in [
+            format!("echo {pattern}; echo later"),
+            // A `for` loop takes the words without checking the limit itself.
+            format!("for f in {pattern}; do echo $f; done"),
+        ] {
+            let start = std::time::Instant::now();
+            let out = shell.run(&command).await;
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
+            assert_eq!((out.status, out.stdout.as_str()), (1, ""));
+            assert_eq!(out.stderr, "strands-shell: execution timeout exceeded\n");
+        }
     }));
 }
 
