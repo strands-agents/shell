@@ -51,23 +51,13 @@ async fn cmd_uniq(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('i') => ignore_case = true,
             Short('f') => skip_fields = parser.value()?.parse()?,
             Short('s') => skip_chars = parser.value()?.parse()?,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
     }
 
-    let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if files.is_empty() {
-        Box::new(io::stdin()?)
-    } else {
-        let fd = io::open(os, &files[0], OpenFlags::read()).await?;
-        Box::new(io::take_reader(fd)?)
-    };
-    let mut reader = BufReader::new(reader);
+    let mut reader = BufReader::new(io::open_or_stdin(os, files.first()).await?);
     let mut w = io::stdout()?;
 
     let key = |line: &str| -> String {
@@ -113,11 +103,7 @@ async fn cmd_uniq(os: &dyn Kernel, args: &[String]) -> CommandResult {
         if reader.read_line(&mut line).await? == 0 {
             break;
         }
-        let l = if line.ends_with('\n') {
-            &line[..line.len() - 1]
-        } else {
-            &line[..]
-        };
+        let l = line.strip_suffix('\n').unwrap_or(&line);
         let k = key(l);
         if cnt == 0 || k != prev_key {
             flush_line(&mut w, &prev_line, cnt, count, only_dup, only_uniq).await?;

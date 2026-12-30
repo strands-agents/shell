@@ -75,11 +75,7 @@ async fn cmd_paste(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 delims = parse_delimiters(&parser.value()?.string()?)?;
             }
             Short('s') | Long("serial") => serial = true,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

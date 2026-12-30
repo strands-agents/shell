@@ -127,11 +127,7 @@ async fn cmd_nl(os: &dyn Kernel, args: &[String]) -> CommandResult {
                     .filter(|w| (1..=usize::from(u16::MAX)).contains(w))
                     .ok_or_else(|| format!("invalid line number field width: '{value}'"))?;
             }
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -157,10 +153,7 @@ async fn cmd_nl(os: &dyn Kernel, args: &[String]) -> CommandResult {
             match io::open(os, path, OpenFlags::read()).await {
                 Ok(fd) => Box::new(io::take_reader(fd)?),
                 Err(e) => {
-                    let ew = match &mut stderr {
-                        Some(ew) => ew,
-                        None => stderr.insert(io::stderr()?),
-                    };
+                    let ew = io::stderr_once(&mut stderr)?;
                     wprintln!(ew, "nl: {path}: {e}")?;
                     status = 1;
                     continue;

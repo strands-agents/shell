@@ -1,7 +1,7 @@
+use super::diff::join;
 use crate::builtins::glob_match;
 use crate::os::FdWriter;
 use crate::prelude::*;
-use std::future::Future;
 use std::pin::Pin;
 
 const HELP: &str = "Usage: tree [OPTION]... [DIRECTORY]...
@@ -38,14 +38,6 @@ struct Counts {
     files: usize,
 }
 
-fn join(dir: &str, name: &str) -> String {
-    if dir.ends_with('/') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }
@@ -80,11 +72,7 @@ async fn cmd_tree(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 }
             },
             Long("noreport") => report = false,
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => dirs.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

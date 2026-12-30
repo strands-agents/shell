@@ -168,11 +168,7 @@ async fn cmd_fold(os: &dyn Kernel, args: &[String]) -> CommandResult {
                     .filter(|&w| w > 0)
                     .ok_or_else(|| format!("invalid number of columns: '{value}'"))?;
             }
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -197,10 +193,7 @@ async fn cmd_fold(os: &dyn Kernel, args: &[String]) -> CommandResult {
             match io::open(os, path, OpenFlags::read()).await {
                 Ok(fd) => Box::new(io::take_reader(fd)?),
                 Err(e) => {
-                    let ew = match &mut stderr {
-                        Some(ew) => ew,
-                        None => stderr.insert(io::stderr()?),
-                    };
+                    let ew = io::stderr_once(&mut stderr)?;
                     wprintln!(ew, "fold: {path}: {e}")?;
                     status = 1;
                     continue;

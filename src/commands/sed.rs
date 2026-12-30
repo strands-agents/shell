@@ -14,11 +14,10 @@ Options:
 enum Addr {
     Line(usize),
     Last,
-    Regex(String, bool), // (pattern, case_insensitive)
+    Regex(String),
 }
 
 /// A parsed sed command.
-#[derive(Clone)]
 struct Cmd {
     addr1: Option<Addr>,
     addr2: Option<Addr>,
@@ -26,7 +25,6 @@ struct Cmd {
     op: Op,
 }
 
-#[derive(Clone)]
 enum Op {
     Sub {
         pattern: String,
@@ -50,6 +48,27 @@ enum Op {
     WriteFile(String), // w FILE
 }
 
+/// Reads a pattern up to `delim`, which a backslash makes literal, and skips `delim`.
+fn read_pattern(chars: &[char], pos: &mut usize, delim: char) -> String {
+    let mut pat = String::new();
+    while *pos < chars.len() && chars[*pos] != delim {
+        if chars[*pos] == '\\' && *pos + 1 < chars.len() {
+            *pos += 1;
+            if chars[*pos] != delim {
+                pat.push('\\');
+            }
+            pat.push(chars[*pos]);
+        } else {
+            pat.push(chars[*pos]);
+        }
+        *pos += 1;
+    }
+    if *pos < chars.len() {
+        *pos += 1;
+    } // skip delim
+    pat
+}
+
 fn parse_addr(s: &str, pos: &mut usize, extended: bool) -> Option<Addr> {
     let chars: Vec<char> = s.chars().collect();
     if *pos >= chars.len() {
@@ -69,24 +88,9 @@ fn parse_addr(s: &str, pos: &mut usize, extended: bool) -> Option<Addr> {
     }
     if chars[*pos] == '/' {
         *pos += 1;
-        let mut pat = String::new();
-        while *pos < chars.len() && chars[*pos] != '/' {
-            if chars[*pos] == '\\' && *pos + 1 < chars.len() {
-                *pos += 1;
-                if chars[*pos] != '/' {
-                    pat.push('\\');
-                }
-                pat.push(chars[*pos]);
-            } else {
-                pat.push(chars[*pos]);
-            }
-            *pos += 1;
-        }
-        if *pos < chars.len() {
-            *pos += 1;
-        } // skip closing /
+        let pat = read_pattern(&chars, pos, '/');
         let pat = if extended { pat } else { bre_to_ere(&pat) };
-        return Some(Addr::Regex(pat, false));
+        return Some(Addr::Regex(pat));
     }
     None
 }
@@ -99,22 +103,7 @@ fn parse_sub(s: &str, pos: &mut usize, extended: bool) -> Option<Op> {
     let delim = chars[*pos];
     *pos += 1;
     // Read pattern
-    let mut pattern = String::new();
-    while *pos < chars.len() && chars[*pos] != delim {
-        if chars[*pos] == '\\' && *pos + 1 < chars.len() {
-            *pos += 1;
-            if chars[*pos] != delim {
-                pattern.push('\\');
-            }
-            pattern.push(chars[*pos]);
-        } else {
-            pattern.push(chars[*pos]);
-        }
-        *pos += 1;
-    }
-    if *pos < chars.len() {
-        *pos += 1;
-    } // skip delim
+    let pattern = read_pattern(&chars, pos, delim);
     // Read replacement
     let mut replacement = String::new();
     while *pos < chars.len() && chars[*pos] != delim {
@@ -303,7 +292,6 @@ fn parse_script(script: &str, extended: bool) -> Result<Vec<Cmd>, String> {
                 let fname = script[start..pos].trim().to_string();
                 Op::WriteFile(fname)
             }
-            '{' => continue, // handled above
             _ => return Err(format!("sed: unknown command: '{op_char}'")),
         };
 
@@ -321,12 +309,9 @@ fn addr_matches(addr: &Addr, lineno: usize, line: &str, is_last: bool) -> bool {
     match addr {
         Addr::Line(n) => lineno == *n,
         Addr::Last => is_last,
-        Addr::Regex(pat, icase) => {
-            let flags = if *icase { "(?i)" } else { "" };
-            regex::Regex::new(&format!("{flags}{pat}"))
-                .map(|re| re.is_match(line))
-                .unwrap_or(false)
-        }
+        Addr::Regex(pat) => regex::Regex::new(pat)
+            .map(|re| re.is_match(line))
+            .unwrap_or(false),
     }
 }
 
@@ -390,23 +375,15 @@ fn apply_sub(
     icase: bool,
 ) -> Option<String> {
     let flags = if icase { "(?i)" } else { "" };
-    let re = match regex::Regex::new(&format!("{flags}{pattern}")) {
-        Ok(r) => r,
-        Err(_) => return None,
-    };
+    let re = regex::Regex::new(&format!("{flags}{pattern}")).ok()?;
     if !re.is_match(line) {
         return None;
     }
     // Process replacement: handle \1-\9 and & (whole match)
-    let result = if global {
-        re.replace_all(line, |caps: &regex::Captures| {
-            expand_replacement(replacement, caps)
-        })
-    } else {
-        re.replace(line, |caps: &regex::Captures| {
-            expand_replacement(replacement, caps)
-        })
-    };
+    let limit = if global { 0 } else { 1 };
+    let result = re.replacen(line, limit, |caps: &regex::Captures| {
+        expand_replacement(replacement, caps)
+    });
     Some(result.into_owned())
 }
 
@@ -432,10 +409,6 @@ fn expand_replacement(replacement: &str, caps: &regex::Captures) -> String {
                 }
                 't' => {
                     out.push('\t');
-                    i += 2;
-                }
-                '\\' => {
-                    out.push('\\');
                     i += 2;
                 }
                 _ => {
@@ -479,11 +452,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 scripts.push(v.to_string_lossy().into_owned());
             }
             Value(v) => files.push(v.to_string_lossy().into_owned()),
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{HELP}")?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             _ => {}
         }
     }
@@ -517,10 +486,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
             let fd = match io::open(os, file, OpenFlags::read()).await {
                 Ok(fd) => fd,
                 Err(e) => {
-                    if ew.is_none() {
-                        ew = Some(io::stderr()?);
-                    }
-                    let ew = ew.as_mut().expect("stderr was just taken");
+                    let ew = io::stderr_once(&mut ew)?;
                     wprintln!(ew, "strands-shell: sed: {}", e)?;
                     continue;
                 }
@@ -554,10 +520,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
             let fd = match io::open(os, file, OpenFlags::read()).await {
                 Ok(fd) => fd,
                 Err(e) => {
-                    if ew.is_none() {
-                        ew = Some(io::stderr()?);
-                    }
-                    let ew = ew.as_mut().expect("stderr was just taken");
+                    let ew = io::stderr_once(&mut ew)?;
                     wprintln!(ew, "strands-shell: sed: {}", e)?;
                     continue;
                 }
@@ -608,7 +571,6 @@ async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
         let is_last = lineno == total;
         let mut current = line.clone();
         let mut deleted = false;
-        let mut printed_extra = false;
         let mut quit = false;
         let mut append_after: Vec<String> = Vec::new();
 
@@ -653,7 +615,6 @@ async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                         if *print {
                             w.write_all(current.as_bytes()).await?;
                             w.write_all(b"\n").await?;
-                            printed_extra = true;
                         }
                     }
                 }
@@ -664,7 +625,6 @@ async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                 Op::Print => {
                     w.write_all(current.as_bytes()).await?;
                     w.write_all(b"\n").await?;
-                    printed_extra = true;
                 }
                 Op::Quit => {
                     quit = true;
@@ -728,9 +688,6 @@ async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
         }
 
         if quit {
-            if !deleted && suppress && !printed_extra {
-                // q with -n: print current line
-            }
             break;
         }
     }

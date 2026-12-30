@@ -9,11 +9,7 @@ async fn cmd_sleep(_os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut secs = None;
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) if secs.is_none() => {
                 let val = val.string()?;
                 let n = val.parse::<f64>()?;
