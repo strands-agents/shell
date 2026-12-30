@@ -17984,22 +17984,55 @@ fn expression_nesting_here_document_on_a_function_shows_the_reason() {
 fn expression_nesting_double_bracket_parentheses() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
-        let group =
-            |levels: usize| format!("{}a == a {}", "( ".repeat(levels), ") ".repeat(levels));
         let mut shell = Shell::builder().build().unwrap();
-        for prefix in ["", "a == a || ", "a == b && "] {
-            let ok = if prefix == "a == b && " { 1 } else { 0 };
-            let cmd = format!("[[ {prefix}{}]]; echo rc=$?", group(32));
-            let out = shell.run(&cmd).await;
-            assert_eq!(out.stderr, "", "{cmd}");
-            assert_eq!(out.stdout, format!("rc={ok}\n"), "{cmd}");
-            let cmd = format!("[[ {prefix}{}]]; echo rc=$?", group(33));
-            let out = shell.run(&cmd).await;
-            assert_eq!(
-                out.stderr, "strands-shell: [[: too many parentheses\n",
-                "{cmd}"
-            );
-            assert_eq!(out.stdout, "rc=2\n", "{cmd}");
+        // The `)` after `!=` is an operand, so it closes nothing.
+        for open in ["( ", "( a != ) && "] {
+            let group =
+                |levels: usize| format!("{}a == a {}", open.repeat(levels), ") ".repeat(levels));
+            for (prefix, status) in [
+                ("", 0),
+                ("a == a || ", 0),
+                ("a == b && ", 1),
+                ("a == a || a == b && ", 0),
+                ("a == b && a == b || ", 0),
+            ] {
+                let cmd = format!("[[ {prefix}{}]]", group(32));
+                let out = shell.run(&cmd).await;
+                assert_eq!((out.stderr.as_str(), out.status), ("", status), "{cmd}");
+                let cmd = format!("[[ {prefix}{}]] && echo ran", group(33));
+                let out = shell.run(&cmd).await;
+                assert_eq!(
+                    out.stderr, "strands-shell: [[: too many parentheses\n",
+                    "{cmd}"
+                );
+                assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{cmd}");
+                assert_eq!(shell.run("echo next").await.stdout, "next\n", "{cmd}");
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_double_bracket_flat_groups_are_not_limited() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for count in [33, 1000] {
+            // Each item is evaluated, then each is skipped.
+            for (first, item, status) in [
+                ("a == b", " || ( a = b )", 1),
+                ("a == a", " && ( a = a )", 0),
+                ("a == a", " || ( a = b )", 0),
+                ("a == b", " && ( a = a )", 1),
+            ] {
+                let cmd = format!("[[ {first}{} ]]", item.repeat(count));
+                let out = shell.run(&cmd).await;
+                assert_eq!(
+                    (out.stderr.as_str(), out.status),
+                    ("", status),
+                    "{count} of {item}"
+                );
+            }
         }
     }));
 }
@@ -18024,43 +18057,128 @@ fn expression_nesting_test_parentheses() {
     rt.block_on(local.run_until(async {
         let mut shell = Shell::builder().build().unwrap();
         for (name, close) in [("test", ""), ("[", "]")] {
-            let cmd = |levels: usize| {
-                format!(
-                    "{name} {}a = a {}{close}; echo rc=$?",
-                    "\\( ".repeat(levels),
-                    "\\) ".repeat(levels)
-                )
-            };
-            let out = shell.run(&cmd(32)).await;
-            assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("rc=0\n", ""));
-            let out = shell.run(&cmd(33)).await;
-            assert_eq!(
-                out.stderr,
-                format!("strands-shell: {name}: too many parentheses\n")
-            );
-            assert_eq!(out.stdout, "rc=2\n");
+            // The `)` after `!=` is an operand, so it closes nothing.
+            for open in ["\\( ", "\\( a != \\) -a "] {
+                let cmd = |levels: usize| {
+                    format!(
+                        "{name} {}a = a {}{close}",
+                        open.repeat(levels),
+                        "\\) ".repeat(levels)
+                    )
+                };
+                let out = shell.run(&cmd(32)).await;
+                assert_eq!((out.stderr.as_str(), out.status), ("", 0), "{name} {open}");
+                let out = shell.run(&format!("{} && echo ran", cmd(33))).await;
+                assert_eq!(
+                    out.stderr,
+                    format!("strands-shell: {name}: too many parentheses\n")
+                );
+                assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{name} {open}");
+                assert_eq!(shell.run("echo next").await.stdout, "next\n");
+            }
         }
     }));
 }
 
 #[test]
-fn expression_nesting_find_word_limit() {
+fn expression_nesting_test_flat_groups_are_not_limited() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
         let mut shell = Shell::builder().build().unwrap();
-        // 85 tests are 254 words, and each `!` in front adds one.
-        let names = format!("{}-name hit", "-name x -o ".repeat(84));
-        let find = |bangs: usize| {
-            let expr = format!("{}{names}", "! ".repeat(bangs));
-            assert_eq!(expr.split(' ').count(), 254 + bangs);
-            format!("mkdir -p /tmp/words; touch /tmp/words/hit; find /tmp/words {expr}; echo rc=$?")
-        };
-        let out = shell.run(&find(2)).await;
-        assert_eq!(out.stderr, "");
-        assert_eq!(out.stdout, "/tmp/words/hit\nrc=0\n");
-        let out = shell.run(&find(3)).await;
-        assert_eq!(out.stderr, "find: expression too long\n");
-        assert_eq!(out.stdout, "rc=1\n");
+        for (name, close) in [("test", ""), ("[", " ]")] {
+            for count in [33, 1000] {
+                for (first, item, status) in [
+                    ("a = b", " -o \\( a = b \\)", 1),
+                    ("a = a", " -a \\( a = a \\)", 0),
+                ] {
+                    let cmd = format!("{name} {first}{}{close}", item.repeat(count));
+                    let out = shell.run(&cmd).await;
+                    assert_eq!(
+                        (out.stderr.as_str(), out.status),
+                        ("", status),
+                        "{name}: {count} of {item}"
+                    );
+                }
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_find_levels() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("mkdir /tmp/fl; touch /tmp/fl/hit").await;
+        for (open, close) in [
+            ("\\( ", " \\)"),
+            ("! ", ""),
+            ("-not ", ""),
+            // Lists of both kinds on each level.
+            ("-name x -o -type f \\( ", " \\)"),
+        ] {
+            let cmd = |levels: usize| {
+                format!(
+                    "find /tmp/fl {}-name hit{}",
+                    open.repeat(levels),
+                    close.repeat(levels)
+                )
+            };
+            let out = shell.run(&cmd(32)).await;
+            assert_eq!(
+                (out.stdout.as_str(), out.stderr.as_str(), out.status),
+                ("/tmp/fl/hit\n", "", 0),
+                "{open}"
+            );
+            let out = shell.run(&cmd(33)).await;
+            assert_eq!(
+                (out.stdout.as_str(), out.stderr.as_str(), out.status),
+                ("", "find: expression nested too deeply\n", 1),
+                "{open}"
+            );
+            assert_eq!(shell.run("echo next").await.stdout, "next\n", "{open}");
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_find_flat_lists_are_not_limited() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("mkdir /tmp/ff; touch /tmp/ff/hit").await;
+        for (count, action) in [(86, ""), (2000, ""), (2000, " -print")] {
+            for item in ["-name x -o ", "-type f -a ", "-type f "] {
+                let list = item.repeat(count - 1);
+                let out = shell
+                    .run(&format!("find /tmp/ff {list}-name hit{action}"))
+                    .await;
+                assert_eq!(
+                    (out.stdout.as_str(), out.stderr.as_str(), out.status),
+                    ("/tmp/ff/hit\n", "", 0),
+                    "{count} of {item}{action}"
+                );
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_find_exec_words_are_not_limited() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("touch /tmp/fe").await;
+        for count in [250, 1000] {
+            let words = " w".repeat(count);
+            for end in ["\\;", "+"] {
+                let out = shell
+                    .run(&format!("find /tmp/fe -exec echo{words} {{}} {end}"))
+                    .await;
+                assert_eq!((out.stderr.as_str(), out.status), ("", 0), "{count} {end}");
+                assert_eq!(out.stdout, format!("{} /tmp/fe\n", words.trim_start()));
+            }
+        }
     }));
 }
 

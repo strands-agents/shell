@@ -18,3 +18,14 @@ test \( \( \( \( \( \( \( \( \( \( a = b \) \) \) \) \) \) \) \) \) \); echo $?
 touch hit miss
 find . \( \( \( \( \( \( \( \( \( \( -name hit \) \) \) \) \) \) \) \) \) \)
 find . ! ! ! ! ! ! ! ! ! ! -name hit
+# Long flat lists.
+i=0
+while [ $i -lt 100 ]; do
+  names="$names -name x$i -o"
+  groups="$groups ( a = b ) -o"
+  conds="$conds ( a == b ) ||"
+  i=$((i + 1))
+done
+find . $names -name hit
+test $groups a = a; echo $?
+eval "[[ $conds a == a ]]"; echo $?

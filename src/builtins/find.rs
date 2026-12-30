@@ -4,11 +4,9 @@ use std::pin::Pin;
 use tokio::io::AsyncWriteExt;
 
 use crate::commands::CommandResult;
+use crate::exec::MAX_EXPRESSION_NESTING;
 use crate::os::{Kernel, Process};
 use crate::prelude::*;
-
-/// Each word adds at most one level to the expression tree, so this bounds its depth.
-const MAX_EXPRESSION_WORDS: usize = 256;
 
 fn exec_fork(proc: &mut Process) -> Process {
     let mut sub = proc.fork();
@@ -85,8 +83,8 @@ enum Expr {
     Type(char),
     Empty,
     Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
     Print,
     Print0,
     Exec(Vec<String>, bool), // (cmd_template, plus_mode)
@@ -179,9 +177,10 @@ fn resolve_times<'a>(
                 *reference = Some(st.modified.unwrap_or(std::time::UNIX_EPOCH));
             }
             Expr::Not(e) => resolve_times(os, e, now).await?,
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                resolve_times(os, a, now).await?;
-                resolve_times(os, b, now).await?;
+            Expr::And(list) | Expr::Or(list) => {
+                for e in list {
+                    resolve_times(os, e, now).await?;
+                }
             }
             _ => {}
         }
@@ -190,21 +189,30 @@ fn resolve_times<'a>(
 }
 
 fn parse_expr(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    parse_or(args, pos)
+    parse_or(args, pos, 0)
 }
 
-fn parse_or(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    let mut left = parse_and(args, pos)?;
+/// `list` joined by `join`, or its only item.
+fn join_list(mut list: Vec<Expr>, join: fn(Vec<Expr>) -> Expr) -> Expr {
+    if list.len() == 1 {
+        list.remove(0)
+    } else {
+        join(list)
+    }
+}
+
+/// `depth` is how many `(` and `!` this part of the expression is inside.
+fn parse_or(args: &[String], pos: &mut usize, depth: usize) -> Result<Expr, String> {
+    let mut list = vec![parse_and(args, pos, depth)?];
     while *pos < args.len() && args[*pos] == "-o" {
         *pos += 1;
-        let right = parse_and(args, pos)?;
-        left = Expr::Or(Box::new(left), Box::new(right));
+        list.push(parse_and(args, pos, depth)?);
     }
-    Ok(left)
+    Ok(join_list(list, Expr::Or))
 }
 
-fn parse_and(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    let mut left = parse_unary(args, pos)?;
+fn parse_and(args: &[String], pos: &mut usize, depth: usize) -> Result<Expr, String> {
+    let mut list = vec![parse_unary(args, pos, depth)?];
     loop {
         if *pos < args.len() && args[*pos] == "-a" {
             *pos += 1;
@@ -216,24 +224,26 @@ fn parse_and(args: &[String], pos: &mut usize) -> Result<Expr, String> {
         if next == "-o" || next == ")" {
             break;
         }
-        let right = parse_unary(args, pos)?;
-        left = Expr::And(Box::new(left), Box::new(right));
+        list.push(parse_unary(args, pos, depth)?);
     }
-    Ok(left)
+    Ok(join_list(list, Expr::And))
 }
 
-fn parse_unary(args: &[String], pos: &mut usize) -> Result<Expr, String> {
+fn parse_unary(args: &[String], pos: &mut usize, depth: usize) -> Result<Expr, String> {
     if *pos >= args.len() {
         return Ok(Expr::True);
     }
+    if depth == MAX_EXPRESSION_NESTING && matches!(args[*pos].as_str(), "!" | "-not" | "(") {
+        return Err("find: expression nested too deeply".into());
+    }
     if args[*pos] == "!" || args[*pos] == "-not" {
         *pos += 1;
-        let inner = parse_unary(args, pos)?;
+        let inner = parse_unary(args, pos, depth + 1)?;
         return Ok(Expr::Not(Box::new(inner)));
     }
     if args[*pos] == "(" {
         *pos += 1;
-        let inner = parse_or(args, pos)?;
+        let inner = parse_or(args, pos, depth + 1)?;
         if *pos < args.len() && args[*pos] == ")" {
             *pos += 1;
         }
@@ -369,21 +379,18 @@ fn eval_expr(
             let (m, p) = eval_expr(inner, path, name, st, is_empty_dir, delete_hit);
             (!m, p)
         }
-        Expr::And(a, b) => {
-            let (ma, pa) = eval_expr(a, path, name, st, is_empty_dir, delete_hit);
-            if !ma {
-                return (false, pa);
+        Expr::And(list) | Expr::Or(list) => {
+            // `-a` stops at the first false item, `-o` at the first true one.
+            let stop = matches!(expr, Expr::Or(_));
+            let mut acted = false;
+            for e in list {
+                let (m, p) = eval_expr(e, path, name, st, is_empty_dir, delete_hit);
+                acted |= p;
+                if m == stop {
+                    return (stop, acted);
+                }
             }
-            let (mb, pb) = eval_expr(b, path, name, st, is_empty_dir, delete_hit);
-            (mb, pa || pb)
-        }
-        Expr::Or(a, b) => {
-            let (ma, pa) = eval_expr(a, path, name, st, is_empty_dir, delete_hit);
-            if ma {
-                return (true, pa);
-            }
-            let (mb, pb) = eval_expr(b, path, name, st, is_empty_dir, delete_hit);
-            (mb, pa || pb)
+            (!stop, acted)
         }
         Expr::Size(cmp, n, unit) => {
             let units = st.len.div_ceil(*unit);
@@ -425,7 +432,7 @@ fn contains(expr: &Expr, want: fn(&Expr) -> bool) -> bool {
     want(expr)
         || match expr {
             Expr::Not(e) => contains(e, want),
-            Expr::And(a, b) | Expr::Or(a, b) => contains(a, want) || contains(b, want),
+            Expr::And(list) | Expr::Or(list) => list.iter().any(|e| contains(e, want)),
             _ => false,
         }
 }
@@ -434,7 +441,7 @@ fn has_action(expr: &Expr) -> bool {
     match expr {
         Expr::Print | Expr::Print0 | Expr::Exec(..) | Expr::Delete => true,
         Expr::Not(e) => has_action(e),
-        Expr::And(a, b) | Expr::Or(a, b) => has_action(a) || has_action(b),
+        Expr::And(list) | Expr::Or(list) => list.iter().any(has_action),
         _ => false,
     }
 }
@@ -520,10 +527,6 @@ pub fn builtin_find<'a>(
             paths.push(".".into());
         }
 
-        if filtered.len() > MAX_EXPRESSION_WORDS {
-            proc.err_msg("find: expression too long");
-            return Ok(1);
-        }
         let mut pos = 0;
         let mut expr = match parse_expr(&filtered, &mut pos) {
             Ok(e) => e,
@@ -834,9 +837,10 @@ fn do_actions<'a>(
                     }
                 }
             }
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                do_actions(os, proc, w, ew, a, path, exec_plus_matches, exec_plus_cmd).await?;
-                do_actions(os, proc, w, ew, b, path, exec_plus_matches, exec_plus_cmd).await?;
+            Expr::And(list) | Expr::Or(list) => {
+                for e in list {
+                    do_actions(os, proc, w, ew, e, path, exec_plus_matches, exec_plus_cmd).await?;
+                }
             }
             Expr::Not(inner) => {
                 do_actions(

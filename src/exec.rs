@@ -15,7 +15,7 @@ use crate::os::{
 };
 use crate::parser::{self, CondTerm, Connector, Item, Redirect, Word, WordPart};
 
-/// How deeply an arithmetic, `[[ ]]` or `test` expression may be nested.
+/// How deeply an arithmetic, `[[ ]]`, `test` or `find` expression may be nested.
 pub(crate) const MAX_EXPRESSION_NESTING: usize = 32;
 
 /// Foreground tasks that abort on drop when the kernel has a command fallback or the
@@ -3043,15 +3043,8 @@ async fn execute_conditional(os: Arc<dyn Kernel>, proc: &mut Process, terms: &[C
         proc.err_msg("strands-shell: [[: `=~` is not supported");
         return 2;
     }
-    let parens = terms
-        .iter()
-        .filter(|term| is_cond_operator(Some(term), "("));
-    if parens.count() > MAX_EXPRESSION_NESTING {
-        proc.err_msg("strands-shell: [[: too many parentheses");
-        return 2;
-    }
     let mut pos = 0;
-    let result = conditional_or(os, proc, terms, &mut pos).await;
+    let result = conditional_or(os, proc, terms, &mut pos, 0).await;
     if proc.nounset_error {
         return 2;
     }
@@ -3130,20 +3123,29 @@ async fn expand_pattern(os: Arc<dyn Kernel>, proc: &mut Process, word: &Word) ->
     pattern
 }
 
+/// The depth inside a `(` that `depth` others are open around, or an error over the limit.
+fn cond_open_paren(depth: usize) -> Result<usize, ConditionalSyntax> {
+    if depth == MAX_EXPRESSION_NESTING {
+        return Err(ConditionalSyntax("too many parentheses".into()));
+    }
+    Ok(depth + 1)
+}
+
 fn conditional_or<'a>(
     os: Arc<dyn Kernel>,
     proc: &'a mut Process,
     terms: &'a [CondTerm],
     pos: &'a mut usize,
+    depth: usize,
 ) -> ConditionalResult<'a> {
     Box::pin(async move {
-        let mut result = conditional_and(os.clone(), proc, terms, pos).await?;
+        let mut result = conditional_and(os.clone(), proc, terms, pos, depth).await?;
         while is_cond_operator(terms.get(*pos), "||") {
             *pos += 1;
             if result {
-                skip_conditional_and(terms, pos)?;
+                skip_conditional_and(terms, pos, depth)?;
             } else {
-                result = conditional_and(os.clone(), proc, terms, pos).await?;
+                result = conditional_and(os.clone(), proc, terms, pos, depth).await?;
             }
         }
         Ok(result)
@@ -3155,15 +3157,16 @@ fn conditional_and<'a>(
     proc: &'a mut Process,
     terms: &'a [CondTerm],
     pos: &'a mut usize,
+    depth: usize,
 ) -> ConditionalResult<'a> {
     Box::pin(async move {
-        let mut result = conditional_not(os.clone(), proc, terms, pos).await?;
+        let mut result = conditional_not(os.clone(), proc, terms, pos, depth).await?;
         while is_cond_operator(terms.get(*pos), "&&") {
             *pos += 1;
             if result {
-                result = conditional_not(os.clone(), proc, terms, pos).await?;
+                result = conditional_not(os.clone(), proc, terms, pos, depth).await?;
             } else {
-                skip_conditional_not(terms, pos)?;
+                skip_conditional_not(terms, pos, depth)?;
             }
         }
         Ok(result)
@@ -3175,6 +3178,7 @@ fn conditional_not<'a>(
     proc: &'a mut Process,
     terms: &'a [CondTerm],
     pos: &'a mut usize,
+    depth: usize,
 ) -> ConditionalResult<'a> {
     Box::pin(async move {
         let mut negated = false;
@@ -3182,7 +3186,7 @@ fn conditional_not<'a>(
             *pos += 1;
             negated = !negated;
         }
-        Ok(conditional_primary(os, proc, terms, pos).await? != negated)
+        Ok(conditional_primary(os, proc, terms, pos, depth).await? != negated)
     })
 }
 
@@ -3217,6 +3221,7 @@ fn conditional_primary<'a>(
     proc: &'a mut Process,
     terms: &'a [CondTerm],
     pos: &'a mut usize,
+    depth: usize,
 ) -> ConditionalResult<'a> {
     Box::pin(async move {
         let Some(first) = terms.get(*pos) else {
@@ -3227,8 +3232,9 @@ fn conditional_primary<'a>(
             return Err(ConditionalSyntax(String::new()));
         }
         if is_cond_operator(Some(first), "(") {
+            let depth = cond_open_paren(depth)?;
             *pos += 1;
-            let result = conditional_or(os, proc, terms, pos).await?;
+            let result = conditional_or(os, proc, terms, pos, depth).await?;
             if !is_cond_operator(terms.get(*pos), ")") {
                 return Err(ConditionalSyntax("expected `)`".into()));
             }
@@ -3274,26 +3280,35 @@ fn conditional_primary<'a>(
 }
 
 /// Step past an `||` operand that the evaluation skips, expanding nothing.
-fn skip_conditional_and(terms: &[CondTerm], pos: &mut usize) -> Result<(), ConditionalSyntax> {
-    skip_conditional_not(terms, pos)?;
+fn skip_conditional_and(
+    terms: &[CondTerm],
+    pos: &mut usize,
+    depth: usize,
+) -> Result<(), ConditionalSyntax> {
+    skip_conditional_not(terms, pos, depth)?;
     while is_cond_operator(terms.get(*pos), "&&") {
         *pos += 1;
-        skip_conditional_not(terms, pos)?;
+        skip_conditional_not(terms, pos, depth)?;
     }
     Ok(())
 }
 
 /// Step past an `&&` operand that the evaluation skips, expanding nothing.
-fn skip_conditional_not(terms: &[CondTerm], pos: &mut usize) -> Result<(), ConditionalSyntax> {
+fn skip_conditional_not(
+    terms: &[CondTerm],
+    pos: &mut usize,
+    depth: usize,
+) -> Result<(), ConditionalSyntax> {
     while is_cond_operator(terms.get(*pos), "!") {
         *pos += 1;
     }
     if is_cond_operator(terms.get(*pos), "(") {
+        let depth = cond_open_paren(depth)?;
         *pos += 1;
-        skip_conditional_and(terms, pos)?;
+        skip_conditional_and(terms, pos, depth)?;
         while is_cond_operator(terms.get(*pos), "||") {
             *pos += 1;
-            skip_conditional_and(terms, pos)?;
+            skip_conditional_and(terms, pos, depth)?;
         }
         if !is_cond_operator(terms.get(*pos), ")") {
             return Err(ConditionalSyntax("expected `)`".into()));
