@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use bytes::Bytes;
 use strands_shell::os::{
-    DirEntry, Fd, FdKind, FileStat, HttpRequest, Kernel, OpenFlags, Process, SystemInfo, pipe,
+    DirEntry, Fd, FdKind, FileStat, HttpRequest, HttpResponse, Kernel, OpenFlags, Process,
+    SystemInfo, pipe,
 };
 use strands_shell::parser::{self, CommandLine, Connector, Item, Redirect, WordPart};
 use strands_shell::vfs;
@@ -441,6 +442,126 @@ impl Kernel for CountingKernel {
     }
 }
 
+/// A backend that offers a header credential and a query credential for every
+/// request, whatever its method, and records each credential lookup and each
+/// request `curl` hands it.
+struct CredentialKernel {
+    inner: Arc<MemKernel>,
+    lookups: Mutex<Vec<(String, String)>>,
+    sent: Mutex<Vec<SentRequest>>,
+}
+
+/// A request's method, URL and headers, as `curl` handed them to the kernel.
+type SentRequest = (String, String, Vec<(String, String)>);
+
+#[async_trait]
+impl Kernel for CredentialKernel {
+    fn new_process(&self) -> Process {
+        self.inner.new_process()
+    }
+
+    async fn open(&self, proc: &mut Process, path: &str, flags: OpenFlags) -> io::Result<Fd> {
+        self.inner.open(proc, path, flags).await
+    }
+
+    async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>> {
+        self.inner.list_dir(proc, path).await
+    }
+
+    async fn change_dir(&self, proc: &mut Process, path: &str) -> io::Result<()> {
+        self.inner.change_dir(proc, path).await
+    }
+
+    async fn stat(&self, proc: &Process, path: &str) -> FileStat {
+        self.inner.stat(proc, path).await
+    }
+
+    async fn lstat(&self, proc: &Process, path: &str) -> FileStat {
+        self.inner.lstat(proc, path).await
+    }
+
+    async fn access(&self, proc: &Process, path: &str, mode: i32) -> bool {
+        self.inner.access(proc, path, mode).await
+    }
+
+    async fn canonicalize(&self, proc: &Process, path: &str) -> io::Result<PathBuf> {
+        self.inner.canonicalize(proc, path).await
+    }
+
+    async fn try_stat(&self, proc: &Process, path: &str) -> io::Result<FileStat> {
+        self.inner.try_stat(proc, path).await
+    }
+
+    async fn is_executable(&self, proc: &Process, path: &str) -> bool {
+        self.inner.is_executable(proc, path).await
+    }
+
+    async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
+        self.inner.glob(proc, pattern).await
+    }
+
+    fn isatty(&self, fd: i32) -> bool {
+        self.inner.isatty(fd)
+    }
+
+    async fn remove_file(&self, proc: &Process, path: &str) -> io::Result<()> {
+        self.inner.remove_file(proc, path).await
+    }
+
+    async fn remove_dir(&self, proc: &Process, path: &str) -> io::Result<()> {
+        self.inner.remove_dir(proc, path).await
+    }
+
+    async fn create_dir(&self, proc: &Process, path: &str) -> io::Result<()> {
+        self.inner.create_dir(proc, path).await
+    }
+
+    async fn rename(&self, proc: &Process, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(proc, from, to).await
+    }
+
+    async fn symlink(&self, proc: &Process, target: &str, link: &str) -> io::Result<()> {
+        self.inner.symlink(proc, target, link).await
+    }
+
+    async fn read_link(&self, proc: &Process, path: &str) -> io::Result<String> {
+        self.inner.read_link(proc, path).await
+    }
+
+    async fn set_permissions(&self, proc: &Process, path: &str, mode: u32) -> io::Result<()> {
+        self.inner.set_permissions(proc, path, mode).await
+    }
+
+    fn resolve_credential(&self, url: &str, method: &str) -> Vec<(String, String)> {
+        self.lookups
+            .lock()
+            .unwrap()
+            .push((url.to_string(), method.to_string()));
+        vec![
+            ("Authorization".into(), "Bearer edition-2026".into()),
+            ("__query_param__".into(), "api_key=fake-query-value".into()),
+        ]
+    }
+
+    async fn http_request(&self, req: HttpRequest) -> io::Result<HttpResponse> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.url.clone(), req.headers.clone()));
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: b"ok".to_vec(),
+            version: "1.1".into(),
+            reason: "OK".into(),
+        })
+    }
+
+    fn now(&self) -> SystemTime {
+        self.inner.now()
+    }
+}
+
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -856,4 +977,70 @@ fn parser_results_stay_public() {
 
     let err: String = parser::parse("echo 'unterminated").unwrap_err();
     assert!(!err.is_empty());
+}
+
+#[test]
+fn curl_adds_no_kernel_credential_to_trace_or_track() {
+    let kernel = Arc::new(CredentialKernel {
+        inner: MemKernel::new(),
+        lookups: Mutex::new(Vec::new()),
+        sent: Mutex::new(Vec::new()),
+    });
+    let dyn_kernel: Arc<dyn Kernel> = kernel.clone();
+    let mut shell = Shell::with_kernel(dyn_kernel);
+    block_on(async {
+        for method in ["TRACE", "trace", "TRACK", "GET"] {
+            let out = shell
+                .run(&format!("curl -sS -X {method} https://example.com/"))
+                .await;
+            assert_eq!(out.status, 0, "{method}: {}", out.stderr);
+        }
+    });
+    let sent = kernel.sent.lock().unwrap();
+    let with_credential: Vec<_> = sent
+        .iter()
+        .map(|(method, url, headers)| {
+            // Check every header, so the credential fails under any name.
+            let has = headers.iter().any(|(name, value)| {
+                name.contains("edition-2026") || value.contains("edition-2026")
+            });
+            (method.as_str(), url.as_str(), has)
+        })
+        .collect();
+    // The URL is compared whole, so the query credential fails in any place.
+    assert_eq!(
+        with_credential,
+        [
+            ("TRACE", "https://example.com/", false),
+            ("trace", "https://example.com/", false),
+            ("TRACK", "https://example.com/", false),
+            ("GET", "https://example.com/?api_key=fake-query-value", true)
+        ]
+    );
+}
+
+/// Pins the credential lookups `curl` makes: one for each method in the list
+/// the `Kernel::resolve_credential` docs give for a `TRACE` request, and one
+/// for the request's own method otherwise.
+#[test]
+fn curl_looks_up_the_documented_methods_for_trace_and_one_for_get() {
+    let kernel = Arc::new(CredentialKernel {
+        inner: MemKernel::new(),
+        lookups: Mutex::new(Vec::new()),
+        sent: Mutex::new(Vec::new()),
+    });
+    let dyn_kernel: Arc<dyn Kernel> = kernel.clone();
+    let mut shell = Shell::with_kernel(dyn_kernel);
+    let mut lookups = |method: &str| {
+        let out = block_on(shell.run(&format!("curl -sS -X {method} https://example.com/")));
+        assert_eq!(out.status, 0, "{method}: {}", out.stderr);
+        std::mem::take(&mut *kernel.lookups.lock().unwrap())
+    };
+    let url = "https://example.com/";
+    assert_eq!(
+        lookups("TRACE"),
+        ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+            .map(|method| (url.to_string(), method.to_string()))
+    );
+    assert_eq!(lookups("GET"), [(url.to_string(), "GET".to_string())]);
 }

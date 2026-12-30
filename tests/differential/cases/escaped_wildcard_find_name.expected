@@ -1,0 +1,8 @@
+status: 0
+stderr: empty
+--- stdout
+./a.toml
+./sub/c.toml
+./a.toml
+./b.toml
+./sub/c.toml

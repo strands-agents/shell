@@ -1,0 +1,10 @@
+status: 0
+stderr: empty
+--- stdout
+status 0
+keep1
+keep2
+keep1
+keep2
+keep1
+keep2

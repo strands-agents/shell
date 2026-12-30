@@ -753,9 +753,15 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
     let is_ifs = |ch: char| ifs.contains(ch);
     let is_ifs_ws = |ch: char| ifs_ws.contains(&ch);
     let is_splittable_at = |ci: usize| splittable[char_byte_offsets[ci]];
+    // Text from an unquoted expansion also globs (e.g., $PAT where PAT="*.txt").
+    let is_glob_at = |ci: usize| {
+        matches!(chars[ci], '*' | '?' | '[')
+            && (globbable[char_byte_offsets[ci]] || is_splittable_at(ci))
+    };
 
-    let mut fields: Vec<String> = Vec::new();
+    let mut fields: Vec<(String, bool)> = Vec::new();
     let mut current = String::new();
+    let mut current_glob = false;
     let mut i = 0;
 
     while i < chars.len() && is_splittable_at(i) && is_ifs_ws(chars[i]) {
@@ -764,7 +770,10 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
 
     while i < chars.len() {
         if is_splittable_at(i) && is_ifs(chars[i]) {
-            fields.push(std::mem::take(&mut current));
+            fields.push((
+                std::mem::take(&mut current),
+                std::mem::take(&mut current_glob),
+            ));
             while i < chars.len() && is_splittable_at(i) && is_ifs_ws(chars[i]) {
                 i += 1;
             }
@@ -776,28 +785,20 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
             }
         } else {
             current.push(chars[i]);
+            current_glob |= is_glob_at(i);
             i += 1;
         }
     }
 
     if !current.is_empty() || fields.is_empty() {
-        fields.push(current);
+        fields.push((current, current_glob));
     }
 
-    if fields.len() == 1 && fields[0].is_empty() && !has_nonsplit {
+    if fields.len() == 1 && fields[0].0.is_empty() && !has_nonsplit {
         return vec![];
     }
 
-    // After IFS split, each resulting field inherits globbability.
-    // Fields from splittable expansions also get globbed (e.g., $PAT where PAT="*.txt").
-    let do_glob = has_glob || splittable.iter().any(|&s| s);
     fields
-        .into_iter()
-        .map(|f| {
-            let fg = do_glob && (f.contains('*') || f.contains('?') || f.contains('['));
-            (f, fg)
-        })
-        .collect()
 }
 
 /// Expand glob metacharacters in a field using the Kernel abstraction.
@@ -1485,12 +1486,17 @@ fn resolve_var(proc: &Process, name: &str) -> Option<String> {
         }
         "0" => Some(proc.arg0.clone()),
         "@" | "*" => Some(proc.args.join(" ")),
-        n if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => {
-            let idx = (n.as_bytes()[0] - b'0') as usize;
-            if idx > 0 {
-                proc.args.get(idx - 1).cloned()
-            } else {
-                None
+        n if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            // Like bash, a number too large for i64 falls back to its first digit.
+            let idx = n
+                .parse::<i64>()
+                .unwrap_or(i64::from(n.as_bytes()[0] - b'0'));
+            match idx {
+                0 => Some(proc.arg0.clone()),
+                idx => usize::try_from(idx - 1)
+                    .ok()
+                    .and_then(|i| proc.args.get(i))
+                    .cloned(),
             }
         }
         _ => match split_subscript(name) {
@@ -1842,23 +1848,28 @@ fn substring(proc: &mut Process, s: &str, spec: &str) -> Option<String> {
 }
 
 /// Expand a here-doc body (like double-quoted context: expand $VAR, $(cmd), `cmd`).
-async fn expand_heredoc_body(os: Arc<dyn Kernel>, proc: &mut Process, body: &str) -> String {
+/// A body nested too deeply is an error; any other `$` that starts no expansion stays literal.
+async fn expand_heredoc_body(
+    os: Arc<dyn Kernel>,
+    proc: &mut Process,
+    body: &str,
+) -> Result<String, String> {
     // Parse the body as if it were inside double quotes
     let mut parts: Vec<WordPart> = Vec::new();
     let mut lit = String::new();
     let mut chars = body.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '$' => {
-                if let Ok(Some(part)) = parser::collect_dollar_pub(&mut chars) {
+            '$' => match parser::collect_dollar_pub(&mut chars) {
+                Ok(Some(part)) => {
                     if !lit.is_empty() {
                         parts.push(WordPart::Literal(std::mem::take(&mut lit)));
                     }
                     parts.push(part);
-                } else {
-                    lit.push('$');
                 }
-            }
+                Err(e) if e == "nesting too deep" => return Err(e),
+                _ => lit.push('$'),
+            },
             '`' => {
                 if !lit.is_empty() {
                     parts.push(WordPart::Literal(std::mem::take(&mut lit)));
@@ -1890,7 +1901,7 @@ async fn expand_heredoc_body(os: Arc<dyn Kernel>, proc: &mut Process, body: &str
     if !lit.is_empty() {
         parts.push(WordPart::Literal(lit));
     }
-    expand_word(os, proc, &parts).await
+    Ok(expand_word(os, proc, &parts).await)
 }
 
 /// Apply expanded redirections to a process. Returns Ok(()) or an error message.
@@ -1978,7 +1989,7 @@ async fn apply_redirects(
                 let content = if *quoted {
                     body.clone()
                 } else {
-                    let content = expand_heredoc_body(os.clone(), proc, body).await;
+                    let content = expand_heredoc_body(os.clone(), proc, body).await?;
                     if proc.nounset_error {
                         return Err("here-document: expansion failed".to_string());
                     }
@@ -2011,8 +2022,6 @@ async fn expand_words(os: Arc<dyn Kernel>, proc: &mut Process, words: &[Word]) -
 /// Run a command string in a subshell and capture its stdout.
 async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> String {
     if proc.max_input > 0 && cmd.len() > proc.max_input {
-        proc.captured_stderr
-            .push_str("strands-shell: input too large\n");
         proc.err_msg("strands-shell: input too large");
         proc.last_exit = 1;
         proc.last_subst_status = Some(1);
@@ -2028,8 +2037,6 @@ async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> S
     let mut sub = proc.fork();
     sub.depth += 1;
     if let Some(msg) = sub.check_limits() {
-        proc.captured_stderr.push_str(msg);
-        proc.captured_stderr.push('\n');
         proc.err_msg(msg);
         proc.last_exit = 1;
         proc.last_subst_status = Some(1);
@@ -2039,7 +2046,7 @@ async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> S
     let (output, result) = run_capturing_status(os, &mut sub, &command_line).await;
     sub.transfer_fd(STDIN, proc);
     if !sub.captured_stderr.is_empty() {
-        proc.captured_stderr.push_str(&sub.captured_stderr);
+        proc.write_stderr(&sub.captured_stderr);
     }
     proc.last_subst_status = Some(captured_status(result, sub.last_exit));
     proc.deadline_stop |= sub.deadline_stop;
