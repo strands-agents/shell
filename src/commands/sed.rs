@@ -11,7 +11,7 @@ Options:
   -e SCRIPT  add SCRIPT to the commands to be executed
   -n         suppress automatic printing of pattern space
   -E, -r     use extended regular expressions instead of basic ones
-  -i[SUFFIX] edit files in place (optionally creating backup)";
+  -i[SUFFIX] edit files in place (optionally creating backup); -i '' is the same as -i";
 
 /// A pattern, or `None` for an empty one, which stands for the last pattern the script used.
 type Pattern = Option<Arc<Regex>>;
@@ -66,6 +66,8 @@ struct Script {
     chars: Vec<char>,
     pos: usize,
     extended: bool,
+    /// Whether an `a`, `i` or `c` needs its backslash, as on macOS.
+    macos: bool,
 }
 
 impl Script {
@@ -266,7 +268,7 @@ impl Script {
                 Some('\n') => self.pos += 1,
                 Some(_) => {}
             }
-        } else if matches!(self.peek(), None | Some('\n')) {
+        } else if self.macos || matches!(self.peek(), None | Some('\n')) {
             return Err("sed: expected \\ after 'a', 'c' or 'i'".into());
         }
         let mut text = String::new();
@@ -694,6 +696,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut scripts: Vec<String> = Vec::new();
     let mut suppress = false;
     let mut extended = false;
+    let mut macos = false;
     let mut in_place: Option<Option<String>> = None; // None = not in-place, Some(None) = -i, Some(Some(suffix)) = -i.suffix
     let mut files: Vec<String> = Vec::new();
 
@@ -707,6 +710,10 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('i') | Long("in-place") => {
                 let suffix = parser.optional_value();
                 in_place = Some(suffix.map(|v| v.to_string_lossy().into_owned()));
+                // The macOS spelling `-i ''` gives an empty suffix as its own argument
+                if let Some(mut rest) = parser.try_raw_args() {
+                    macos |= rest.next_if(|arg| arg.is_empty()).is_some();
+                }
             }
             // Each file is edited on its own, and output is not held back, with or without these
             Short('s') | Long("separate") | Short('u') | Long("unbuffered") => {}
@@ -734,6 +741,7 @@ async fn cmd_sed(os: &dyn Kernel, args: &[String]) -> CommandResult {
         chars: combined.chars().collect(),
         pos: 0,
         extended,
+        macos,
     };
     // A first line `#n` is the option `-n`
     suppress |= combined == "#n" || combined.starts_with("#n\n");

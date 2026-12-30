@@ -7690,6 +7690,17 @@ shell_test!(
 );
 
 // ── sed uncovered paths ───────────────────────────────────────────
+expect!(
+    sed_in_place_with_an_empty_suffix_argument,
+    "echo a > /tmp/f; sed -i '' 's|a|b|' /tmp/f; sed -i '' -e 's/b/c/' /tmp/f; cat /tmp/f; ls /tmp",
+    "c\nf"
+);
+expect!(
+    sed_with_an_empty_suffix_and_no_script_changes_no_file,
+    "cd /tmp; echo kept > last; for name in a.txt data/a.json change.md; do \
+     sed -i '' $name last 2>/dev/null; echo $?; done; cat last",
+    "1\n1\n1\nkept"
+);
 expect!(sed_quit, "printf 'a\\nb\\nc\\n' | sed '2q'", "a\nb");
 expect!(sed_n_quit, "printf 'a\\nb\\nc\\n' | sed -n '2p;2q'", "b");
 expect!(
