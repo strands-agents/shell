@@ -906,7 +906,7 @@ async fn glob_expand(
             let (part, last) = (parts[*at], *at + 1 == parts.len());
             if (last && !only_dirs || !entry.is_file)
                 && (part.starts_with('.') || !entry.name.starts_with('.'))
-                && escaped_glob_match(part, &entry.name)
+                && glob_match_with(part.as_bytes(), entry.name.as_bytes(), true, Some(proc))
             {
                 let slash = if last { "" } else { "/" };
                 next = Some((format!("{dir}{}{slash}", entry.name), *at + 1));
@@ -3372,17 +3372,23 @@ fn case_match(pattern: &str, value: &str) -> bool {
 
 /// Glob matching where a backslash makes the next pattern byte literal.
 fn escaped_glob_match(pattern: &str, value: &str) -> bool {
-    glob_match_with(pattern.as_bytes(), value.as_bytes(), true)
+    glob_match_with(pattern.as_bytes(), value.as_bytes(), true, None)
 }
 
 fn glob_match(pat: &[u8], val: &[u8]) -> bool {
-    glob_match_with(pat, val, false)
+    glob_match_with(pat, val, false, None)
 }
 
-fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool) -> bool {
+/// With `proc`, a long match returns false once a limit is reached.
+fn glob_match_with(pat: &[u8], val: &[u8], escapes: bool, proc: Option<&Process>) -> bool {
     let (mut pi, mut vi) = (0, 0);
+    let mut steps = 0_usize;
     let (mut star_p, mut star_v) = (usize::MAX, 0);
     while vi < val.len() {
+        steps += 1;
+        if steps.is_multiple_of(4096) && proc.is_some_and(|p| p.check_limits().is_some()) {
+            return false;
+        }
         if escapes && pi + 1 < pat.len() && pat[pi] == b'\\' {
             if pat[pi + 1] == val[vi] {
                 pi += 2;

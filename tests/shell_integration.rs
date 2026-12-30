@@ -18065,6 +18065,29 @@ fn a_wildcard_stops_at_the_time_limit() {
 }
 
 #[test]
+fn a_wildcard_stops_at_the_time_limit_within_one_long_name() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let path = format!("/tmp/{}", "a".repeat(60_000));
+        shell.write_file(&path, b"").await.unwrap();
+        let pattern = format!("/tmp/*{}b", "a".repeat(30_000));
+        let start = std::time::Instant::now();
+        let out = shell.run(&format!("echo {pattern}; echo later")).await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!((out.status, out.stdout.as_str()), (1, ""));
+        assert_eq!(out.stderr, "strands-shell: execution timeout exceeded\n");
+    }));
+}
+
+#[test]
 fn a_file_pattern_with_a_named_class_stays_as_typed() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
