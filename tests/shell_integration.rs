@@ -5569,9 +5569,17 @@ expect_output!(
     cp_reports_each_failing_source_and_copies_the_rest,
     "mkdir d e; echo hi > f; cp e missing f nope d; echo $?; ls d",
     "1\nf\n",
-    "cp: -r not specified; omitting directory 'e'\n\
+    "strands-shell: cp: -r not specified; omitting directory 'e'\n\
      strands-shell: cp: no such file or directory: /home/lash/missing\n\
      strands-shell: cp: no such file or directory: /home/lash/nope\n",
+    0
+);
+// GNU goes by the order of the folder, so how much it copies is not fixed.
+expect_output!(
+    cp_into_itself_copies_the_rest,
+    "mkdir a m z; touch a/f z/f; cp -r . m; echo $?; ls m m/a m/z",
+    "1\nm:\na\nz\n\nm/a:\nf\n\nm/z:\nf\n",
+    "strands-shell: cp: cannot copy a directory, '.', into itself\n",
     0
 );
 

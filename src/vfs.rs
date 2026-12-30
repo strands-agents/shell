@@ -469,8 +469,30 @@ impl Vfs {
 
         let (to_parent, to_name) = self.resolve_parent(to)?;
 
+        let is_dir =
+            |vfs: &Self, ino| Ok::<_, io::Error>(matches!(vfs.get(ino)?.data, InodeData::Dir(_)));
+        let moves_dir = is_dir(self, child_ino)?;
+        let mut above = to_parent;
+        while above != ROOT_INO {
+            if above == child_ino {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot move a directory into itself",
+                ));
+            }
+            above = self.dir_lookup(above, "..")?;
+        }
+
         // If destination exists, remove it first
         if let Ok(existing) = self.dir_lookup(to_parent, &to_name) {
+            if existing == child_ino {
+                return Ok(());
+            }
+            match (moves_dir, is_dir(self, existing)?) {
+                (true, false) => return Err(io::ErrorKind::NotADirectory.into()),
+                (false, true) => return Err(io::ErrorKind::IsADirectory.into()),
+                _ => {}
+            }
             let ex = self.get(existing)?;
             if let InodeData::Dir(entries) = &ex.data {
                 if entries.len() > 2 {

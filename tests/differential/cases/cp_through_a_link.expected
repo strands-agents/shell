@@ -1,0 +1,5 @@
+status: 0
+stderr: empty
+--- stdout
+cp -r from/. to -> 1
+keep

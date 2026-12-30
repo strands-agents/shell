@@ -1,3 +1,4 @@
+use super::destination::{Destination, report, same_file};
 use crate::prelude::*;
 
 const HELP: &str = "Usage: cp [-r] SOURCE... DEST
@@ -15,19 +16,32 @@ async fn copy_file(os: &dyn Kernel, src: &str, dst: &str) -> std::io::Result<()>
     Ok(())
 }
 
-async fn copy_recursive(os: &dyn Kernel, src: &str, dst: &str) -> std::io::Result<()> {
-    let st = io::stat(os, src).await;
-    if st.is_dir {
-        io::create_dir(os, dst).await?;
-        for entry in io::list_dir(os, src).await? {
-            let s = format!("{}/{}", src, entry.name);
-            let d = format!("{}/{}", dst, entry.name);
-            Box::pin(copy_recursive(os, &s, &d)).await?;
+/// Copy `src` to `dst`, a part of the copy that starts at `top`. When the copy reaches `top` it leaves
+/// that out, and returns true.
+async fn copy_recursive(os: &dyn Kernel, src: &str, dst: &str, top: &str) -> std::io::Result<bool> {
+    if !io::stat(os, src).await.is_dir {
+        // A link in the destination can lead back to the source, which the copy would empty
+        if same_file(os, src, dst).await {
+            let message = format!("'{src}' and '{dst}' are the same file");
+            return Err(std::io::Error::other(message));
         }
-        Ok(())
-    } else {
-        copy_file(os, src, dst).await
+        copy_file(os, src, dst).await?;
+        return Ok(false);
     }
+    if same_file(os, src, top).await {
+        return Ok(true);
+    }
+    if !io::stat(os, dst).await.is_dir {
+        io::create_dir(os, dst).await?;
+    }
+    let mut met_itself = false;
+    // Stops at the first error: `cp` follows links, and links that form a loop have endless paths
+    for entry in io::list_dir(os, src).await? {
+        let s = format!("{}/{}", src, entry.name);
+        let d = format!("{}/{}", dst, entry.name);
+        met_itself |= Box::pin(copy_recursive(os, &s, &d, top)).await?;
+    }
+    Ok(met_itself)
 }
 
 #[command("cp")]
@@ -47,46 +61,27 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
             _ => return Err(arg.unexpected().into()),
         }
     }
-    if paths.len() < 2 {
-        return Err("cp: missing operand".into());
-    }
-    let dest = paths.last().unwrap().clone();
-    let sources = &paths[..paths.len() - 1];
-    let dest_is_dir = io::stat(os, &dest).await.is_dir;
-
-    if sources.len() > 1 && !dest_is_dir {
-        return Err("cp: target is not a directory".into());
-    }
-
-    let mut ew = None;
+    let (mut destination, sources) = Destination::split(os, &paths, false).await?;
+    let mut errors = Vec::new();
     for src in sources {
         let st = io::stat(os, src).await;
         if st.is_dir && !recursive {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
-            wprintln!(ew, "cp: -r not specified; omitting directory '{}'", src)?;
+            let message = format!("-r not specified; omitting directory '{src}'");
+            errors.push(std::io::Error::other(message));
             continue;
         }
-        let target = if dest_is_dir {
-            let name = src.rsplit('/').next().unwrap_or(src);
-            format!("{}/{}", dest, name)
-        } else {
-            dest.clone()
+        let result = match destination.target(os, src, &st).await {
+            Ok(target) => copy_recursive(os, src, &target, &target).await,
+            Err(error) => Err(error),
         };
-        let result = if recursive && st.is_dir {
-            copy_recursive(os, src, &target).await
-        } else {
-            copy_file(os, src, &target).await
-        };
-        if let Err(e) = result {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
+        errors.extend(match result {
+            Ok(false) => None,
+            Ok(true) => {
+                let message = format!("cannot copy a directory, '{src}', into itself");
+                Some(std::io::Error::other(message))
             }
-            let ew = ew.as_mut().expect("stderr was just taken");
-            wprintln!(ew, "strands-shell: cp: {}", e)?;
-        }
+            Err(error) => Some(error),
+        });
     }
-    Ok(i32::from(ew.is_some()))
+    report("cp", &errors).await
 }

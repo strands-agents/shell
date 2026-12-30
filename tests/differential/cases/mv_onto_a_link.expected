@@ -1,0 +1,11 @@
+status: 0
+stderr: empty
+--- stdout
+mv l x -> 1
+mv l m -> 0
+l
+mv x m -> 0
+x
+m
+mv readme.md README.md -> 1
+text
