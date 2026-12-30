@@ -1573,6 +1573,11 @@ impl CommandRequest {
 pub trait Kernel: Send + Sync {
     fn new_process(&self) -> Process;
     async fn open(&self, proc: &mut Process, path: &str, flags: OpenFlags) -> io::Result<Fd>;
+    /// List the entries of a directory, without `.` and `..`.
+    ///
+    /// A wildcard in a command lists every folder from its first wildcard on. Refusing one with
+    /// [`io::ErrorKind::PermissionDenied`] keeps its paths out of the matches. If the word has
+    /// another match or a refused one, the shell counts the folder in its "left out" line on stderr.
     async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>>;
     async fn change_dir(&self, proc: &mut Process, path: &str) -> io::Result<()>;
     /// Stat a file (follows symlinks). Returns default (exists=false) on error.
@@ -1593,6 +1598,8 @@ pub trait Kernel: Send + Sync {
     /// means it is missing.
     ///
     /// `mkdir -p` makes this one lookup for each ancestor and does not create a refused one.
+    /// A wildcard in a command makes it once for each match. `PermissionDenied` leaves the match
+    /// out, and the shell counts it in its "left out" line on stderr.
     /// The default calls [`Kernel::stat`], then [`Kernel::canonicalize`] for a missing path, so
     /// refusing in `canonicalize` still works. A kernel that wraps another must forward this.
     async fn try_stat(&self, proc: &Process, path: &str) -> io::Result<FileStat> {
@@ -1610,10 +1617,14 @@ pub trait Kernel: Send + Sync {
     /// Expand a glob pattern relative to the process cwd. Returns sorted matches. The default
     /// returns none.
     ///
+    /// The shell never calls this, so a check made only here has no effect on wildcards. Make it
+    /// in [`Kernel::list_dir`] and [`Kernel::try_stat`]. Implementing this method gives no
+    /// deprecation warning; only calling it does.
+    ///
     /// An implementation can return an incomplete list once a limit is reached, so call
     /// [`Process::check_limits`] before using the matches.
     #[deprecated(
-        note = "the shell expands wildcards through `list_dir` and `try_stat`, and never calls this"
+        note = "the shell never calls this; it expands wildcards through `list_dir` and `try_stat`, so move any check there"
     )]
     async fn glob(&self, _proc: &Process, _pattern: &str) -> Vec<String> {
         Vec::new()

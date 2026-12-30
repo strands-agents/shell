@@ -18087,6 +18087,76 @@ fn a_wildcard_stops_at_the_time_limit_within_one_long_name() {
     }));
 }
 
+// Differences from bash that `docs/command-compatibility.md` lists.
+expect!(
+    a_backslash_from_a_variable_is_literal_in_a_file_pattern,
+    r"mkdir /tmp/bs; cd /tmp/bs; touch 'a\b' ab; x='a\b*'; printf '%s\n' $x; \
+      touch b1 '\x'; p='[\!a]*'; printf '%s\n' $p",
+    "a\\b\n\\x\na\\b\nab"
+);
+expect!(
+    an_escaped_minus_in_an_index_is_not_an_assignment,
+    r"m[\-1]=5; echo $?",
+    "127"
+);
+
+/// Wildcards in a `direct` bind read the host folder.
+#[test]
+fn wildcards_expand_in_a_direct_bind() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_wildcard_direct");
+        for folder in ["open", "shut"] {
+            std::fs::create_dir(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("k"), b"").unwrap();
+        }
+        for file in [".env", "a.txt", "b.txt", "note"] {
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/w")
+            .build()
+            .unwrap();
+        let out = shell.run("cd /w; echo *; echo */; echo */k").await;
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            (
+                "a.txt b.txt note open shut\nopen/ shut/\nopen/k shut/k\n",
+                ""
+            )
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            symlink("open", dir.join("link")).unwrap();
+            let shut = dir.join("shut");
+            let mode = |mode| std::fs::set_permissions(&shut, PermissionsExt::from_mode(mode));
+            mode(0o000).unwrap();
+            // Root can list the folder all the same.
+            let refused = std::fs::read_dir(&shut).is_err();
+            let out = shell.run("cd /w; echo */; echo */k").await;
+            mode(0o755).unwrap();
+            if refused {
+                assert_eq!(
+                    (out.stdout.as_str(), out.stderr.as_str()),
+                    (
+                        "link/ open/ shut/\nlink/k open/k\n",
+                        "strands-shell: */k: 1 path left out, permission denied (shut/)\n"
+                    )
+                );
+            }
+        }
+
+        let out = shell.run("cd /w; rm -f *.txt; echo *.txt n*").await;
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            ("*.txt note\n", "")
+        );
+        assert!(!dir.join("a.txt").exists() && dir.join(".env").exists());
+    }));
+}
+
 #[test]
 fn a_file_pattern_with_a_named_class_stays_as_typed() {
     let (rt, local) = rt();
