@@ -1,0 +1,34 @@
+status: 0
+stderr: empty
+--- stdout
+-- the other branch
+tmp w/old.tmp
+w/keep.txt
+w/sub/deep.txt
+w/old.tmp
+w/old.tmp
+-- exec plus
+tmp w/old.tmp
+txt w/keep.txt
+-- stops at the first false or true item
+w/old.tmp
+w
+w/keep.txt
+w/old.tmp
+w/sub
+w/sub/deep.txt
+-- not
+other w/keep.txt
+other w/sub/deep.txt
+w/old.tmp
+-- no action
+w/keep.txt
+w/old.tmp
+w/sub/deep.txt
+-- rm
+w/keep.txt
+w/sub/deep.txt
+w
+w/keep.txt
+w/sub
+w/sub/deep.txt
