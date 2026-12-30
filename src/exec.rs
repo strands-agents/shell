@@ -1817,10 +1817,10 @@ async fn expand_heredoc_body(
     // Parse the body as if it were inside double quotes
     let mut parts: Vec<WordPart> = Vec::new();
     let mut lit = String::new();
-    let mut chars = body.chars().peekable();
+    let mut chars = parser::Input::new(body);
     while let Some(ch) = chars.next() {
         match ch {
-            '$' => match parser::collect_dollar_pub(&mut chars) {
+            '$' => match parser::collect_dollar(&mut chars) {
                 Ok(Some(part)) => {
                     if !lit.is_empty() {
                         parts.push(WordPart::Literal(std::mem::take(&mut lit)));

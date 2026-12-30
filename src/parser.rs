@@ -536,10 +536,37 @@ fn tok_name(tok: &Token) -> &str {
     }
 }
 
+/// The characters of a script that are not read yet.
+#[derive(Clone)]
+pub(crate) struct Input<'a> {
+    rest: &'a str,
+    /// First character of `rest`
+    first: Option<char>,
+}
+
+impl<'a> Input<'a> {
+    pub(crate) fn new(rest: &'a str) -> Self {
+        let first = rest.chars().next();
+        Self { rest, first }
+    }
+
+    pub(crate) fn peek(&self) -> Option<&char> {
+        self.first.as_ref()
+    }
+}
+
+impl Iterator for Input<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let read = self.first?;
+        *self = Self::new(&self.rest[read.len_utf8()..]);
+        Some(read)
+    }
+}
+
 /// Collect a $VAR or ${VAR} name from the char stream. Returns the var name.
-fn collect_var(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-) -> Result<Option<WordPart>, String> {
+fn collect_var(chars: &mut Input) -> Result<Option<WordPart>, String> {
     if chars.peek() == Some(&'{') {
         chars.next();
         // ${#var} — length
@@ -681,7 +708,7 @@ fn collect_var(
 }
 
 /// Collect just the variable name part inside ${...}.
-fn collect_var_name(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
+fn collect_var_name(chars: &mut Input) -> String {
     // Special single-char variables
     if let Some(&ch) = chars.peek() {
         if "?$!#-@*".contains(ch) {
@@ -730,16 +757,14 @@ fn is_wildcard(ch: char) -> bool {
 
 /// Collect the word inside ${var op WORD} up to the closing `}`.
 /// Handles nested ${...}, quotes, and escapes.
-fn collect_brace_word(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-) -> Result<Vec<WordPart>, String> {
+fn collect_brace_word(chars: &mut Input) -> Result<Vec<WordPart>, String> {
     collect_brace_word_until(chars, false).map(|(parts, _)| parts)
 }
 
 /// Like [`collect_brace_word`], but with `at_slash` it also stops at (and consumes) an
 /// unquoted `/`, returning whether it did.
 fn collect_brace_word_until(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
+    chars: &mut Input,
     at_slash: bool,
 ) -> Result<(Vec<WordPart>, bool), String> {
     let mut parts = Vec::new();
@@ -831,19 +856,15 @@ fn collect_brace_word_until(
 }
 
 /// Collect the text of a $(...) command substitution. Assumes the opening `(` has been consumed.
-fn collect_dollar_paren(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-) -> Result<String, String> {
-    let text = chars.clone();
+fn collect_dollar_paren(chars: &mut Input) -> Result<String, String> {
+    let text = chars.rest;
     read_tokens(chars, false, true)?;
-    let len = text.clone().count() - chars.clone().count() - 1;
-    Ok(text.take(len).collect())
+    let command = text.len() - chars.rest.len() - 1;
+    Ok(text[..command].to_string())
 }
 
 /// Collect a double-quoted region. Assumes the opening `"` has been consumed.
-fn collect_double_quoted(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-) -> Result<WordPart, String> {
+fn collect_double_quoted(chars: &mut Input) -> Result<WordPart, String> {
     let mut dq_parts: Vec<WordPart> = Vec::new();
     let mut dq_lit = String::new();
     loop {
@@ -893,9 +914,7 @@ fn collect_double_quoted(
 
 /// Collect a $VAR, ${VAR}, ${VAR op WORD}, or $(cmd) from the char stream.
 /// Returns a WordPart or None (bare $).
-fn collect_dollar(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-) -> Result<Option<WordPart>, String> {
+pub(crate) fn collect_dollar(chars: &mut Input) -> Result<Option<WordPart>, String> {
     let _level = NestingGuard::enter()?;
     if chars.peek() == Some(&'(') {
         chars.next();
@@ -935,11 +954,16 @@ fn collect_dollar(
     }
 }
 
-/// Public version of collect_dollar for use by the executor (here-doc expansion).
+/// `collect_dollar` for a caller outside the crate, whose stream can't say what is left.
 pub fn collect_dollar_pub(
     chars: &mut std::iter::Peekable<std::str::Chars>,
 ) -> Result<Option<WordPart>, String> {
-    collect_dollar(chars)
+    let text: String = chars.clone().collect();
+    let mut input = Input::new(&text);
+    let part = collect_dollar(&mut input);
+    let read = &text[..text.len() - input.rest.len()];
+    chars.by_ref().take(read.chars().count()).for_each(drop);
+    part
 }
 
 /// The words that a command, or after `in` a pattern or a list, follows on the same or a later line.
@@ -1063,12 +1087,12 @@ fn pending_heredocs(tokens: &[Token]) -> Vec<(String, bool)> {
 /// [`tokenize`], also returning the here-doc body lines that follow a newline
 /// inside `input`: they are set aside, delimiters included, rather than tokenized.
 fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<String>), String> {
-    read_tokens(&mut input.chars().peekable(), more_input, false)
+    read_tokens(&mut Input::new(input), more_input, false)
 }
 
 /// Read tokens to the end of `chars`, or in a `$(...)` to the `)` that closes it.
 fn read_tokens(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
+    chars: &mut Input,
     more_input: bool,
     in_substitution: bool,
 ) -> Result<(Vec<Token>, Vec<String>), String> {
@@ -1403,9 +1427,7 @@ fn is_assignment_prefix(text: &str) -> bool {
 }
 
 /// Collect the text of an array literal. Assumes the opening `(` has been consumed.
-fn collect_array_literal(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-) -> Result<String, String> {
+fn collect_array_literal(chars: &mut Input) -> Result<String, String> {
     let mut text = String::new();
     let mut depth = 1usize;
     let mut quote: Option<char> = None;
