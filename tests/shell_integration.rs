@@ -4434,6 +4434,7 @@ fn every_command_prints_its_help_and_succeeds() {
             assert_eq!((out.status, out.stderr.as_str()), (0, ""), "{name}");
             assert!(out.stdout.starts_with("Usage: "), "{name}: {}", out.stdout);
             assert!(out.stdout.ends_with('\n'), "{name}: {}", out.stdout);
+            assert!(!out.stdout.ends_with("\n\n"), "{name}: {}", out.stdout);
         }
     }));
 }
