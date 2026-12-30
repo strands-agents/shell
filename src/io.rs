@@ -114,6 +114,17 @@ pub async fn open(os: &dyn Kernel, path: &str, flags: OpenFlags) -> std::io::Res
     result
 }
 
+/// A reader for the file `path`, or for stdin when there is no path.
+pub(crate) async fn open_or_stdin(
+    os: &dyn Kernel,
+    path: Option<&String>,
+) -> std::io::Result<FdReader> {
+    match path {
+        Some(path) => take_reader(open(os, path, OpenFlags::read()).await?),
+        None => stdin(),
+    }
+}
+
 /// Change directory via the kernel on the current process.
 pub async fn change_dir(os: &dyn Kernel, path: &str) -> std::io::Result<()> {
     let mut proc = CURRENT_PROCESS.with(|p| p.replace(Process::empty()));

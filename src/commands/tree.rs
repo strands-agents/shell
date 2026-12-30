@@ -1,3 +1,4 @@
+use super::diff::join;
 use crate::builtins::glob_match;
 use crate::os::FdWriter;
 use crate::prelude::*;
@@ -35,14 +36,6 @@ struct Opts {
 struct Counts {
     dirs: usize,
     files: usize,
-}
-
-fn join(dir: &str, name: &str) -> String {
-    if dir.ends_with('/') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

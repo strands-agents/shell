@@ -29,13 +29,7 @@ async fn cmd_tail(os: &dyn Kernel, args: &[String]) -> CommandResult {
             _ => return Err(arg.unexpected().into()),
         }
     }
-    let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if let Some(path) = &file {
-        let fd = io::open(os, path, OpenFlags::read()).await?;
-        Box::new(io::take_reader(fd)?)
-    } else {
-        Box::new(io::stdin()?)
-    };
-    let mut reader = BufReader::new(reader);
+    let mut reader = BufReader::new(io::open_or_stdin(os, file.as_ref()).await?);
     let mut w = io::stdout()?;
 
     if from_start {

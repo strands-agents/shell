@@ -184,19 +184,13 @@ pub(super) async fn canonicalize(
                         Ok(target) => Lookup {
                             exists: true,
                             is_dir: io::stat(os, &target).await.is_dir,
-                            is_symlink: false,
-                            link_target: None,
+                            ..Lookup::default()
                         },
                         Err(e) if e != CanonError::NotFound && mode != Mode::Missing => {
                             return Err(e);
                         }
                         // A dangling link counts as a missing component.
-                        Err(_) => Lookup {
-                            exists: false,
-                            is_dir: false,
-                            is_symlink: false,
-                            link_target: None,
-                        },
+                        Err(_) => Lookup::default(),
                     };
                 }
                 lookups.insert(candidate.clone(), st.clone());
@@ -264,7 +258,7 @@ fn not_dir_or_missing(missing: usize) -> CanonError {
 }
 
 /// What `canonicalize` needs to know about one path.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Lookup {
     exists: bool,
     is_dir: bool,

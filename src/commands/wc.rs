@@ -8,6 +8,7 @@ Options:
   -w    print word count
   -c    print byte count";
 
+#[derive(Default)]
 struct Counts {
     lines: usize,
     words: usize,
@@ -15,11 +16,7 @@ struct Counts {
 }
 
 async fn count_stream<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Counts> {
-    let mut c = Counts {
-        lines: 0,
-        words: 0,
-        bytes: 0,
-    };
+    let mut c = Counts::default();
     let mut buf = [0u8; 8192];
     let mut in_word = false;
     loop {
@@ -41,6 +38,21 @@ async fn count_stream<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> std::io::Re
         }
     }
     Ok(c)
+}
+
+async fn print_counts(
+    w: &mut crate::os::FdWriter,
+    c: &Counts,
+    show: [bool; 3],
+    width: usize,
+    name: &str,
+) -> std::io::Result<()> {
+    for (value, shown) in [c.lines, c.words, c.bytes].into_iter().zip(show) {
+        if shown {
+            wprint!(w, "{value:>width$}")?;
+        }
+    }
+    wprintln!(w, "{name}")
 }
 
 #[command("wc")]
@@ -67,31 +79,19 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
     }
 
     // GNU wc doesn't pad a single count of a single input.
-    let width = if files.len() <= 1 && [opt_l, opt_w, opt_c].iter().filter(|&&o| o).count() == 1 {
+    let show = [opt_l, opt_w, opt_c];
+    let width = if files.len() <= 1 && show.iter().filter(|&&o| o).count() == 1 {
         1
     } else {
         7
     };
     let mut w = io::stdout()?;
-    let mut total = Counts {
-        lines: 0,
-        words: 0,
-        bytes: 0,
-    };
+    let mut total = Counts::default();
 
     if files.is_empty() {
         let mut r = io::stdin()?;
         let c = count_stream(&mut r).await?;
-        if opt_l {
-            wprint!(w, "{:>width$}", c.lines)?;
-        }
-        if opt_w {
-            wprint!(w, "{:>width$}", c.words)?;
-        }
-        if opt_c {
-            wprint!(w, "{:>width$}", c.bytes)?;
-        }
-        wprintln!(w)?;
+        print_counts(&mut w, &c, show, width, "").await?;
         return Ok(0);
     }
 
@@ -112,28 +112,10 @@ async fn cmd_wc(os: &dyn Kernel, args: &[String]) -> CommandResult {
         total.lines += c.lines;
         total.words += c.words;
         total.bytes += c.bytes;
-        if opt_l {
-            wprint!(w, "{:>width$}", c.lines)?;
-        }
-        if opt_w {
-            wprint!(w, "{:>width$}", c.words)?;
-        }
-        if opt_c {
-            wprint!(w, "{:>width$}", c.bytes)?;
-        }
-        wprintln!(w, " {}", path)?;
+        print_counts(&mut w, &c, show, width, &format!(" {path}")).await?;
     }
     if files.len() > 1 {
-        if opt_l {
-            wprint!(w, "{:>width$}", total.lines)?;
-        }
-        if opt_w {
-            wprint!(w, "{:>width$}", total.words)?;
-        }
-        if opt_c {
-            wprint!(w, "{:>width$}", total.bytes)?;
-        }
-        wprintln!(w, " total")?;
+        print_counts(&mut w, &total, show, width, " total").await?;
     }
     Ok(i32::from(ew.is_some()))
 }

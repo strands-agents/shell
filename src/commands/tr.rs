@@ -54,7 +54,6 @@ fn expand_set(s: &str) -> Vec<char> {
                 'n' => '\n',
                 't' => '\t',
                 'r' => '\r',
-                '\\' => '\\',
                 c => c,
             });
             i += 2;
@@ -134,13 +133,10 @@ async fn cmd_tr(_os: &dyn Kernel, args: &[String]) -> CommandResult {
                 }
                 wprint!(w, "{}", out)?;
                 last_out = Some(out);
-            } else if squeeze {
-                if set1_contains(c) && last_out == Some(c) {
+            } else {
+                if squeeze && set1_contains(c) && last_out == Some(c) {
                     continue;
                 }
-                wprint!(w, "{}", c)?;
-                last_out = Some(c);
-            } else {
                 wprint!(w, "{}", c)?;
                 last_out = Some(c);
             }

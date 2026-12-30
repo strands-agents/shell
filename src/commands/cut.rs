@@ -64,13 +64,7 @@ async fn cmd_cut(os: &dyn Kernel, args: &[String]) -> CommandResult {
     });
     let by_field = !field_spec.is_empty();
 
-    let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if files.is_empty() {
-        Box::new(io::stdin()?)
-    } else {
-        let fd = io::open(os, &files[0], OpenFlags::read()).await?;
-        Box::new(io::take_reader(fd)?)
-    };
-    let mut reader = BufReader::new(reader);
+    let mut reader = BufReader::new(io::open_or_stdin(os, files.first()).await?);
     let mut w = io::stdout()?;
     let mut line = String::new();
     loop {
