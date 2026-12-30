@@ -1,0 +1,13 @@
+status: 0
+stderr: empty
+--- stdout
+foo
+b
+a
+foo	bar
+a
+  foo
+a
+one
+two
+c

@@ -1,0 +1,17 @@
+status: 0
+stderr: empty
+--- stdout
+aXb-c
+aXb-c-d
+aXc
+bar
+X
+X
+X
+aXb
+aXbXc
+aXb
+Y
+b
+b
+xxx

@@ -1,0 +1,24 @@
+status: 0
+stderr: empty
+--- stdout
+refused: s/a/X/k
+refused: s/a/X/0
+refused: s/a/X
+refused: s/[/X/
+refused: s//X/
+refused: 2
+refused: 0p
+refused: 1,d
+refused: 1,2q
+refused: }
+refused: {p
+refused: y/a/b/g
+refused: /a/dg
+refused: {p}d
+refused: s/(a)/\1/
+refused: w
+refused: $a
+refused: s/a/b
+/
+refused: --nope
+a

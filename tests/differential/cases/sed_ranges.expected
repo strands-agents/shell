@@ -1,0 +1,24 @@
+status: 0
+stderr: empty
+--- stdout
+1
+3
+4
+2
+1
+2
+3
+5
+2
+4
+5
+b
+1
+2x
+4
+5
+1
+new
+4
+bar
+foo

@@ -1,0 +1,5 @@
+printf 'b\nx\nb\n' | sed '1,2{/b/d}'
+printf 'a\nb\nc\nd\n' | sed '/a/,/c/{/b/d;s/$/!/}'
+printf 'a1\nm\nb1\nz\n' | sed '/a/,/b/{s/a/b/;s/1/2/}'
+printf '1\n2\n3\n4\n' | sed '1,3{2,3{s/$/x/};s/$/y/}'
+printf 'a\nb\nc\nd\ne\n' | sed '3,${1,/d/s/$/!/}'
