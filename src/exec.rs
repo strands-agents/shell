@@ -800,7 +800,16 @@ fn ifs_split(seg: Segment, ifs: &str) -> Vec<(String, bool)> {
 /// Expand glob metacharacters in a field using the Kernel abstraction.
 /// If matches are found, add them sorted; otherwise add the original field unchanged.
 async fn glob_expand(os: &dyn Kernel, proc: &Process, field: &str, result: &mut Vec<String>) {
-    let matches = os.glob(proc, field).await;
+    let mut matches = os.glob(proc, field).await;
+    if field.ends_with('/') {
+        let mut dirs = Vec::new();
+        for path in matches {
+            if os.stat(proc, &path).await.is_dir {
+                dirs.push(format!("{path}/"));
+            }
+        }
+        matches = dirs;
+    }
     if matches.is_empty() {
         result.push(field.to_string());
     } else {
