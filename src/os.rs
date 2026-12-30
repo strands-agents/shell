@@ -44,7 +44,11 @@ pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
     /// Whether the entry is known to be a regular file, not a link to one. A wildcard such as
-    /// `*/x` skips it, and tries to list any other entry that is not a directory.
+    /// `*/x` skips it, and tries to list every other entry. For one that is not a directory,
+    /// [`Kernel::list_dir`] should fail with an error other than
+    /// [`io::ErrorKind::PermissionDenied`], or the shell can count it in its "left out" line as a
+    /// folder it may not list. The shell's own kernel refuses a link that leads out of a direct
+    /// bind, so such a link is counted there too.
     pub is_file: bool,
 }
 
@@ -1578,6 +1582,7 @@ pub trait Kernel: Send + Sync {
     /// A wildcard in a command lists every folder from its first wildcard on. Refusing one with
     /// [`io::ErrorKind::PermissionDenied`] keeps its paths out of the matches. If the word has
     /// another match or a refused one, the shell counts the folder in its "left out" line on stderr.
+    /// Any other error keeps its paths out too, and the shell prints nothing about it.
     async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>>;
     async fn change_dir(&self, proc: &mut Process, path: &str) -> io::Result<()>;
     /// Stat a file (follows symlinks). Returns default (exists=false) on error.

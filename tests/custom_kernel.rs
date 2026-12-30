@@ -316,10 +316,12 @@ impl Kernel for MemKernel {
 
 /// A `MemKernel` that records each path lookup and listing, answers [`Kernel::try_stat`]
 /// with one lookup, and refuses to list each folder named `private*`. It lists
-/// `/work/vanished` but looks it up as missing.
+/// `/work/vanished` but looks it up as missing. Without `knows_files`, it lists no entry as a
+/// regular file.
 struct CountingKernel {
     inner: Arc<MemKernel>,
     lookups: Mutex<Vec<String>>,
+    knows_files: bool,
 }
 
 impl CountingKernel {
@@ -327,6 +329,7 @@ impl CountingKernel {
         Arc::new(Self {
             inner: MemKernel::new(),
             lookups: Mutex::new(Vec::new()),
+            knows_files: true,
         })
     }
 
@@ -362,7 +365,11 @@ impl Kernel for CountingKernel {
         if abs.contains("/private") {
             return Err(refused(&abs));
         }
-        self.inner.list_dir(proc, path).await
+        let mut entries = self.inner.list_dir(proc, path).await?;
+        for entry in &mut entries {
+            entry.is_file &= self.knows_files;
+        }
+        Ok(entries)
     }
 
     async fn change_dir(&self, proc: &mut Process, path: &str) -> io::Result<()> {
@@ -781,7 +788,10 @@ fn wildcards_expand_on_a_custom_kernel() {
 /// Run `command` over a tree with files the kernel refuses to look up and a folder it refuses
 /// to list. Returns the output, and each lookup and listing the command caused.
 fn run_with_wildcards(command: &str) -> (Output, Vec<String>) {
-    let kernel = CountingKernel::new();
+    run_with_wildcards_on(CountingKernel::new(), command)
+}
+
+fn run_with_wildcards_on(kernel: Arc<CountingKernel>, command: &str) -> (Output, Vec<String>) {
     let dyn_kernel: Arc<dyn Kernel> = kernel.clone();
     {
         let mut tree = kernel.inner.tree.lock().unwrap();
@@ -911,6 +921,23 @@ fn a_listed_match_that_is_missing_keeps_its_name() {
         ("vanished\n", "")
     );
     assert!(lookups.contains(&"/work/vanished".to_string()));
+}
+
+/// A kernel that cannot tell which entries are files is asked to list them, and its answer for a
+/// file does not count as a refusal.
+#[test]
+fn a_wildcard_tries_to_list_entries_that_may_be_folders() {
+    let mut kernel = CountingKernel::new();
+    Arc::get_mut(&mut kernel).unwrap().knows_files = false;
+    let (out, lookups) = run_with_wildcards_on(kernel, "echo */key");
+    assert_eq!(
+        (out.stdout.as_str(), out.stderr.as_str()),
+        (
+            "public/key\n",
+            "strands-shell: */key: 1 path left out, permission denied (private/)\n"
+        )
+    );
+    assert!(lookups.contains(&"list /work/a.txt".to_string()));
 }
 
 #[test]
