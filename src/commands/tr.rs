@@ -67,8 +67,7 @@ fn expand_set(s: &str) -> Vec<char> {
 }
 
 #[command("tr")]
-async fn cmd_tr(os: &dyn Kernel, args: &[String]) -> CommandResult {
-    let _ = os;
+async fn cmd_tr(_os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut parser = lexopt::Parser::from_args(args);
     let mut delete = false;
     let mut squeeze = false;

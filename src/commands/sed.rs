@@ -14,11 +14,10 @@ Options:
 enum Addr {
     Line(usize),
     Last,
-    Regex(String, bool), // (pattern, case_insensitive)
+    Regex(String),
 }
 
 /// A parsed sed command.
-#[derive(Clone)]
 struct Cmd {
     addr1: Option<Addr>,
     addr2: Option<Addr>,
@@ -26,7 +25,6 @@ struct Cmd {
     op: Op,
 }
 
-#[derive(Clone)]
 enum Op {
     Sub {
         pattern: String,
@@ -86,7 +84,7 @@ fn parse_addr(s: &str, pos: &mut usize, extended: bool) -> Option<Addr> {
             *pos += 1;
         } // skip closing /
         let pat = if extended { pat } else { bre_to_ere(&pat) };
-        return Some(Addr::Regex(pat, false));
+        return Some(Addr::Regex(pat));
     }
     None
 }
@@ -303,7 +301,6 @@ fn parse_script(script: &str, extended: bool) -> Result<Vec<Cmd>, String> {
                 let fname = script[start..pos].trim().to_string();
                 Op::WriteFile(fname)
             }
-            '{' => continue, // handled above
             _ => return Err(format!("sed: unknown command: '{op_char}'")),
         };
 
@@ -321,12 +318,9 @@ fn addr_matches(addr: &Addr, lineno: usize, line: &str, is_last: bool) -> bool {
     match addr {
         Addr::Line(n) => lineno == *n,
         Addr::Last => is_last,
-        Addr::Regex(pat, icase) => {
-            let flags = if *icase { "(?i)" } else { "" };
-            regex::Regex::new(&format!("{flags}{pat}"))
-                .map(|re| re.is_match(line))
-                .unwrap_or(false)
-        }
+        Addr::Regex(pat) => regex::Regex::new(pat)
+            .map(|re| re.is_match(line))
+            .unwrap_or(false),
     }
 }
 
@@ -608,7 +602,6 @@ async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
         let is_last = lineno == total;
         let mut current = line.clone();
         let mut deleted = false;
-        let mut printed_extra = false;
         let mut quit = false;
         let mut append_after: Vec<String> = Vec::new();
 
@@ -653,7 +646,6 @@ async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                         if *print {
                             w.write_all(current.as_bytes()).await?;
                             w.write_all(b"\n").await?;
-                            printed_extra = true;
                         }
                     }
                 }
@@ -664,7 +656,6 @@ async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                 Op::Print => {
                     w.write_all(current.as_bytes()).await?;
                     w.write_all(b"\n").await?;
-                    printed_extra = true;
                 }
                 Op::Quit => {
                     quit = true;
@@ -728,9 +719,6 @@ async fn process_stream<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
         }
 
         if quit {
-            if !deleted && suppress && !printed_extra {
-                // q with -n: print current line
-            }
             break;
         }
     }

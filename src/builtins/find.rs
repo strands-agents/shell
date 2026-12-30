@@ -1,7 +1,4 @@
-use std::future::Future;
 use std::pin::Pin;
-
-use tokio::io::AsyncWriteExt;
 
 use crate::commands::CommandResult;
 use crate::os::{Kernel, Process};
@@ -240,9 +237,6 @@ fn parse_unary(args: &[String], pos: &mut usize) -> Result<Expr, String> {
 }
 
 fn parse_primary(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    if *pos >= args.len() {
-        return Ok(Expr::True);
-    }
     let tok = &args[*pos];
     match tok.as_str() {
         "-name" => {

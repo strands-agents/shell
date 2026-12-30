@@ -1,7 +1,5 @@
-use std::future::Future;
 use std::pin::Pin;
 
-use crate::commands::CommandResult;
 use crate::os::{Kernel, Process};
 use crate::prelude::*;
 
@@ -94,7 +92,6 @@ pub fn builtin_read<'a>(
         let mut byte = [0u8; 1];
         let mut found_delim = false;
         loop {
-            use tokio::io::AsyncReadExt;
             match reader.read(&mut byte).await {
                 Ok(0) => break,
                 Ok(_) => {
