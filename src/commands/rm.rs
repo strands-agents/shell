@@ -17,10 +17,7 @@ struct Errors(Option<FdWriter>);
 
 impl Errors {
     async fn report(&mut self, path: &str, e: impl std::fmt::Display) -> std::io::Result<()> {
-        if self.0.is_none() {
-            self.0 = Some(io::stderr()?);
-        }
-        let ew = self.0.as_mut().expect("stderr was just taken");
+        let ew = io::stderr_once(&mut self.0)?;
         wprintln!(ew, "rm: {}: {}", path, e)
     }
 }
@@ -80,11 +77,7 @@ async fn cmd_rm(os: &dyn Kernel, args: &[String]) -> CommandResult {
         match arg {
             Short('f') => force = true,
             Short('r') | Short('R') => recursive = true,
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

@@ -1,7 +1,6 @@
 use super::ls::human_size;
 use crate::os::FdWriter;
 use crate::prelude::*;
-use std::future::Future;
 use std::pin::Pin;
 
 const HELP: &str = "Usage: du [OPTION]... [FILE]...
@@ -86,11 +85,7 @@ async fn cmd_du(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('k') => unit = Unit::Kilo,
             Short('s') | Long("summarize") => summarize = true,
             Long("apparent-size") => {}
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => paths.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

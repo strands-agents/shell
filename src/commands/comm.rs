@@ -16,7 +16,7 @@ Options:
       --nocheck-order       do not check that the input is correctly sorted
       --output-delimiter=STR  separate columns with STR";
 
-type Reader = BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>;
+type Reader = BufReader<crate::os::FdReader>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum CheckOrder {
@@ -98,11 +98,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
                     delimiter.push('\0');
                 }
             }
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -115,12 +111,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
     }
     let mut inputs = Vec::with_capacity(2);
     for path in &files {
-        let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if path == "-" {
-            Box::new(io::stdin()?)
-        } else {
-            let fd = io::open(os, path, OpenFlags::read()).await?;
-            Box::new(io::take_reader(fd)?)
-        };
+        let reader = io::open_or_stdin(os, Some(path).filter(|p| *p != "-")).await?;
         inputs.push(Input::new(BufReader::new(reader)).await?);
     }
 
@@ -175,10 +166,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 && prev > cur
             {
                 input.warned = true;
-                let ew = match &mut stderr {
-                    Some(ew) => ew,
-                    None => stderr.insert(io::stderr()?),
-                };
+                let ew = io::stderr_once(&mut stderr)?;
                 wprintln!(ew, "comm: file {} is not in sorted order", i + 1)?;
                 if check == CheckOrder::Enabled {
                     return Ok(1);
@@ -186,11 +174,7 @@ async fn cmd_comm(os: &dyn Kernel, args: &[String]) -> CommandResult {
             }
         }
     }
-    if inputs.iter().any(|input| input.warned) {
-        let ew = match &mut stderr {
-            Some(ew) => ew,
-            None => stderr.insert(io::stderr()?),
-        };
+    if let Some(ew) = &mut stderr {
         wprintln!(ew, "comm: input is not in sorted order")?;
         return Ok(1);
     }

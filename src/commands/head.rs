@@ -28,11 +28,7 @@ async fn cmd_head(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 all_but_last = negative;
                 bytes = Some(c);
             }
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) if file.is_none() => file = Some(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

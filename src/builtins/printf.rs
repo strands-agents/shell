@@ -1,9 +1,7 @@
-use std::future::Future;
 use std::iter::Peekable;
 use std::pin::Pin;
 use std::str::Chars;
 
-use crate::commands::CommandResult;
 use crate::os::{Kernel, Process};
 use crate::prelude::*;
 

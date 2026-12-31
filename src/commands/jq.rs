@@ -230,11 +230,7 @@ async fn cmd_jq(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 };
                 named_args.push((name, value));
             }
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => {
                 let s = val.string()?;
                 if filter_str.is_none() {

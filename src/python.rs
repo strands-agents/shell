@@ -478,7 +478,7 @@ where
 /// A sandboxed shell environment.
 #[pyclass(unsendable)]
 pub struct Shell {
-    inner: Option<crate::Shell>,
+    inner: crate::Shell,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -489,7 +489,7 @@ impl Shell {
             .build()
             .unwrap();
         Self {
-            inner: Some(shell),
+            inner: shell,
             runtime,
         }
     }
@@ -505,11 +505,7 @@ impl Shell {
 
     /// Run a command and capture output.
     fn run(&mut self, py: Python<'_>, command: &str) -> PyResult<Output> {
-        let shell = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let output = block_on_detached(py, &self.runtime, shell.run(command));
+        let output = block_on_detached(py, &self.runtime, self.inner.run(command));
         Ok(Output {
             status: output.status,
             stdout: output.stdout,
@@ -519,21 +515,13 @@ impl Shell {
 
     /// Set an environment variable.
     fn set_env(&mut self, key: &str, value: &str) -> PyResult<()> {
-        let shell = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        shell.set_env(key, value);
+        self.inner.set_env(key, value);
         Ok(())
     }
 
     /// Get an environment variable.
     fn get_env(&self, key: &str) -> PyResult<Option<String>> {
-        let shell = self
-            .inner
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        Ok(shell.get_env(key).map(|s| s.to_string()))
+        Ok(self.inner.get_env(key).map(|s| s.to_string()))
     }
 
     /// Read-only snapshot of the configuration this shell was built with.
@@ -541,11 +529,7 @@ impl Shell {
     /// Mirrors `Shell::config()` in the core. Never carries secret values —
     /// each credential reports its source (literal vs env-var name) only.
     fn config(&self) -> PyResult<ShellConfig> {
-        let shell = self
-            .inner
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let c = shell.config();
+        let c = self.inner.config();
         Ok(ShellConfig {
             binds: c
                 .binds
@@ -591,11 +575,7 @@ impl Shell {
     ///
     /// Mirrors `Sandbox.read_file` from the Strands SDK.
     fn read_file<'py>(&mut self, py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyBytes>> {
-        let shell = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let bytes = block_on_detached(py, &self.runtime, shell.read_file(path))
+        let bytes = block_on_detached(py, &self.runtime, self.inner.read_file(path))
             .map_err(|e| native_file_error(py, path, &e))?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -605,21 +585,13 @@ impl Shell {
     /// Creates parent directories if missing (matches the `Sandbox.write_file`
     /// contract). Truncates any existing file at the path.
     fn write_file(&mut self, py: Python<'_>, path: &str, content: &[u8]) -> PyResult<()> {
-        let shell = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        block_on_detached(py, &self.runtime, shell.write_file(path, content))
+        block_on_detached(py, &self.runtime, self.inner.write_file(path, content))
             .map_err(|e| native_file_error(py, path, &e))
     }
 
     /// Remove a file from the virtual filesystem.
     fn remove_file(&mut self, py: Python<'_>, path: &str) -> PyResult<()> {
-        let shell = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        block_on_detached(py, &self.runtime, shell.remove_file(path))
+        block_on_detached(py, &self.runtime, self.inner.remove_file(path))
             .map_err(|e| native_file_error(py, path, &e))
     }
 
@@ -628,11 +600,7 @@ impl Shell {
     /// Names are basenames (no leading path), matching the `Sandbox.list_files`
     /// contract.
     fn list_files(&mut self, py: Python<'_>, path: &str) -> PyResult<Vec<FileInfo>> {
-        let shell = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("shell consumed"))?;
-        let infos = block_on_detached(py, &self.runtime, shell.list_files(path))
+        let infos = block_on_detached(py, &self.runtime, self.inner.list_files(path))
             .map_err(|e| native_file_error(py, path, &e))?;
         Ok(infos
             .into_iter()

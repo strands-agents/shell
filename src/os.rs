@@ -43,6 +43,13 @@ impl Drop for Tasks {
 pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
+    /// Whether the entry is known to be a regular file, not a link to one. A wildcard such as
+    /// `*/x` skips it, and tries to list every other entry. For one that is not a directory,
+    /// [`Kernel::list_dir`] should fail with an error other than
+    /// [`io::ErrorKind::PermissionDenied`], or the shell can count it in its "left out" line as a
+    /// folder it may not list. The shell's own kernel refuses a link that leads out of a direct
+    /// bind, so such a link is counted there too.
+    pub is_file: bool,
 }
 
 /// File metadata returned by Kernel::stat().
@@ -1570,6 +1577,14 @@ impl CommandRequest {
 pub trait Kernel: Send + Sync {
     fn new_process(&self) -> Process;
     async fn open(&self, proc: &mut Process, path: &str, flags: OpenFlags) -> io::Result<Fd>;
+    /// List the entries of a directory, without `.` and `..`.
+    ///
+    /// A wildcard in a command lists every folder from its first wildcard on. Refusing one with
+    /// [`io::ErrorKind::PermissionDenied`] keeps its paths out of the matches. If the word has
+    /// another match or a refused one, the shell counts the folder in its "left out" line on stderr.
+    /// Any other error keeps its paths out too, and the shell prints nothing about it. Any name in a
+    /// listing can reach the command as a match, without another question to the kernel unless the
+    /// pattern ends in `/`.
     async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>>;
     async fn change_dir(&self, proc: &mut Process, path: &str) -> io::Result<()>;
     /// Stat a file (follows symlinks). Returns default (exists=false) on error.
@@ -1590,6 +1605,11 @@ pub trait Kernel: Send + Sync {
     /// means it is missing.
     ///
     /// `mkdir -p` makes this one lookup for each ancestor and does not create a refused one.
+    /// A wildcard in a command makes it only when the pattern ends in `/`, once for each match, to
+    /// keep the directories. An error leaves the match out, and the shell counts a refused one
+    /// in its "left out" line on stderr. A kernel that hides a path as missing must also leave it
+    /// out of [`Kernel::list_dir`].
+    ///
     /// The default calls [`Kernel::stat`], then [`Kernel::canonicalize`] for a missing path, so
     /// refusing in `canonicalize` still works. A kernel that wraps another must forward this.
     async fn try_stat(&self, proc: &Process, path: &str) -> io::Result<FileStat> {
@@ -1604,11 +1624,6 @@ pub trait Kernel: Send + Sync {
     }
     /// Check if a path is an executable file.
     async fn is_executable(&self, proc: &Process, path: &str) -> bool;
-    /// Expand a glob pattern relative to the process cwd. Returns sorted matches.
-    ///
-    /// An implementation can return an incomplete list once a limit is reached, so call
-    /// [`Process::check_limits`] before using the matches.
-    async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String>;
     /// Check if a file descriptor refers to a terminal.
     fn isatty(&self, fd: i32) -> bool;
     /// Remove a file.

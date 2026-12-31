@@ -9,11 +9,7 @@ async fn cmd_basename(_os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut values = Vec::new();
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => values.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }

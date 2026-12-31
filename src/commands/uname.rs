@@ -29,11 +29,7 @@ async fn cmd_uname(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut all = false;
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Short('a') | Long("all") => all = true,
             Short('s') | Long("kernel-name") => fields |= SYSNAME,
             Short('n') | Long("nodename") => fields |= NODENAME,
