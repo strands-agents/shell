@@ -4989,10 +4989,17 @@ async fn run_pipeline(
     // Wait for all command tasks.
     let mut stage_exits = vec![0; len];
     for (stage, handle) in handles {
-        if let Ok(exit) = handle.await {
-            stage_exits[stage] =
-                report_finished(os.as_ref(), shell_proc, requests[stage].take(), exit).await;
-        }
+        let exit = match handle.await {
+            Ok(exit) => exit,
+            // What the command had to do is not done, so `command && next` must not go on
+            Err(error) if error.is_panic() => {
+                shell_proc.err_msg("strands-shell: a command stopped on an internal error");
+                1
+            }
+            Err(_) => continue,
+        };
+        stage_exits[stage] =
+            report_finished(os.as_ref(), shell_proc, requests[stage].take(), exit).await;
     }
     if redirects_stdin {
         give_stdin(shell_proc, kept_stdin);
