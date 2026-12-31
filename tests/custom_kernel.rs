@@ -334,7 +334,7 @@ impl Kernel for MemKernel {
             "/closed/home/out" => Ok("/work/sealed/x".into()),
             "/closed/up" => Ok("/../work".into()),
             "/closed/near" => Ok("b.txt".into()),
-            "/work/deep/dir/top" => Ok("/work/a.txt".into()),
+            "/closed/home/top" => Ok("/work".into()),
             _ => Err(io::Error::new(io::ErrorKind::Unsupported, "no symlinks")),
         }
     }
@@ -1105,14 +1105,19 @@ fn a_refused_parent_is_not_a_missing_one() {
             ("/work/veiled/../a.txt", Err(refused)),
             ("twice", Err(refused)),
             ("far/..", Ok("/work/deep")),
-            ("far/top", Ok("/work/a.txt")),
+            ("top", Ok("/work")),
             // the way up from a real path can lead through a symlink
             (".", Ok("/closed/home")),
             ("..", Err(refused)),
             ("../..", Err(refused)),
             ("--relative-to=.. a.txt", Err(refused)),
             ("--relative-to=. a.txt", Ok("a.txt")),
-            ("--relative-to=. /work", Err(refused)),
+            (
+                "--relative-to=. /work",
+                Err("realpath: .: Permission denied"),
+            ),
+            ("--relative-to=far /work/a.txt", Ok("../../a.txt")),
+            ("-m --relative-to=. /work", Ok("../../work")),
             ("--relative-to=/work .", Ok("../closed/home")),
             // what follows a refused parent decides, and `..` needs its real path
             ("/work/sealed", Err(refused)),

@@ -179,10 +179,6 @@ pub(super) async fn canonicalize(
                 return Err(not_dir_or_missing(missing));
             }
             walked.pop();
-            if walked.is_lost() && follow_links {
-                let landed = walked.path();
-                walked.confirm(os, &landed).await;
-            }
             // Every earlier component was checked to be a directory (or, in
             // Missing mode, it does not matter).
             is_dir = true;
@@ -293,7 +289,11 @@ pub(super) async fn canonicalize(
     }
     Ok(Canonical {
         path: walked.path(),
-        unseen: if follow_links { walked.unseen } else { 0 },
+        unseen: if follow_links && mode != Mode::Missing {
+            walked.unseen
+        } else {
+            0
+        },
     })
 }
 
@@ -301,8 +301,8 @@ pub(super) async fn canonicalize(
 #[derive(Default)]
 struct Walked {
     parts: Vec<String>,
-    /// How many of the first ones can be symlinks, because the kernel refused
-    /// to look at one.
+    /// How many of the first ones can be symlinks: up to the last one that the
+    /// kernel refused to look at.
     unseen: usize,
 }
 
@@ -327,15 +327,21 @@ impl Walked {
     }
 
     /// Take the real path that the kernel gives for `path`, if it gives one.
-    /// A folder above it can still have a typed name, and so can its end when
-    /// the kernel refuses to look at that.
+    /// It can still be a typed name up to the last part that the kernel refuses
+    /// to look at.
     async fn confirm(&mut self, os: &dyn Kernel, path: &str) -> bool {
         let Ok(real) = io::canonicalize(os, path).await else {
             return false;
         };
         self.parts = components(&real.to_string_lossy());
-        let is_seen = !lookup(os, &self.path()).await.refused;
-        self.unseen = self.parts.len().saturating_sub(usize::from(is_seen));
+        self.unseen = self.parts.len();
+        while self.unseen > 0
+            && !lookup(os, &format!("/{}", self.parts[..self.unseen].join("/")))
+                .await
+                .refused
+        {
+            self.unseen -= 1;
+        }
         true
     }
 }

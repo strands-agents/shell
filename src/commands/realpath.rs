@@ -73,26 +73,27 @@ async fn cmd_realpath(os: &dyn Kernel, args: &[String]) -> CommandResult {
         }
     };
 
+    let dir = relative_to.or(relative_base).unwrap_or_default();
     let mut w = io::stdout()?;
     let mut errors: Option<FdWriter> = None;
     let mut status = 0;
     for path in &paths {
         let printed = match canonicalize(os, path, mode, follow_links).await {
-            Ok(Canonical { path, .. }) => match &to {
-                Some(to) if base.as_deref().is_none_or(|b| is_below(b, &path)) => {
-                    relative(&path, to)
+            Ok(real) => match &to {
+                Some(to) if base.as_deref().is_none_or(|b| is_below(b, &real.path)) => {
+                    relative(&real.path, to).ok_or((&dir, CanonError::Refused))
                 }
-                _ => Ok(path),
+                _ => Ok(real.path),
             },
-            Err(e) => Err(e),
+            Err(e) => Err((path, e)),
         };
         let out = match printed {
             Ok(out) => out,
-            Err(e) => {
+            Err((name, e)) => {
                 status = 1;
                 if !quiet {
                     let ew = io::stderr_once(&mut errors)?;
-                    wprintln!(ew, "realpath: {}: {}", quote(path), e)?;
+                    wprintln!(ew, "realpath: {}: {}", quote(name), e)?;
                 }
                 continue;
             }
@@ -111,17 +112,17 @@ fn is_below(dir: &str, path: &str) -> bool {
 }
 
 /// `path` relative to the directory `dir`, both absolute and canonical.
-/// Fails when it would climb to a folder of `dir` that can be a symlink.
-fn relative(path: &str, dir: &Canonical) -> Result<String, CanonError> {
+/// `None` when it would climb to a folder of `dir` that can be a symlink.
+fn relative(path: &str, dir: &Canonical) -> Option<String> {
     let path: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
     let steps: Vec<&str> = dir.path.split('/').filter(|c| !c.is_empty()).collect();
     let common = path.iter().zip(&steps).take_while(|(a, b)| a == b).count();
     if common < dir.unseen {
-        return Err(CanonError::Refused);
+        return None;
     }
     let mut parts = vec![".."; steps.len() - common];
     parts.extend(&path[common..]);
-    Ok(if parts.is_empty() {
+    Some(if parts.is_empty() {
         ".".to_string()
     } else {
         parts.join("/")
