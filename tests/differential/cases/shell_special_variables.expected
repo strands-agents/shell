@@ -1,0 +1,11 @@
+status: 1
+stderr: empty
+--- stdout
+uid
+euid
+ppid
+seconds
+assigned
+shlvl=1
+1
+0
