@@ -3985,6 +3985,13 @@ fn substitution_stderr_from_cli() {
     assert!(out.status.success());
 }
 
+expect_streams!(
+    a_substitution_that_does_not_parse_says_why,
+    "x=$(echo a | ); echo \"[$x] $?\"",
+    "[] 1\n",
+    "strands-shell: expected command\n"
+);
+
 expect_output!(
     substitution_stderr_reaches_output,
     "x=$(ls /nonexistent-dir); echo \"rc=$?\"; x=$(nosuchcmd); echo \"rc=$?\"; \

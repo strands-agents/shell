@@ -1,0 +1,32 @@
+status: 0
+stderr: non-empty
+--- stdout
+Fix the parser
+
+1) don't stop here
+2) or "here (
+a) echo not a command
+b) nested )
+it's "$HOME", in double quotes
+
+1) blank line
+a b
+c d
+esac
+1 f(x)
+g(x) ) )
+B) case esac
+in a subshell
+right)
+no patterns
+in
+one two
+f: a()
+g)
+yes
+(((
+14 )
+}(
+in a here-document )
+EOF)
+[]

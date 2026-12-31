@@ -1,0 +1,9 @@
+status: 0
+stderr: empty
+--- stdout
+simple $v
+
+after a blank line
+group $v
+in parts $v
+it's ) $v and more

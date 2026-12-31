@@ -1930,7 +1930,7 @@ fn substring(proc: &mut Process, s: &str, spec: &str) -> Option<String> {
 }
 
 /// Expand a here-doc body (like double-quoted context: expand $VAR, $(cmd), `cmd`).
-/// A body nested too deeply is an error; any other `$` that starts no expansion stays literal.
+/// A `$` that starts no expansion stays literal, and a `$(` that does not end is an error.
 async fn expand_heredoc_body(
     os: Arc<dyn Kernel>,
     proc: &mut Process,
@@ -1939,18 +1939,18 @@ async fn expand_heredoc_body(
     // Parse the body as if it were inside double quotes
     let mut parts: Vec<WordPart> = Vec::new();
     let mut lit = String::new();
-    let mut chars = body.chars().peekable();
+    let mut chars = parser::Input::new(body);
     while let Some(ch) = chars.next() {
         match ch {
-            '$' => match parser::collect_dollar_pub(&mut chars) {
+            '$' => match parser::collect_dollar(&mut chars) {
                 Ok(Some(part)) => {
                     if !lit.is_empty() {
                         parts.push(WordPart::Literal(std::mem::take(&mut lit)));
                     }
                     parts.push(part);
                 }
-                Err(e) if e == "nesting too deep" => return Err(e),
-                _ => lit.push('$'),
+                Ok(None) => lit.push('$'),
+                Err(e) => return Err(e),
             },
             '`' => {
                 if !lit.is_empty() {
@@ -2108,7 +2108,8 @@ async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> S
     }
     let command_line = match parser::parse(cmd) {
         Ok(cl) => cl,
-        Err(_) => {
+        Err(e) => {
+            proc.err_msg(&format!("strands-shell: {e}"));
             proc.last_subst_status = Some(1);
             return String::new();
         }

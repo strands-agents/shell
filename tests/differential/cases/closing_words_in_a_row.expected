@@ -1,0 +1,12 @@
+status: 0
+stderr: empty
+--- stdout
+if
+group
+loop
+case
+function
+subshell
+fi fi
+refused
+refused
