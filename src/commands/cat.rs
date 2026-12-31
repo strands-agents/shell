@@ -86,6 +86,9 @@ async fn cmd_cat(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 let stop = io::with_process(|p| p.check_limits().is_some());
                 (e, stop)
             }
+            Err(Failure::Write(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Err(e.into());
+            }
             Err(Failure::Write(e)) => (e, true),
         };
         let ew = io::stderr_once(&mut ew)?;

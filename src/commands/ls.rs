@@ -322,6 +322,12 @@ async fn cmd_ls(os: &dyn Kernel, args: &[String]) -> CommandResult {
                 wprintln!(w)?;
             }
             if let Err(err) = list_one(os, &mut w, &path, &path, &opts, multi, &now).await {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+                {
+                    return Err(err);
+                }
                 if ew.is_none() {
                     ew = Some(io::stderr()?);
                 }

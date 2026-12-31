@@ -4877,6 +4877,14 @@ async fn run_pipeline(
                     match commands::lookup(&name) {
                         Some(f) => match f(os.as_ref(), &args).await {
                             Ok(code) => code,
+                            // A reader that went away stops the writer quietly, as SIGPIPE does.
+                            Err(e)
+                                if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                    io.kind() == std::io::ErrorKind::BrokenPipe
+                                }) =>
+                            {
+                                1
+                            }
                             Err(e) => {
                                 if let Ok(mut w) = crate::io::stderr() {
                                     let _ = w
