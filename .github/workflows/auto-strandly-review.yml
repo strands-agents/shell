@@ -39,7 +39,7 @@ jobs:
       head-sha: ${{ github.event.pull_request.head.sha || steps.check.outputs.head-sha }}
     steps:
       - id: check
-        uses: strands-agents/devtools/authorization-check@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+        uses: strands-agents/devtools/authorization-check@16896e3c1e072e6595fff94139cdf8c4a46bb74a
         with:
           username: ${{ github.event.comment.user.login || github.event.pull_request.user.login }}
           allowed-roles: 'triage,write,maintain,admin'
@@ -92,6 +92,11 @@ jobs:
       pull-requests: write
     outputs:
       current: ${{ steps.target.outputs.current }}
+      issue_id: ${{ steps.parse.outputs.issue_id }}
+      mode: ${{ steps.parse.outputs.mode }}
+      branch_name: ${{ steps.parse.outputs.branch_name }}
+      head_repo: ${{ steps.parse.outputs.head_repo }}
+      head_sha: ${{ steps.parse.outputs.head_sha }}
     steps:
       - name: Check the requested commit
         id: target
@@ -129,7 +134,8 @@ jobs:
             core.setOutput('suffix', buildReviewPrompt());
       - name: Prepare the review
         if: steps.target.outputs.current == 'true'
-        uses: strands-agents/devtools/strands-command/actions/strands-input-parser@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+        id: parse
+        uses: strands-agents/devtools/strands-command/actions/strands-input-parser@16896e3c1e072e6595fff94139cdf8c4a46bb74a
         with:
           command: review
           issue_id: ${{ inputs.pull_number }}
@@ -152,7 +158,7 @@ jobs:
       - name: Run the read-only Strands reviewer
         env:
           UV_NO_CONFIG: 'true'
-        uses: strands-agents/devtools/strands-command/actions/strands-agent-runner@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+        uses: strands-agents/devtools/strands-command/actions/strands-agent-runner@16896e3c1e072e6595fff94139cdf8c4a46bb74a
         with:
           aws_role_arn: ${{ secrets.AWS_ROLE_ARN }}
           sessions_bucket: ${{ secrets.AGENT_SESSIONS_BUCKET }}
@@ -183,7 +189,13 @@ jobs:
       - name: Publish review results and clean up the running label
         id: finalize
         if: ${{ !cancelled() && steps.target.outputs.result == 'true' }}
-        uses: strands-agents/devtools/strands-command/actions/strands-finalize@49a05764a8d3e55c4bb29694b454e8b0091f35aa
+        uses: strands-agents/devtools/strands-command/actions/strands-finalize@16896e3c1e072e6595fff94139cdf8c4a46bb74a
+        with:
+          issue_id: ${{ needs.prepare-review.outputs.issue_id }}
+          mode: ${{ needs.prepare-review.outputs.mode }}
+          branch_name: ${{ needs.prepare-review.outputs.branch_name }}
+          head_repo: ${{ needs.prepare-review.outputs.head_repo }}
+          head_sha: ${{ needs.prepare-review.outputs.head_sha }}
       - name: Remove the running label if publication did not finish
         if: always() && steps.finalize.outcome != 'success'
         uses: actions/github-script@v9
