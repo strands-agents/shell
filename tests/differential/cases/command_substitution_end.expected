@@ -22,8 +22,10 @@ no patterns
 in
 one two
 f: a()
+g)
 yes
 (((
 14 )
 }(
 in a here-document )
+EOF)

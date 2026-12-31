@@ -58,3 +58,10 @@ esac
 case in in
   in) echo in in ;;
 esac
+if true; then
+  (echo a) | echo or else what
+  echo then this
+fi
+for i in 1; do { echo a; } | echo do done fi; done
+case a in a) (echo a) | cat ;; esac
+(echo a) | cat | if true; then cat; fi

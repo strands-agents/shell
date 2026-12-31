@@ -2108,7 +2108,8 @@ async fn capture_output(os: Arc<dyn Kernel>, proc: &mut Process, cmd: &str) -> S
     }
     let command_line = match parser::parse(cmd) {
         Ok(cl) => cl,
-        Err(_) => {
+        Err(e) => {
+            proc.err_msg(&format!("strands-shell: {e}"));
             proc.last_subst_status = Some(1);
             return String::new();
         }

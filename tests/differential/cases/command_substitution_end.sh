@@ -33,10 +33,14 @@ echo $(case in in in) echo in ;; esac)
 echo $(echo one # it's a comment :)
 echo two)
 echo $(f() { echo "f: $1)"; }; f 'a(')
+echo $(function g { case x in x) echo "g)" ;; esac; }; g)
 echo $([[ ( a == a ) ]] && echo yes)
 echo "$(echo "$(echo "$(echo '(((')")")"
 echo $(echo $((2 * (3 + 4))) `echo ')'`)
 echo "${unset:-$(echo '}(')}"
 cat <<EOF
 $(echo 'in a here-document )')
+EOF
+cat <<EOF
+EOF)
 EOF

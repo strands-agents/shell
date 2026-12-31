@@ -1583,14 +1583,10 @@ fn collect_compound_pipe(
         *i += 1;
         let mut tail_tokens: Vec<&Token> = Vec::new();
         while *i < tokens.len() {
+            let at_command = matches!(tail_tokens.last(), None | Some(Token::Pipe));
             match &tokens[*i] {
-                Token::Semi | Token::And | Token::Or | Token::Amp => break,
-                t if is_reserved(t) => break,
-                t if opens_a_compound(t)
-                    && (tail_tokens.is_empty() || tail_tokens.last() == Some(&&Token::Pipe)) =>
-                {
-                    break;
-                }
+                Token::Semi | Token::DoubleSemi | Token::And | Token::Or | Token::Amp => break,
+                t if at_command && (is_reserved(t) || opens_a_compound(t)) => break,
                 Token::LParen | Token::RParen => break,
                 _ => {
                     tail_tokens.push(&tokens[*i]);
