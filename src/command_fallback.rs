@@ -49,6 +49,11 @@ pub trait CommandFallback: Send + Sync {
     /// functions, registered commands, `sh`, and `lash` still win, and a
     /// served name that `run` declines still fails with status 127. Shell
     /// never asks about a name that contains `/`. The default serves no name.
+    ///
+    /// Shell runs a bash script itself, in its own language, unless the handler
+    /// serves `bash`. A handler that does gets `bash FILE` as `bash`, and an
+    /// executable script with a `#!/bin/bash` line as `/bin/bash`. A path that
+    /// the caller types, such as `/bin/bash FILE`, is not `bash` in either case.
     fn serves(&self, _name: &str) -> bool {
         false
     }
@@ -57,6 +62,11 @@ pub trait CommandFallback: Send + Sync {
 /// Whether the kernel's fallback serves the bare command `name`.
 pub(crate) fn serves(os: &dyn Kernel, name: &str) -> bool {
     !name.contains('/') && os.command_fallback().is_some_and(|f| f.serves(name))
+}
+
+/// Whether `name` runs although no table or `PATH` folder holds it: `bash`, or a served name.
+pub(crate) fn is_listed(os: &dyn Kernel, name: &str) -> bool {
+    name == "bash" || serves(os, name)
 }
 
 /// The command's redirected stdin.

@@ -14,7 +14,7 @@ mod lua_pattern;
 pub(crate) mod printf;
 mod pwd;
 mod read;
-mod set;
+pub(crate) mod set;
 mod shift;
 mod shopt;
 mod test;

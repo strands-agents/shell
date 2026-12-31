@@ -127,7 +127,7 @@ pub(crate) async fn find_all_in_path(
 
 /// What `command -v` finds for a name.
 pub(crate) enum CommandLookup {
-    /// A builtin, a registered command, or a name the command fallback serves.
+    /// A builtin, a registered command, `bash`, or a name the command fallback serves.
     Builtin,
     /// A shell function.
     Function,
@@ -155,7 +155,7 @@ pub(crate) async fn lookup_command(
     if is_special(name)
         || crate::builtins::lookup(name).is_some()
         || crate::commands::lookup(name).is_some()
-        || (!function && command_fallback::serves(os, name))
+        || (!function && command_fallback::is_listed(os, name))
     {
         return Some(CommandLookup::Builtin);
     }
@@ -166,6 +166,27 @@ pub(crate) async fn lookup_command(
         return Some(CommandLookup::Path(path.clone()));
     }
     find_in_path(os, proc, name).await.map(CommandLookup::Path)
+}
+
+/// Whether Shell runs the scripts of the program `name` itself. `bash` stays with a command
+/// fallback that serves it.
+fn is_shell(os: &dyn Kernel, name: &str) -> bool {
+    matches!(name, "sh" | "lash") || (name == "bash" && !command_fallback::serves(os, name))
+}
+
+/// The words that a `#!` line naming a shell Shell runs itself puts before the script: `sh`, `lash`
+/// or `bash`, in `/bin` or `/usr/bin` or through `env`, and the rest of the line as one option.
+fn shell_words(os: &dyn Kernel, line: &str) -> Option<Vec<String>> {
+    let (path, rest) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let (name, option) = match path {
+        "/usr/bin/env" => (rest.trim_start(), ""),
+        _ => {
+            let path = path.strip_prefix("/usr").unwrap_or(path);
+            (path.strip_prefix("/bin/")?, rest.trim_start())
+        }
+    };
+    let words = [name, option].into_iter().filter(|word| !word.is_empty());
+    is_shell(os, name).then(|| words.map(String::from).collect())
 }
 
 /// Resolve an executable path to either a multicall command name or a shebang interpreter + script.
@@ -208,33 +229,72 @@ async fn resolve_executable(
     let mut reader = child.take_reader(fd).ok()?;
     let mut buf = [0u8; 256];
     let n = reader.read(&mut buf).await.ok()?;
-    if n >= 2 && buf[0] == b'#' && buf[1] == b'!' {
-        let line_end = buf[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
+    let line_end = buf[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
+    let mut parts = if n >= 2 && buf[0] == b'#' && buf[1] == b'!' {
         let shebang = std::str::from_utf8(&buf[2..line_end]).ok()?.trim();
-        let mut parts: Vec<String> = shebang.split_whitespace().map(String::from).collect();
-        if parts.is_empty() {
-            return None;
-        }
-        parts.push(found.clone());
-        return Some((found, ExecTarget::Shebang(parts)));
+        shell_words(os, shebang)
+            .unwrap_or_else(|| shebang.split_whitespace().map(String::from).collect())
+    } else if n > 0 && !buf[..line_end].contains(&0) {
+        // As in POSIX, a text file with no `#!` line is a shell script. A program has a NUL byte.
+        vec!["sh".to_string()]
+    } else {
+        return None;
+    };
+    if parts.is_empty() {
+        return None;
     }
-
-    None
+    parts.push(found.clone());
+    Some((found, ExecTarget::Shebang(parts)))
 }
 
-/// Read a script file and execute it via execute_sourced in a child context.
-/// `sh -c command_string [command_name [argument...]]` runs the string instead,
-/// with `$0` defaulting to the invoked name (`proc.arg0`).
-async fn run_script(
-    os: Arc<dyn Kernel>,
-    proc: &mut Process,
-    script_path: &str,
-    args: &[String],
-) -> i32 {
-    if script_path == "-c" {
-        // A single `--` ends the options, as in `sh -c -- 'cmd'`.
-        let args = args.strip_prefix(&["--".to_string()]).unwrap_or(args);
-        let Some((command, rest)) = args.split_first() else {
+/// Run `sh [OPTION]... [FILE [ARG]...]` in a child context.
+///
+/// | Option | Effect |
+/// | --- | --- |
+/// | `-c` | Runs the first word after the options as the script. The next word is `$0`. |
+/// | `-s`, or no FILE | Reads the whole script from stdin before it runs. Input from outside the shell is empty, as for `lua`. |
+/// | `-e`, `-u`, `-x`, `-o NAME`, and each with `+` | As in `set`. |
+/// | `-`, `--` | Ends the options. |
+async fn run_script(os: Arc<dyn Kernel>, proc: &mut Process, args: &[String]) -> i32 {
+    let (mut from_string, mut from_stdin) = (false, false);
+    let mut words = args;
+    while let [option, rest @ ..] = words
+        && option.starts_with(['-', '+'])
+    {
+        words = rest;
+        if option == "-" || option == "--" {
+            break;
+        }
+        let (sign, flags) = option.split_at(1);
+        let known = if sign == "-" { "euxocs" } else { "euxo" };
+        let names = flags.matches('o').count();
+        if !flags.chars().all(|flag| known.contains(flag)) {
+            // An option is not a script path, so `sh --help` is not looked up as a file.
+            proc.err_msg(&format!(
+                "{}: {option}: option not supported; use sh FILE or sh -c CMD",
+                proc.arg0
+            ));
+            return 2;
+        }
+        if names > words.len() {
+            proc.err_msg(&format!(
+                "{}: {option}: option requires an argument",
+                proc.arg0
+            ));
+            return 2;
+        }
+        from_string |= flags.contains('c');
+        from_stdin |= flags.contains('s');
+        let mut set_args = vec![option.replace(['c', 's'], "")];
+        set_args.extend_from_slice(&words[..names]);
+        words = &words[names..];
+        match builtins::set::builtin_set(os.as_ref(), proc, &set_args).await {
+            Ok(0) => {}
+            status => return status.unwrap_or(1),
+        }
+    }
+    if from_string {
+        let Some((command, rest)) = words.split_first() else {
             proc.err_msg(&format!("{}: -c: option requires an argument", proc.arg0));
             return 2;
         };
@@ -244,50 +304,40 @@ async fn run_script(
         };
         return run_sourced(os, proc, command, "-c", arg0, args).await;
     }
-    // A single `--` ends the options, as in `sh -- script`; what follows is a
-    // path even when it starts with `-`.
-    let (script_path, args, after_dashdash) = match (script_path, args.split_first()) {
-        ("--", Some((path, rest))) => (path.as_str(), rest, true),
-        _ => (script_path, args, false),
+    let file = words.split_first().filter(|_| !from_stdin);
+    let (script, args) = match file {
+        Some((path, args)) => (path.clone(), args),
+        // Input fed from outside the shell can stay open, so it reads as empty here.
+        None if proc.has_fd(STDIN) && !proc.reads_outside_input(STDIN) => {
+            (proc.arg0.clone(), words)
+        }
+        None => return 0,
     };
-    if !after_dashdash && script_path.starts_with('-') {
-        // An option is not a script path, so `sh --help` is not looked up as a file.
-        proc.err_msg(&format!(
-            "{}: {script_path}: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside",
-            proc.arg0
-        ));
-        return 2;
+    let content = async {
+        let fd = match file {
+            Some(_) => os.open(proc, &script, OpenFlags::read()).await?,
+            None => STDIN,
+        };
+        let reader = proc.take_reader(fd)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let reader = reader.until(proc.deadline);
+        os::read_to_string_limited(&mut { reader }, proc.max_output).await
+    };
+    match content.await {
+        Ok(content) => {
+            if file.is_some() {
+                proc.set_plain_env("BASH_SOURCE", &script);
+            } else {
+                // The script took all of stdin, so its commands read the end.
+                proc.set_channel_reader(STDIN, os::pipe(1).1);
+            }
+            run_sourced(os, proc, &content, &script, script.clone(), args).await
+        }
+        Err(e) => {
+            proc.err_msg(&format!("strands-shell: {script}: {e}"));
+            126
+        }
     }
-    let fd = match os.open(proc, script_path, OpenFlags::read()).await {
-        Ok(fd) => fd,
-        Err(e) => {
-            proc.err_msg(&format!("strands-shell: {script_path}: {e}"));
-            return 126;
-        }
-    };
-    let mut reader = match proc.take_reader(fd) {
-        Ok(r) => r,
-        Err(e) => {
-            proc.err_msg(&format!("strands-shell: {script_path}: {e}"));
-            return 126;
-        }
-    };
-    let content = match os::read_to_string_limited(&mut reader, proc.max_output).await {
-        Ok(s) => s,
-        Err(e) => {
-            proc.err_msg(&format!("strands-shell: {script_path}: {e}"));
-            return 126;
-        }
-    };
-    run_sourced(
-        os,
-        proc,
-        &content,
-        script_path,
-        script_path.to_string(),
-        args,
-    )
-    .await
 }
 
 /// Run `content` with `$0` and the positional parameters set, restoring them after.
@@ -303,7 +353,8 @@ async fn run_sourced(
     let saved_args = std::mem::replace(&mut proc.args, args.to_vec());
     let saved_arg0 = std::mem::replace(&mut proc.arg0, arg0);
     proc.depth += 1;
-    let (exit, _) = execute_source_file(os, proc, content, Some(origin)).await;
+    let (exit, _) = execute_source_file(os.clone(), proc, content, Some(origin)).await;
+    let exit = run_exit_trap(os, proc, exit).await;
     proc.depth -= 1;
     proc.args = saved_args;
     proc.arg0 = saved_arg0;
@@ -315,7 +366,7 @@ async fn run_sourced(
 pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i32, bool) {
     proc.pending_exit = false;
     proc.refused_array = false;
-    let result = if proc.max_input > 0 && input.len() > proc.max_input {
+    let (mut code, exits) = if proc.max_input > 0 && input.len() > proc.max_input {
         proc.err_msg("strands-shell: input too large");
         (1, false)
     } else if input.contains('\n') {
@@ -323,13 +374,26 @@ pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i
     } else {
         execute_with_reader(os.clone(), proc, input, &mut |_| None).await
     };
-    // Run EXIT trap if one is set (only at top-level depth)
-    if proc.depth == 0
-        && let Some(cmd) = proc.traps.remove("EXIT")
-    {
-        let _ = Box::pin(execute_with_reader(os, proc, &cmd, &mut |_| None)).await;
+    if proc.depth == 0 {
+        code = run_exit_trap(os, proc, code).await;
     }
-    result
+    (code, exits)
+}
+
+/// Run the action that `trap ... EXIT` set, once, and return the status that the shell ends with:
+/// that of an `exit` in the action, or `code`.
+async fn run_exit_trap(os: Arc<dyn Kernel>, proc: &mut Process, code: i32) -> i32 {
+    let Some(action) = proc.traps.remove("EXIT") else {
+        return code;
+    };
+    proc.exit_before_trap = Some(code);
+    proc.last_exit = code;
+    let result = Box::pin(execute_with_reader(os, proc, &action, &mut |_| None)).await;
+    proc.exit_before_trap = None;
+    match result {
+        (status, true) => status,
+        _ => code,
+    }
 }
 
 /// Execute and capture all stdout/stderr output. Returns (exit_code, stdout, stderr).
@@ -3585,6 +3649,8 @@ async fn run_special(
             } else {
                 None
             };
+            let caller = proc.get_env("BASH_SOURCE").map(str::to_string);
+            proc.set_plain_env("BASH_SOURCE", &args[0]);
             proc.depth += 1;
             let (exit, should_exit) = Box::pin(execute_source_file(
                 os.clone(),
@@ -3594,6 +3660,10 @@ async fn run_special(
             ))
             .await;
             proc.depth -= 1;
+            match caller {
+                Some(caller) => proc.set_plain_env("BASH_SOURCE", &caller),
+                None => proc.unset_env("BASH_SOURCE"),
+            };
             if let Some(saved) = saved_args {
                 proc.args = saved;
             }
@@ -3917,7 +3987,7 @@ async fn execute_pipeline_checked(
                         // so index defensively rather than `args[0]`.
                         args.first().and_then(|s| s.parse().ok()).unwrap_or(1)
                     } else {
-                        proc.last_exit
+                        proc.exit_before_trap.unwrap_or(proc.last_exit)
                     };
                     return Err(ControlFlow::Exit(n));
                 }
@@ -4115,12 +4185,11 @@ async fn settle_host_writes(proc: &mut Process, exit: i32) -> i32 {
 }
 
 /// Whether Shell runs `name` itself rather than through the command fallback.
-fn runs_in_shell(proc: &Process, name: &str, skip_function: bool) -> bool {
+fn runs_in_shell(os: &dyn Kernel, proc: &Process, name: &str, skip_function: bool) -> bool {
     builtins::lookup(name).is_some()
         || (!skip_function && proc.get_function(name).is_some())
         || commands::lookup(name).is_some()
-        || name == "lash"
-        || name == "sh"
+        || is_shell(os, name)
 }
 
 /// Status of a command that ran but whose status the kernel could not record.
@@ -4353,9 +4422,10 @@ async fn run_pipeline(
                     expanded_args[i][0] = name;
                 }
                 ExecTarget::Shebang(interp) => {
-                    // Check if the interpreter resolves to a multicall binary
-                    if let Some((_, ExecTarget::Multicall(mcname))) =
-                        resolve_executable(os.as_ref(), shell_proc, &interp[0]).await
+                    // Check if the interpreter's path resolves to a multicall binary
+                    if interp[0].contains('/')
+                        && let Some((_, ExecTarget::Multicall(mcname))) =
+                            resolve_executable(os.as_ref(), shell_proc, &interp[0]).await
                     {
                         // Multicall: rewrite to <command> <script_path> [orig_args...]
                         let script_path = interp.last().unwrap().clone();
@@ -4395,7 +4465,7 @@ async fn run_pipeline(
         {
             (program, args) = (inner, rest);
         }
-        if !runs_in_shell(shell_proc, program, skip_functions[i]) {
+        if !runs_in_shell(os.as_ref(), shell_proc, program, skip_functions[i]) {
             if os.command_fallback().is_some() {
                 let request = CommandRequest::new(program, args, &shell_proc.cwd);
                 if let Err(e) = os.check_fallback(&request).await {
@@ -4728,7 +4798,8 @@ async fn run_pipeline(
             .get_function(&name)
             .filter(|_| !skip_functions[i])
             .cloned();
-        let is_script = name == "lash" || name == "sh";
+        // Runs here only when it was checked as Shell's own: a fallback can start to serve `bash`.
+        let is_script = matches!(name.as_str(), "sh" | "lash" | "bash") && requests[i].is_some();
         // Unless a function has the name, `eval`, `.`, and the like run as a one-command
         // body in the stage's subshell, with the words already expanded.
         let is_function = func_body.is_some();
@@ -4756,6 +4827,7 @@ async fn run_pipeline(
                 state_proc.arg0 = name.clone();
                 // A child shell starts with only the exported variables.
                 state_proc.keep_exported_only();
+                state_proc.traps.clear();
                 // A child shell starts with default options, not the parent's `set` flags,
                 // and a tested context around `sh` doesn't reach the child's own `set -e`.
                 state_proc.opt_errexit = false;
@@ -4771,13 +4843,10 @@ async fn run_pipeline(
                         // Hand the stage's stdin to the script's commands.
                         CURRENT_PROCESS
                             .with(|p| p.borrow_mut().transfer_fd(STDIN, &mut state_proc));
-                        if args.is_empty() {
-                            return 0;
-                        }
                         // Capture both streams, so each reaches this stage's redirected fd.
                         state_proc.capture = true;
                         state_proc.clear_err_tx();
-                        let exit = run_script(os, &mut state_proc, &args[0], &args[1..]).await;
+                        let exit = run_script(os, &mut state_proc, &args).await;
                         CURRENT_PROCESS
                             .with(|p| state_proc.transfer_fd(STDIN, &mut p.borrow_mut()));
                         let output = std::mem::take(&mut state_proc.captured_output);

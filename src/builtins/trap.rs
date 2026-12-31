@@ -14,10 +14,14 @@ pub fn builtin_trap<'a>(
         }
         let action = &args[0];
         for sig in &args[1..] {
+            let event = match sig.as_str() {
+                "0" => "EXIT".to_string(),
+                name => name.to_uppercase(),
+            };
             if action == "-" {
-                proc.traps.remove(sig.as_str());
+                proc.traps.remove(&event);
             } else {
-                proc.traps.insert(sig.to_uppercase(), action.clone());
+                proc.traps.insert(event, action.clone());
             }
         }
         Ok(0)

@@ -9,7 +9,7 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -290,6 +290,36 @@ forwarding_kernel!(DefaultFallbackKernel {
     }
 });
 
+/// A kernel whose fallback serves `bash` only once Shell has asked about a command.
+struct LateBashKernel {
+    inner: Arc<dyn Kernel>,
+    serves_bash: AtomicBool,
+    ran: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl CommandFallback for LateBashKernel {
+    async fn run(&self, ctx: &mut CommandContext) -> io::Result<Option<i32>> {
+        self.ran.lock().unwrap().push(ctx.program().to_string());
+        Ok(Some(0))
+    }
+
+    fn serves(&self, name: &str) -> bool {
+        name == "bash" && self.serves_bash.load(Ordering::Relaxed)
+    }
+}
+
+forwarding_kernel!(LateBashKernel {
+    fn command_fallback(&self) -> Option<&dyn CommandFallback> {
+        Some(self)
+    }
+
+    async fn check_command(&self, _request: &CommandRequest) -> io::Result<()> {
+        self.serves_bash.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+});
+
 type FallbackShell = (Shell, Arc<Mutex<Vec<Event>>>, Arc<Mutex<Vec<String>>>);
 
 fn fallback_shell(has_fallback: bool, denied: &'static [&'static str]) -> FallbackShell {
@@ -443,6 +473,67 @@ fn nested_commands_are_checked() {
                 )),
                 "{script}: {checks:?}"
             );
+        }
+    });
+}
+
+#[test]
+fn each_command_of_a_bash_script_is_checked_however_it_starts() {
+    block_on(async {
+        for (script, start) in [
+            ("bash /tmp/s", "bash"),
+            ("bash < /tmp/s", "bash"),
+            ("/tmp/s", "bash"),
+            ("sed 1d /tmp/s > /tmp/t; chmod +x /tmp/t; /tmp/t", "sh"),
+        ] {
+            let (mut shell, events) = checking_shell();
+            shell
+                .write_file("/tmp/s", b"#!/bin/bash\necho a | cat; rm /tmp/s; echo b\n")
+                .await
+                .unwrap();
+            shell.run("chmod +x /tmp/s").await;
+            events.lock().unwrap().clear();
+            let out = shell.run(script).await;
+            assert_eq!(out.stdout, "a\nb\n", "{script}");
+            assert_eq!(out.stderr, "strands-shell: rm: denied by policy\n");
+            let checked = checked_programs(&events);
+            assert!(
+                checked.ends_with(&strings(&[start, "echo", "cat", "rm", "echo"])),
+                "{script}: {checked:?}"
+            );
+            assert!(shell.read_file("/tmp/s").await.is_ok(), "{script}");
+        }
+    });
+}
+
+#[test]
+fn a_bash_checked_as_shells_own_does_not_go_to_the_fallback() {
+    block_on(async {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut shell = Shell::with_kernel(Arc::new(LateBashKernel {
+            inner: Shell::builder().build().unwrap().kernel().clone(),
+            serves_bash: AtomicBool::new(false),
+            ran: ran.clone(),
+        }));
+        let out = shell.run("bash -c 'echo own'").await;
+        assert_eq!(out.stdout, "own\n", "{}", out.stderr);
+        assert!(ran.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn a_bash_that_the_kernel_refuses_runs_no_script() {
+    block_on(async {
+        let (mut shell, _) = shell_with(&["bash"], false);
+        shell
+            .write_file("/tmp/s", b"#!/usr/bin/env bash\necho no\n")
+            .await
+            .unwrap();
+        for script in ["bash /tmp/s", "bash < /tmp/s", "chmod +x /tmp/s; /tmp/s"] {
+            let out = shell.run(script).await;
+            assert_eq!(out.status, 126, "{script}");
+            assert_eq!(out.stdout, "", "{script}");
+            assert_eq!(out.stderr, "strands-shell: bash: denied by policy\n");
         }
     });
 }

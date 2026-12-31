@@ -711,6 +711,50 @@ fn a_shebang_interpreter_reaches_the_handler_with_its_full_name() {
     });
 }
 
+/// The programs and arguments that reach a handler that serves `served`, for each way to run a
+/// bash script.
+async fn bash_calls(served: &'static [&'static str]) -> Vec<(String, Vec<String>)> {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let mut shell = serving_shell(served, move |ctx| {
+        let call = (ctx.program().to_string(), ctx.args().to_vec());
+        seen.lock().unwrap().push(call);
+        Box::pin(async { Ok(Some(0)) })
+    });
+    for (path, content) in [
+        ("/tmp/a", &b"#!/bin/bash\n:\n"[..]),
+        ("/tmp/b", b"#!/usr/bin/env bash\n:\n"),
+        ("/tmp/c", b"\x7fELF\0\n"),
+    ] {
+        shell.write_file(path, content).await.unwrap();
+    }
+    let run =
+        "chmod +x /tmp/a /tmp/b /tmp/c; bash /tmp/a; /tmp/a; /tmp/b; /bin/bash /tmp/a; /tmp/c";
+    let out = shell.run(run).await;
+    assert_eq!(out.stderr, "");
+    calls.lock().unwrap().clone()
+}
+
+#[test]
+fn a_fallback_keeps_bash_only_when_it_serves_it() {
+    let call = |words: &[&str]| {
+        let mut words = words.iter().map(|word| word.to_string());
+        (words.next().unwrap(), words.collect::<Vec<_>>())
+    };
+    block_on(async {
+        // A path names a program of the kernel's, and a file that is no script is one.
+        let by_path = [call(&["/bin/bash", "/tmp/a"]), call(&["/tmp/c"])];
+        assert_eq!(bash_calls(&[]).await, by_path);
+        let mut served = vec![
+            call(&["bash", "/tmp/a"]),
+            call(&["/bin/bash", "/tmp/a"]),
+            call(&["/usr/bin/env", "bash", "/tmp/b"]),
+        ];
+        served.extend(by_path);
+        assert_eq!(bash_calls(&["bash"]).await, served);
+    });
+}
+
 #[test]
 fn nested_lua_and_a_shared_kernel_reach_the_handler() {
     block_on(async {

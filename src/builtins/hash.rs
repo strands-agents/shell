@@ -56,7 +56,7 @@ pub fn builtin_hash<'a>(
 
         let mut status = 0;
         for name in names {
-            if crate::command_fallback::serves(os, name) {
+            if crate::command_fallback::is_listed(os, name) {
                 continue;
             }
             match find_in_path(os, proc, name).await {
