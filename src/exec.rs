@@ -317,7 +317,7 @@ async fn run_sourced(
 pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i32, bool) {
     proc.pending_exit = false;
     proc.refused_array = false;
-    let result = if proc.max_input > 0 && input.len() > proc.max_input {
+    let mut result = if proc.max_input > 0 && input.len() > proc.max_input {
         proc.err_msg("strands-shell: input too large");
         (1, false)
     } else if input.contains('\n') {
@@ -325,11 +325,17 @@ pub async fn execute(os: Arc<dyn Kernel>, proc: &mut Process, input: &str) -> (i
     } else {
         execute_with_reader(os.clone(), proc, input, &mut |_| None).await
     };
+    // An expansion error that no command has handled fails the run and must not reach the next one.
+    if proc.depth == 0 && std::mem::take(&mut proc.nounset_error) {
+        proc.last_exit = 2;
+        result = (2, true);
+    }
     // Run EXIT trap if one is set (only at top-level depth)
     if proc.depth == 0
         && let Some(cmd) = proc.traps.remove("EXIT")
     {
         let _ = Box::pin(execute_with_reader(os, proc, &cmd, &mut |_| None)).await;
+        proc.nounset_error = false;
     }
     result
 }
@@ -2929,8 +2935,9 @@ async fn execute_if(
         // Condition is a "tested" context — suppress errexit
         let saved = proc.opt_errexit;
         proc.opt_errexit = false;
-        let exit = execute_command_line_inner(os.clone(), proc, cond).await?;
+        let exit = execute_command_line_inner(os.clone(), proc, cond).await;
         proc.opt_errexit = saved;
+        let exit = exit?;
         proc.last_exit = exit;
         if exit == 0 {
             return execute_command_line_inner(os.clone(), proc, body).await;
@@ -3987,8 +3994,10 @@ async fn execute_pipeline_checked(
     // nounset errors and `exit` inside a function are fatal — abort the shell
     let function_exited = std::mem::take(&mut proc.pending_exit);
     stop_at_deadline(proc)?;
-    if proc.nounset_error || function_exited {
-        proc.nounset_error = false;
+    if std::mem::take(&mut proc.nounset_error) {
+        return Err(ControlFlow::Exit(2));
+    }
+    if function_exited {
         return Err(ControlFlow::Exit(exit));
     }
     Ok(exit)

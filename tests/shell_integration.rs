@@ -18120,6 +18120,117 @@ fn expression_nesting_double_bracket_stops_at_the_error() {
     }));
 }
 
+/// Each command, as the last one, gives status 2, and the shell takes the next command.
+fn assert_last_command_fails(commands: &[String], message: &str) {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for cmd in commands {
+            let out = shell.run(cmd).await;
+            assert_eq!(out.stderr, message, "{cmd}");
+            assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{cmd}");
+            let out = shell.run("echo next").await;
+            assert_eq!((out.stdout.as_str(), out.status), ("next\n", 0), "{cmd}");
+        }
+    }));
+}
+
+/// A `case` with `word` as its subject, then as a pattern.
+fn case_commands(word: &str) -> [String; 2] {
+    [
+        format!("case {word} in 6) echo ran ;; esac"),
+        format!("case 5 in {word}) echo ran ;; esac"),
+    ]
+}
+
+#[test]
+fn expression_nesting_over_the_limit_in_a_last_for_fails_the_run() {
+    let deep = format!("$(({}7{}))", "(".repeat(33), ")".repeat(33));
+    let cmd = format!("for i in {deep}; do echo ran; done");
+    assert_last_command_fails(&[cmd], ARITH_TOO_DEEP);
+}
+
+#[test]
+fn expression_nesting_over_the_limit_in_a_last_case_fails_the_run() {
+    let deep = format!("$(({}7{}))", "(".repeat(33), ")".repeat(33));
+    assert_last_command_fails(&case_commands(&deep), ARITH_TOO_DEEP);
+}
+
+#[test]
+fn parameter_error_in_a_last_for_fails_the_run() {
+    let cmd = "for i in ${v:?msg}; do echo ran; done".to_string();
+    assert_last_command_fails(&[cmd], "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_a_last_for_of_a_function_fails_the_run() {
+    let cmd = "f() { for i in ${v:?msg}; do :; done; }; f; echo after".to_string();
+    assert_last_command_fails(&[cmd], "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_a_last_case_fails_the_run() {
+    assert_last_command_fails(&case_commands("${v:?msg}"), "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_a_last_redirected_double_bracket_fails_the_run() {
+    let cmd = "[[ \"${v:?msg}\" ]] > /tmp/out".to_string();
+    assert_last_command_fails(&[cmd], "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_the_redirect_of_a_last_subshell_fails_the_run() {
+    let cmd = "(true) > \"/tmp/o${v:?msg}\"".to_string();
+    assert_last_command_fails(&[cmd], "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_an_exit_trap_does_not_reach_the_next_run() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("trap 'for i in ${v:?msg}; do :; done' EXIT")
+            .await;
+        assert_eq!(
+            (out.stderr.as_str(), out.status),
+            ("strands-shell: msg\n", 0)
+        );
+        let out = shell.run("echo next").await;
+        assert_eq!((out.stdout.as_str(), out.status), ("next\n", 0));
+    }));
+}
+
+#[test]
+fn parameter_error_in_a_last_for_sets_the_status_for_the_exit_trap() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("trap 'echo $?' EXIT; for i in ${v:?msg}; do :; done")
+            .await;
+        assert_eq!((out.stdout.as_str(), out.status), ("2\n", 2));
+    }));
+}
+
+#[test]
+fn parameter_error_in_an_if_condition_keeps_errexit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("set -e; if [[ \"${v:?msg}\" ]]; then :; fi")
+            .await;
+        assert_eq!(
+            (out.stderr.as_str(), out.status),
+            ("strands-shell: msg\n", 2)
+        );
+        let out = shell.run("false; echo after").await;
+        assert_eq!((out.stdout.as_str(), out.status), ("", 1));
+    }));
+}
+
 #[test]
 fn expression_nesting_here_document_on_a_function_shows_the_reason() {
     let (rt, local) = rt();
