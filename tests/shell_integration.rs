@@ -10999,16 +10999,14 @@ expect_status!(nounset_pipeline, "set -u; echo $UNDEFINED_VAR_XYZ", 2);
 // ── exec.rs coverage: background job limit ─────────────────────────
 
 #[test]
-fn bg_job_limit() {
+fn set_e_stops_at_a_background_job_over_the_limit() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
         let mut shell = Shell::builder().max_bg_jobs(1).build().unwrap();
-        let out = shell.run("sleep 60 & sleep 60 &").await;
-        assert!(
-            out.stderr.contains("too many background jobs"),
-            "stderr: {}",
-            out.stderr
-        );
+        let out = shell
+            .run("set -e; for i in 1 2; do sleep 60 & done; echo next")
+            .await;
+        assert_eq!((out.status, out.stdout.as_str()), (1, ""));
     }));
 }
 

@@ -2392,7 +2392,10 @@ async fn run_capturing_status(
                     let mut s = String::new();
                     let mut exit = 0;
                     for val in &expanded {
-                        proc.set_env(var, val);
+                        if !proc.set_env(var, val) {
+                            exit = 1;
+                            break;
+                        }
                         let (out, result) =
                             Box::pin(run_capturing_status(os.clone(), proc, body)).await;
                         s.push_str(&out);
@@ -2639,8 +2642,8 @@ async fn execute_command_line_inner(
             if matches!(connector, Some(Connector::Background)) {
                 if proc.max_bg_jobs > 0 && proc.bg_jobs.len() >= proc.max_bg_jobs {
                     proc.err_msg("strands-shell: too many background jobs");
-                    last_exit = 1;
                     proc.last_exit = 1;
+                    last_exit = failed(proc, 1)?;
                     continue;
                 }
                 let os2 = os.clone();
@@ -2691,13 +2694,47 @@ async fn execute_command_line_inner(
                 return Err(ControlFlow::Exit(1));
             }
 
-            // errexit: if set -e is active and command failed and not in tested context
-            if proc.opt_errexit && proc.errexit_ignored == 0 && last_exit != 0 && !tested {
-                return Err(ControlFlow::Exit(last_exit));
+            if last_exit != 0 && !tested && !judges_its_failures(item) {
+                failed(proc, last_exit)?;
             }
         }
     }
     Ok(last_exit)
+}
+
+fn is_input(redirect: &Redirect) -> bool {
+    matches!(
+        redirect,
+        Redirect::Read(..)
+            | Redirect::ReadWrite(..)
+            | Redirect::DupRead(..)
+            | Redirect::HereDoc(..)
+    )
+}
+
+/// End the script where `set -e` applies, or pass the status on.
+fn failed(proc: &Process, exit: i32) -> Result<i32, ControlFlow> {
+    if proc.opt_errexit && proc.errexit_ignored == 0 {
+        return Err(ControlFlow::Exit(exit));
+    }
+    Ok(exit)
+}
+
+/// Whether `set -e` ends the script inside this command, so that a failure it reports was ignored.
+/// With its output redirected, a command runs as in `$(...)`, where `set -e` ends nothing.
+fn judges_its_failures(item: &parser::Item) -> bool {
+    match item {
+        Item::Group(_)
+        | Item::If { .. }
+        | Item::While { .. }
+        | Item::Until { .. }
+        | Item::For { .. }
+        | Item::Case { .. } => true,
+        Item::CompoundRedirect { item, redirects } => {
+            redirects.iter().all(is_input) && judges_its_failures(item)
+        }
+        _ => false,
+    }
 }
 
 async fn execute_item(
@@ -2854,12 +2891,10 @@ async fn execute_item(
             let mut stdin_expanded = Vec::new();
             let mut stdout_expanded = Vec::new();
             for (redir, target) in &expanded {
-                match redir {
-                    Redirect::Read(..)
-                    | Redirect::ReadWrite(..)
-                    | Redirect::DupRead(..)
-                    | Redirect::HereDoc(..) => stdin_expanded.push((redir.clone(), target.clone())),
-                    _ => stdout_expanded.push((redir.clone(), target.clone())),
+                if is_input(redir) {
+                    stdin_expanded.push((redir.clone(), target.clone()));
+                } else {
+                    stdout_expanded.push((redir.clone(), target.clone()));
                 }
             }
             // Apply stdin redirects to proc
@@ -2870,7 +2905,7 @@ async fn execute_item(
                     drop(aside);
                     let msg = format!("strands-shell: {msg}\n");
                     Box::pin(write_caller(proc, STDERR, msg)).await;
-                    return Ok(1);
+                    return failed(proc, 1);
                 }
             }
             // For stdout/stderr redirects, capture output and write to target
@@ -3061,7 +3096,9 @@ async fn execute_for(
     let expanded = expand_words(os.clone(), proc, words).await;
     let mut last_exit = 0;
     for val in &expanded {
-        proc.set_env(var, val);
+        if !proc.set_env(var, val) {
+            return failed(proc, 1);
+        }
         match execute_command_line_inner(os.clone(), proc, body).await {
             Ok(exit) => last_exit = exit,
             Err(control) => {
