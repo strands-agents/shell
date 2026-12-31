@@ -84,10 +84,6 @@ impl Kernel for HostKernel {
         self.inner.is_executable(proc, path).await
     }
 
-    async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
-        self.inner.glob(proc, pattern).await
-    }
-
     fn isatty(&self, fd: i32) -> bool {
         self.inner.isatty(fd)
     }

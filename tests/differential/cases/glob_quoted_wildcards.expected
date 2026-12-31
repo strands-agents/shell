@@ -1,0 +1,18 @@
+status: 0
+stderr: empty
+--- stdout
+report? report?x
+other
+reportA
+[id]:
+
+i:
+b
+* *x
+* *x
+*
+a?
+a1 a? b1
+[ab]z
+a1 b1
+a1 b1
