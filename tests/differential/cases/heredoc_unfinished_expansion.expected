@@ -1,0 +1,5 @@
+status: 1
+stderr: non-empty
+--- stdout
+not lost: 1
+a $ sign, .00 and 

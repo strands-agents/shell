@@ -15,6 +15,12 @@ y=$(cat <<-EOF
 	b) $(echo nested ')')
 	EOF)
 echo "$y"
+echo "$(cat <<-"f("
+	it's "$HOME", in double quotes
+
+	1) blank line
+	f()"
+echo $(case a in a) echo esac ;; b) :;; esac)
 printf 'f(x)\ng(x)\n' > f
 echo "$(grep -Fc 'f(' f) $(grep -F ')' f) $(echo \)) $(echo ")")"
 echo $(case b in a) echo A ;; (b) echo "B)" ;; esac; echo case esac)

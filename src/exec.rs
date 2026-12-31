@@ -1808,7 +1808,7 @@ fn substring(proc: &mut Process, s: &str, spec: &str) -> Option<String> {
 }
 
 /// Expand a here-doc body (like double-quoted context: expand $VAR, $(cmd), `cmd`).
-/// A body nested too deeply is an error; any other `$` that starts no expansion stays literal.
+/// A `$` that starts no expansion stays literal, and one whose expansion does not end is an error.
 async fn expand_heredoc_body(
     os: Arc<dyn Kernel>,
     proc: &mut Process,
@@ -1827,8 +1827,8 @@ async fn expand_heredoc_body(
                     }
                     parts.push(part);
                 }
-                Err(e) if e == "nesting too deep" => return Err(e),
-                _ => lit.push('$'),
+                Ok(None) => lit.push('$'),
+                Err(e) => return Err(e),
             },
             '`' => {
                 if !lit.is_empty() {

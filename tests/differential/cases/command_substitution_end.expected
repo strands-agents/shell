@@ -7,6 +7,10 @@ Fix the parser
 2) or "here (
 a) echo not a command
 b) nested )
+it's "$HOME", in double quotes
+
+1) blank line
+esac
 1 f(x)
 g(x) ) )
 B) case esac

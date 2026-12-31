@@ -196,6 +196,18 @@ pub fn word_to_str(word: &Word) -> Option<String> {
     Some(s)
 }
 
+/// The line that ends a here-document. Empty where the word holds an expansion.
+fn heredoc_delimiter(word: &Word) -> String {
+    word.iter()
+        .map(|part| match part {
+            WordPart::Literal(t) | WordPart::SingleQuoted(t) => Some(t.clone()),
+            WordPart::DoubleQuoted(parts) => word_to_str(parts),
+            _ => None,
+        })
+        .collect::<Option<String>>()
+        .unwrap_or_default()
+}
+
 /// Parse a full input line into a command line.
 pub fn parse(input: &str) -> Result<CommandLine, String> {
     parse_with_aliases(input, &mut |_| None, &std::collections::HashMap::new())
@@ -1076,7 +1088,7 @@ fn pending_heredocs(tokens: &[Token]) -> Vec<(String, bool)> {
         .windows(2)
         .filter_map(|pair| match &pair[0] {
             Token::HereDoc | Token::HereDocStrip if is_word_token(&pair[1]) => Some((
-                word_to_str(&tok_to_word(&pair[1])).unwrap_or_default(),
+                heredoc_delimiter(&tok_to_word(&pair[1])),
                 pair[0] == Token::HereDocStrip,
             )),
             _ => None,
@@ -1138,12 +1150,8 @@ fn read_tokens(
                         let after_delim = check.strip_prefix(delim.as_str());
                         if in_substitution && after_delim.is_some_and(|s| s.starts_with(')')) {
                             closed = true;
-                            let tabs = line.len() - check.len();
-                            *chars = before_line;
-                            chars
-                                .by_ref()
-                                .take(tabs + delim.chars().count())
-                                .for_each(drop);
+                            let end = line.len() - check.len() + delim.len();
+                            *chars = Input::new(&before_line.rest[end..]);
                         }
                         body_lines.push(line);
                         if closed {
@@ -1547,19 +1555,13 @@ fn collect_compound_pipe(
                 });
                 Redirect::DupWrite(2, vec![WordPart::Literal("1".into())])
             }
-            Token::HereDoc => {
-                let delim = word_to_str(&word).unwrap_or_default();
+            Token::HereDoc | Token::HereDocStrip => {
+                let delim = heredoc_delimiter(&word);
+                let strip = tok == Token::HereDocStrip;
                 let quoted = word
                     .iter()
                     .any(|p| matches!(p, WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_)));
-                Redirect::HereDoc(fd_prefix.unwrap_or(0), delim, String::new(), false, quoted)
-            }
-            Token::HereDocStrip => {
-                let delim = word_to_str(&word).unwrap_or_default();
-                let quoted = word
-                    .iter()
-                    .any(|p| matches!(p, WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_)));
-                Redirect::HereDoc(fd_prefix.unwrap_or(0), delim, String::new(), true, quoted)
+                Redirect::HereDoc(fd_prefix.unwrap_or(0), delim, String::new(), strip, quoted)
             }
             _ => break,
         };
@@ -2596,6 +2598,14 @@ mod tests {
     #[test]
     fn empty_input() {
         assert!(p("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn collect_dollar_pub_leaves_the_rest() {
+        let mut chars = "(echo é)é)".chars().peekable();
+        let part = collect_dollar_pub(&mut chars).unwrap();
+        assert_eq!(part, Some(WordPart::DollarParen("echo é".into())));
+        assert_eq!(chars.collect::<String>(), "é)");
     }
 
     #[test]
