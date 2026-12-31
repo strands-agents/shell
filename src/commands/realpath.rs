@@ -1,4 +1,4 @@
-use super::readlink::{CanonError, Mode, canonicalize};
+use super::readlink::{CanonError, Canonical, Mode, canonicalize};
 use crate::os::FdWriter;
 use crate::prelude::*;
 
@@ -49,7 +49,7 @@ async fn cmd_realpath(os: &dyn Kernel, args: &[String]) -> CommandResult {
         let resolved = canonicalize(os, dir, mode, follow_links)
             .await
             .map_err(|e| format!("{}: {}", quote(dir), e))?;
-        if mode == Mode::Existing && !io::stat(os, &resolved).await.is_dir {
+        if mode == Mode::Existing && !io::stat(os, &resolved.path).await.is_dir {
             return Err(format!("{}: {}", quote(dir), CanonError::NotDir));
         }
         Ok::<_, String>(resolved)
@@ -59,39 +59,44 @@ async fn cmd_realpath(os: &dyn Kernel, args: &[String]) -> CommandResult {
         (Some(to), None) => (Some(resolve_dir(to).await?), None),
         (None, Some(base)) => {
             let base = resolve_dir(base).await?;
-            (Some(base.clone()), Some(base))
+            let path = base.path.clone();
+            (Some(base), Some(path))
         }
         (Some(to), Some(base)) => {
             let to = resolve_dir(to).await?;
             let base = resolve_dir(base).await?;
-            if is_below(&base, &to) {
-                (Some(to), Some(base))
+            if is_below(&base.path, &to.path) {
+                (Some(to), Some(base.path))
             } else {
                 (None, None)
             }
         }
     };
 
+    let dir = relative_to.or(relative_base).unwrap_or_default();
     let mut w = io::stdout()?;
     let mut errors: Option<FdWriter> = None;
     let mut status = 0;
     for path in &paths {
-        let resolved = match canonicalize(os, path, mode, follow_links).await {
-            Ok(resolved) => resolved,
-            Err(e) => {
+        let printed = match canonicalize(os, path, mode, follow_links).await {
+            Ok(real) => match &to {
+                Some(to) if base.as_deref().is_none_or(|b| is_below(b, &real.path)) => {
+                    relative(&real.path, to).ok_or((&dir, CanonError::Refused))
+                }
+                _ => Ok(real.path),
+            },
+            Err(e) => Err((path, e)),
+        };
+        let out = match printed {
+            Ok(out) => out,
+            Err((name, e)) => {
                 status = 1;
                 if !quiet {
                     let ew = io::stderr_once(&mut errors)?;
-                    wprintln!(ew, "realpath: {}: {}", quote(path), e)?;
+                    wprintln!(ew, "realpath: {}: {}", quote(name), e)?;
                 }
                 continue;
             }
-        };
-        let out = match &to {
-            Some(to) if base.as_deref().is_none_or(|b| is_below(b, &resolved)) => {
-                relative(&resolved, to)
-            }
-            _ => resolved,
         };
         wprint!(w, "{}{}", out, end)?;
     }
@@ -107,17 +112,21 @@ fn is_below(dir: &str, path: &str) -> bool {
 }
 
 /// `path` relative to the directory `dir`, both absolute and canonical.
-fn relative(path: &str, dir: &str) -> String {
+/// `None` when it would climb to a folder of `dir` that can be a symlink.
+fn relative(path: &str, dir: &Canonical) -> Option<String> {
     let path: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
-    let dir: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
-    let common = path.iter().zip(&dir).take_while(|(a, b)| a == b).count();
-    let mut parts = vec![".."; dir.len() - common];
+    let steps: Vec<&str> = dir.path.split('/').filter(|c| !c.is_empty()).collect();
+    let common = path.iter().zip(&steps).take_while(|(a, b)| a == b).count();
+    if common < dir.unseen {
+        return None;
+    }
+    let mut parts = vec![".."; steps.len() - common];
     parts.extend(&path[common..]);
-    if parts.is_empty() {
+    Some(if parts.is_empty() {
         ".".to_string()
     } else {
         parts.join("/")
-    }
+    })
 }
 
 /// Quote a file name for an error message the way GNU does for an empty one.
