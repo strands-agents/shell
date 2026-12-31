@@ -2320,14 +2320,16 @@ async fn run_capturing_status(
                     branches,
                     else_body,
                 } => {
+                    let mut printed = String::new();
                     let mut result = (String::new(), Ok(0));
                     let mut matched = false;
                     for (cond, body) in branches {
                         let saved = proc.opt_errexit;
                         proc.opt_errexit = false;
-                        let cond =
-                            Box::pin(execute_command_line_inner(os.clone(), proc, cond)).await;
+                        let (out, cond) =
+                            Box::pin(run_capturing_status(os.clone(), proc, cond)).await;
                         proc.opt_errexit = saved;
+                        printed.push_str(&out);
                         match cond {
                             Ok(0) => {
                                 result =
@@ -2342,12 +2344,13 @@ async fn run_capturing_status(
                     if !matched && let Some(body) = else_body {
                         result = Box::pin(run_capturing_status(os.clone(), proc, body)).await;
                     }
-                    let (s, result) = result;
+                    let (out, result) = result;
+                    printed.push_str(&out);
                     match result {
-                        Ok(exit) => (exit, s),
+                        Ok(exit) => (exit, printed),
                         Err(control) => {
                             flow = Some(control);
-                            (proc.last_exit, s)
+                            (proc.last_exit, printed)
                         }
                     }
                 }
@@ -2358,9 +2361,10 @@ async fn run_capturing_status(
                     loop {
                         let saved = proc.opt_errexit;
                         proc.opt_errexit = false;
-                        let cond =
-                            Box::pin(execute_command_line_inner(os.clone(), proc, condition)).await;
+                        let (out, cond) =
+                            Box::pin(run_capturing_status(os.clone(), proc, condition)).await;
                         proc.opt_errexit = saved;
+                        s.push_str(&out);
                         let result = match cond {
                             Ok(cond_exit) => {
                                 if (is_until && cond_exit == 0) || (!is_until && cond_exit != 0) {
