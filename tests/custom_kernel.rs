@@ -42,15 +42,13 @@ struct MemKernel {
 impl MemKernel {
     fn new() -> Arc<Self> {
         let mut tree = Tree::default();
-        for dir in ["/", "/work", "/ro", "/closed", "/closed/home"] {
+        for dir in ["/", "/work", "/ro"] {
             tree.dirs.insert(dir.to_string());
         }
         tree.files
             .insert("/work/notes.txt".into(), b"alpha\nbeta\n".to_vec());
         tree.files
             .insert("/ro/fixed.txt".into(), b"fixed\n".to_vec());
-        tree.files.insert("/closed/home/a.txt".into(), Vec::new());
-        tree.files.insert("/closed/b.txt".into(), Vec::new());
         Arc::new(Self {
             tree: Arc::new(Mutex::new(tree)),
         })
@@ -1047,6 +1045,15 @@ fn a_wildcard_asks_only_for_each_folder() {
 #[test]
 fn a_refused_parent_is_not_a_missing_one() {
     let kernel = MemKernel::new();
+    {
+        let mut tree = kernel.tree.lock().unwrap();
+        for dir in ["/closed", "/closed/home"] {
+            tree.dirs.insert(dir.into());
+        }
+        for file in ["/closed/home/a.txt", "/closed/b.txt"] {
+            tree.files.insert(file.into(), Vec::new());
+        }
+    }
     let mut shell = shell_over(&kernel);
     let refused = "Permission denied";
     let missing = "No such file or directory";
