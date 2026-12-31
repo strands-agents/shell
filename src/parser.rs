@@ -1144,13 +1144,14 @@ fn read_tokens(
                 // A here-doc body starts on the line after the newline that ends its redirect.
                 for (delim, strip) in pending_heredocs(&tokens[line_start..]) {
                     let mut closed = false;
-                    while chars.peek().is_some() {
-                        let before_line = chars.clone();
-                        let line: String = chars.by_ref().take_while(|&c| c != '\n').collect();
+                    while !chars.rest.is_empty() {
+                        let text = chars.rest;
+                        let (line, after_line) = text.split_once('\n').unwrap_or((text, ""));
+                        *chars = Input::new(after_line);
                         let check = if strip {
                             line.trim_start_matches('\t')
                         } else {
-                            &line
+                            line
                         };
                         closed = check.trim_end_matches('\r') == delim;
                         // As bash does, take the `EOF)` that ends `$(cat <<EOF ...`
@@ -1158,9 +1159,9 @@ fn read_tokens(
                         if in_substitution && after_delim.is_some_and(|s| s.starts_with(')')) {
                             closed = true;
                             let end = line.len() - check.len() + delim.len();
-                            *chars = Input::new(&before_line.rest[end..]);
+                            *chars = Input::new(&text[end..]);
                         }
-                        body_lines.push(line);
+                        body_lines.push(line.to_string());
                         if closed {
                             break;
                         }
