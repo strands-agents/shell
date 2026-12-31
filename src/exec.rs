@@ -250,7 +250,7 @@ async fn run_script(
         ("--", Some((path, rest))) => (path.as_str(), rest, true),
         _ => (script_path, args, false),
     };
-    if !after_dashdash && script_path.starts_with('-') {
+    if !after_dashdash && script_path.starts_with(['-', '+']) {
         // An option is not a script path, so `sh --help` is not looked up as a file.
         proc.err_msg(&format!(
             "{}: {script_path}: option not supported; use sh FILE or sh -c CMD, with set -e/-x inside",
@@ -4321,6 +4321,7 @@ async fn run_pipeline(
     // In a pipeline, a `command NAME` stage runs NAME as an ordinary stage that skips
     // functions, so it streams and is checked with the other stages.
     let mut skip_functions = vec![skip_function; len];
+    let mut shebang_flags = vec![String::new(); len];
     if len > 1 {
         for (words, skip) in expanded_args.iter_mut().zip(&mut skip_functions) {
             while words.len() > 1 && words[0] == "command" && !words[1].starts_with('-') {
@@ -4360,7 +4361,20 @@ async fn run_pipeline(
                         // Multicall: rewrite to <command> <script_path> [orig_args...]
                         let script_path = interp.last().unwrap().clone();
                         let orig_args = expanded_args[i][1..].to_vec();
-                        let mut new_args = vec![mcname, script_path];
+                        // Like the kernel, pass the rest of the line as one option. A shell
+                        // takes `-eux`/`+eux` flags; anything else stays for `sh` to refuse.
+                        let option = interp[1..interp.len() - 1].join(" ");
+                        let is_shell = mcname == "sh" || mcname == "lash";
+                        let flags = option.len() > 1
+                            && option.starts_with(['-', '+'])
+                            && option[1..].chars().all(|c| matches!(c, 'e' | 'u' | 'x'));
+                        let mut new_args = vec![mcname];
+                        if is_shell && (flags || matches!(option.as_str(), "-" | "--" | "+")) {
+                            shebang_flags[i] = option;
+                        } else if is_shell && !option.is_empty() {
+                            new_args.push(option);
+                        }
+                        new_args.push(script_path);
                         new_args.extend(orig_args);
                         expanded_args[i] = new_args;
                     } else {
@@ -4763,6 +4777,15 @@ async fn run_pipeline(
                 state_proc.opt_xtrace = false;
                 state_proc.opt_pipefail = false;
                 state_proc.errexit_ignored = 0;
+                let on = shebang_flags[i].starts_with('-');
+                for flag in shebang_flags[i].chars().skip(1) {
+                    match flag {
+                        'e' => state_proc.opt_errexit = on,
+                        'u' => state_proc.opt_nounset = on,
+                        'x' => state_proc.opt_xtrace = on,
+                        _ => {}
+                    }
+                }
             }
             let handle = tokio::task::spawn_local(CURRENT_KERNEL.scope(
                 os.clone(),
