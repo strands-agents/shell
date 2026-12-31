@@ -102,9 +102,9 @@ pub(super) async fn resolve(os: &dyn Kernel, path: &str) -> Option<String> {
 /// is used as a directory, or symlinks loop.
 ///
 /// A component that the kernel refuses to look up takes the real path that the
-/// kernel gives for it, or else counts as a directory, and the first directory
-/// below it gives the real path of both. With no such directory, it keeps its
-/// name, even where it is a symlink. It is an error as the last component.
+/// kernel gives for it, or else that of the first directory below it. With
+/// neither it may be a symlink, so the path is an error unless `mode` is
+/// `Missing` or symlinks are kept.
 ///
 /// With `follow_links` false, symlinks are kept as they are, but each one
 /// is still checked through its target, like `stat`, to see whether it
@@ -270,6 +270,9 @@ pub(super) async fn canonicalize(
         is_dir = st.is_dir;
     }
 
+    if unseen && follow_links && mode != Mode::Missing {
+        return Err(CanonError::Refused);
+    }
     Ok(join(&[], &resolved.join("/")))
 }
 

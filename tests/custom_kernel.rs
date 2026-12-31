@@ -50,6 +50,7 @@ impl MemKernel {
         tree.files
             .insert("/ro/fixed.txt".into(), b"fixed\n".to_vec());
         tree.files.insert("/closed/home/a.txt".into(), Vec::new());
+        tree.files.insert("/closed/b.txt".into(), Vec::new());
         Arc::new(Self {
             tree: Arc::new(Mutex::new(tree)),
         })
@@ -1073,6 +1074,9 @@ fn a_refused_parent_is_not_a_missing_one() {
             ("/work/sealed/x/y", Err(refused)),
             ("-s /work/sealed/x/y", Ok("/work/sealed/x/y")),
             ("/closed/../work", Err(refused)),
+            ("/closed/b.txt", Err(refused)),
+            ("/closed/new", Err(refused)),
+            ("-s /closed/b.txt", Ok("/closed/b.txt")),
             ("-m /closed/../work", Ok("/work")),
         ] {
             let out = shell
