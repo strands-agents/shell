@@ -669,7 +669,9 @@ fn setup_sandbox(
                                     .await
                                     .map_err(|e| LuaError::external(format!("{path_s2}: {e}")))?;
                                 drop(writer);
-                                // Wait until the content is in the file, on the host or in the VFS
+                                // One turn for the write task of a kernel that reports no write, then
+                                // wait for each reported one
+                                tokio::task::yield_now().await;
                                 let failures = wp.settle_host_writes().await;
                                 if !failures.is_empty() {
                                     return Err(LuaError::external(failures.join("; ")));

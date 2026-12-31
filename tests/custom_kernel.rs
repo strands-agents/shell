@@ -784,6 +784,15 @@ fn failed_redirects_return_status_one_and_leave_the_backend_unchanged() {
 }
 
 #[test]
+fn lua_reads_back_what_it_closed_on_a_kernel_that_reports_no_write() {
+    let mut shell = shell_over(&MemKernel::new());
+    let script = r#"local f = io.open("/work/notes.txt", "w") f:write("new") f:close()
+        print(io.open("/work/notes.txt"):read("*a"))"#;
+    let out = block_on(shell.run(&format!("lua -e '{script}'")));
+    assert_eq!((out.status, out.stdout.as_str()), (0, "new\n"));
+}
+
+#[test]
 fn file_api_uses_the_backend_and_propagates_its_errors() {
     let kernel = MemKernel::new();
     let mut shell = shell_over(&kernel);

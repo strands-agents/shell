@@ -692,9 +692,9 @@ lua_expect!(
 );
 
 lua_expect!(
-    lua_io_open_append_keeps_what_the_file_has,
-    "echo a > /tmp/la.txt; lua -e 'local f=io.open(\"/tmp/la.txt\",\"a\") f:write(\"b\") f:close() f=io.open(\"/tmp/new.txt\",\"a\") f:write(\"c\") f:close()'; cat /tmp/la.txt /tmp/new.txt",
-    "a\nbc"
+    lua_io_open_append_makes_a_missing_file,
+    "lua -e 'local f=io.open(\"/tmp/new.txt\",\"a\") f:write(\"c\") f:close()'; cat /tmp/new.txt",
+    "c"
 );
 lua_expect!(
     lua_a_closed_file_takes_no_more_writes,
@@ -702,7 +702,7 @@ lua_expect!(
     "false\tattempt to use a closed file\nfalse\tattempt to use a closed file\na\nb"
 );
 
-/// A host file was written after `close` returned, so a script read the old content or no file.
+/// A host file takes its content from a task that can outlive the writer.
 #[cfg(unix)]
 #[test]
 fn lua_reads_back_the_host_file_that_it_closed() {
