@@ -10688,6 +10688,12 @@ expect!(
     "12 10"
 );
 
+expect!(
+    arith_increment_decrement,
+    "i=0; : $((i++)); : $((i++)); echo $((i++ + 10)); echo $i; echo $((--i)); echo $i; echo $((i--)); echo $i",
+    "12\n3\n2\n2\n2\n1"
+);
+
 // ── exec.rs coverage: arithmetic ${VAR} and $VAR in expressions ────
 
 expect!(
