@@ -71,6 +71,15 @@ pub fn stderr() -> std::io::Result<FdWriter> {
     CURRENT_PROCESS.with(|p| p.borrow_mut().take_writer(STDERR))
 }
 
+/// Take stderr into `slot` on the first call and return it from there after that, since a process
+/// can take it only once.
+pub(crate) fn stderr_once(slot: &mut Option<FdWriter>) -> std::io::Result<&mut FdWriter> {
+    Ok(match slot {
+        Some(writer) => writer,
+        None => slot.insert(stderr()?),
+    })
+}
+
 /// Take a reader for an arbitrary fd from the current process, stopped at its deadline like stdin.
 pub fn take_reader(fd: Fd) -> std::io::Result<FdReader> {
     CURRENT_PROCESS.with(|p| {
@@ -103,6 +112,17 @@ pub async fn open(os: &dyn Kernel, path: &str, flags: OpenFlags) -> std::io::Res
     let result = os.open(&mut proc, path, flags).await;
     CURRENT_PROCESS.with(|p| p.replace(proc));
     result
+}
+
+/// A reader for the file `path`, or for stdin when there is no path.
+pub(crate) async fn open_or_stdin(
+    os: &dyn Kernel,
+    path: Option<&String>,
+) -> std::io::Result<FdReader> {
+    match path {
+        Some(path) => take_reader(open(os, path, OpenFlags::read()).await?),
+        None => stdin(),
+    }
 }
 
 /// Change directory via the kernel on the current process.

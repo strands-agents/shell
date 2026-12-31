@@ -53,8 +53,9 @@ mod wc;
 mod whoami;
 mod yes;
 
-use std::future::Future;
 use std::pin::Pin;
+
+use tokio::io::AsyncWriteExt;
 
 use crate::os::Kernel;
 
@@ -165,4 +166,11 @@ pub fn names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = iter().into_iter().map(|c| c.name).collect();
     names.sort_unstable();
     names
+}
+
+/// Print the text of `--help` and succeed.
+async fn print_help(text: &str) -> CommandResult {
+    let mut w = crate::io::stdout()?;
+    crate::wprintln!(w, "{}", text)?;
+    Ok(0)
 }

@@ -38,11 +38,7 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
     while let Some(arg) = parser.next()? {
         match arg {
             Short('r') | Short('R') => recursive = true,
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => paths.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -62,15 +58,12 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
     for src in sources {
         let st = io::stat(os, src).await;
         if st.is_dir && !recursive {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
+            let ew = io::stderr_once(&mut ew)?;
             wprintln!(ew, "cp: -r not specified; omitting directory '{}'", src)?;
             continue;
         }
         let target = if dest_is_dir {
-            let name = src.rsplit('/').next().unwrap_or(src);
+            let name = src.trim_end_matches('/').rsplit('/').next().unwrap_or(src);
             format!("{}/{}", dest, name)
         } else {
             dest.clone()
@@ -81,10 +74,7 @@ async fn cmd_cp(os: &dyn Kernel, args: &[String]) -> CommandResult {
             copy_file(os, src, &target).await
         };
         if let Err(e) = result {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
+            let ew = io::stderr_once(&mut ew)?;
             wprintln!(ew, "strands-shell: cp: {}", e)?;
         }
     }

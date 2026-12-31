@@ -1,0 +1,13 @@
+status: 0
+stderr: non-empty
+--- stdout
+a d
+?env
+[.]env
+d/f
+.d .env
+.env
+.d/g
+d/.e
+.d/g
+.env

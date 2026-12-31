@@ -9,11 +9,7 @@ async fn cmd_rmdir(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut dirs = Vec::new();
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => dirs.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -24,10 +20,7 @@ async fn cmd_rmdir(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut ew = None;
     for dir in &dirs {
         if let Err(e) = io::remove_dir(os, dir).await {
-            if ew.is_none() {
-                ew = Some(io::stderr()?);
-            }
-            let ew = ew.as_mut().expect("stderr was just taken");
+            let ew = io::stderr_once(&mut ew)?;
             wprintln!(ew, "strands-shell: rmdir: {}", e)?;
         }
     }

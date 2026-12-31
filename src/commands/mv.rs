@@ -13,11 +13,7 @@ async fn cmd_mv(os: &dyn Kernel, args: &[String]) -> CommandResult {
     while let Some(arg) = parser.next()? {
         match arg {
             Short('f') | Long("force") => {}
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Value(val) => paths.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -35,7 +31,7 @@ async fn cmd_mv(os: &dyn Kernel, args: &[String]) -> CommandResult {
 
     for src in sources {
         let target = if dest_is_dir {
-            let name = src.rsplit('/').next().unwrap_or(src);
+            let name = src.trim_end_matches('/').rsplit('/').next().unwrap_or(src);
             format!("{}/{}", dest, name)
         } else {
             dest.clone()

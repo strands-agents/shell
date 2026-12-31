@@ -1,8 +1,6 @@
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::commands::CommandResult;
 use crate::os::{Kernel, Process};
 use crate::prelude::*;
 

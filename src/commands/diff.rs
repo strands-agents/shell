@@ -67,8 +67,6 @@ struct Diff<'a> {
     opts: Options,
     out: FdWriter,
     err: FdWriter,
-    /// Standard input, read on first use so `diff - -` reads it once.
-    stdin: Option<Vec<u8>>,
     /// The resolved paths of the directories `-r` is inside, on each side,
     /// so a symlink back to one of them is reported instead of followed.
     walking: Vec<(Option<String>, Option<String>)>,
@@ -104,7 +102,7 @@ fn deadline() -> Option<std::time::Instant> {
     deadline
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub(super) fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
         format!("{dir}{name}")
     } else {
@@ -296,11 +294,9 @@ impl Diff<'_> {
     async fn read(&mut self, path: &str, modified: Option<SystemTime>) -> std::io::Result<Input> {
         let max_output = io::with_process(|p| p.max_output);
         let (data, modified) = if path == "-" {
-            if self.stdin.is_none() {
-                let mut r = io::stdin()?;
-                self.stdin = Some(crate::os::read_to_end_limited(&mut r, max_output).await?);
-            }
-            (self.stdin.clone().unwrap_or_default(), self.os.now())
+            let mut r = io::stdin()?;
+            let data = crate::os::read_to_end_limited(&mut r, max_output).await?;
+            (data, self.os.now())
         } else {
             let fd = io::open(self.os, path, OpenFlags::read()).await?;
             let mut r = io::take_reader(fd)?;
@@ -610,11 +606,7 @@ async fn cmd_diff(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut err = io::stderr()?;
     let (opts, operands) = match parse(args) {
         Ok(Some(parsed)) => parsed,
-        Ok(None) => {
-            let mut w = io::stdout()?;
-            wprintln!(w, "{}", HELP)?;
-            return Ok(0);
-        }
+        Ok(None) => return super::print_help(HELP).await,
         Err(msg) => {
             wprintln!(err, "diff: {msg}\n{TRY_HELP}")?;
             return Ok(2);
@@ -625,7 +617,6 @@ async fn cmd_diff(os: &dyn Kernel, args: &[String]) -> CommandResult {
         opts,
         out: io::stdout()?,
         err,
-        stdin: None,
         walking: Vec::new(),
     };
     match diff.run(&operands[0], &operands[1]).await {
