@@ -41,7 +41,8 @@ echo "${unset:-$(echo '}(')}"
 cat <<EOF
 $(echo 'in a here-document )')
 EOF
-cat <<EOF
+{ cat <<EOF
 EOF)
 EOF
+}
 echo "[$(echo ${unset[$((${#unset[@]} + 1))]})]"
