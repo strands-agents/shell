@@ -3,11 +3,12 @@ use crate::prelude::*;
 const HELP: &str = "Usage: chmod MODE FILE...
 Change file mode bits.
 
-MODE is an octal number (e.g. 755) or symbolic (e.g. +x, u+rw, go-w).";
+MODE is an octal number (e.g. 755) or symbolic (e.g. +x, -w, u+rw, go-w).";
 
 fn parse_symbolic_mode(
     mode_str: &str,
     current: u32,
+    umask: u32,
 ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
     let mut result = current & 0o7777;
     for clause in mode_str.split(',') {
@@ -35,6 +36,8 @@ fn parse_symbolic_mode(
                 _ => break,
             }
         }
+        // With no `u`, `g`, `o` or `a`, the mode is for all, less what the umask holds back
+        let held_back = if who == 0 { umask } else { 0 };
         if who == 0 {
             who = 0o777;
         }
@@ -53,7 +56,7 @@ fn parse_symbolic_mode(
                 _ => return Err(format!("chmod: invalid permission '{}'", c).into()),
             }
         }
-        let bits = perms & who;
+        let bits = perms & who & !held_back;
         match op {
             '+' => result |= bits,
             '-' => result &= !bits,
@@ -68,8 +71,22 @@ fn parse_symbolic_mode(
 async fn cmd_chmod(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut parser = lexopt::Parser::from_args(args);
     let mut mode_str = None;
+    let mut is_minus_mode = false;
     let mut files = Vec::new();
-    while let Some(arg) = parser.next()? {
+    loop {
+        // `-x` is a mode, not an option
+        let minus_mode = parser.try_raw_args().and_then(|mut rest| {
+            rest.next_if(|arg| {
+                let arg = arg.to_string_lossy();
+                mode_str.is_none() && arg.starts_with('-') && arg[1..].starts_with(['r', 'w', 'x'])
+            })
+        });
+        if let Some(mode) = minus_mode {
+            mode_str = Some(mode.string()?);
+            is_minus_mode = true;
+            continue;
+        }
+        let Some(arg) = parser.next()? else { break };
         match arg {
             Long("help") => return super::print_help(HELP).await,
             Value(val) => {
@@ -88,13 +105,27 @@ async fn cmd_chmod(os: &dyn Kernel, args: &[String]) -> CommandResult {
         return Err("chmod: missing file operand".into());
     }
 
+    let umask = io::with_process(|p| p.umask);
     let mut ew = None;
     for path in &files {
         let mode = if mode_str.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             u32::from_str_radix(&mode_str, 8)?
         } else {
             let st = io::stat(os, path).await;
-            parse_symbolic_mode(&mode_str, st.mode)?
+            let mode = parse_symbolic_mode(&mode_str, st.mode, umask)?;
+            let asked = parse_symbolic_mode(&mode_str, st.mode, 0)?;
+            // As GNU does: `-w` that leaves the file writable by others is not a success
+            if is_minus_mode && mode & !asked != 0 {
+                if ew.is_none() {
+                    ew = Some(io::stderr()?);
+                }
+                let ew = ew.as_mut().expect("stderr was just taken");
+                wprintln!(
+                    ew,
+                    "strands-shell: chmod: {path}: new permissions are {mode:o}, not {asked:o}"
+                )?;
+            }
+            mode
         };
         if let Err(e) = io::set_permissions(os, path, mode).await {
             let ew = io::stderr_once(&mut ew)?;
