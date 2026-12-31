@@ -33,7 +33,8 @@ struct Tree {
 /// An in-memory backend. Paths under `/ro` refuse writes. Paths under
 /// `/work/sealed` refuse lookups and writes, and paths under `/work/blind`
 /// refuse lookups only. `/closed` refuses a lookup of itself, not of what is
-/// below it, and `/alias` is a symlink to it.
+/// below it, and `/alias` is a symlink to it. `/closed/home/self` is a symlink
+/// to its folder that refuses each lookup of the link itself.
 struct MemKernel {
     tree: Arc<Mutex<Tree>>,
 }
@@ -86,6 +87,7 @@ fn lookup_refused(path: &str) -> bool {
 /// The absolute path that `path` names, with `/alias` followed.
 fn located(proc: &Process, path: &str) -> io::Result<String> {
     let abs = vfs::absolute(&proc.cwd, path)?;
+    let abs = abs.replacen("/closed/home/self", "/closed/home", 1);
     if under(&abs, "/alias") {
         return Ok(abs.replacen("/alias", "/closed", 1));
     }
@@ -219,6 +221,9 @@ impl Kernel for MemKernel {
     }
 
     async fn lstat(&self, proc: &Process, path: &str) -> FileStat {
+        if path.ends_with("/self") {
+            return FileStat::default();
+        }
         self.stat(proc, path).await
     }
 
@@ -303,6 +308,7 @@ impl Kernel for MemKernel {
 
     async fn read_link(&self, proc: &Process, path: &str) -> io::Result<String> {
         match located(proc, path)?.as_str() {
+            _ if path.ends_with("/self") => Err(refused(path)),
             path if lookup_refused(path) => Err(refused(path)),
             "/closed/home/link" => Ok("a.txt".into()),
             "/closed/home/out" => Ok("/work/sealed/x".into()),
@@ -806,9 +812,12 @@ fn a_refused_parent_is_not_a_missing_one() {
             ("link out", Err(refused)),
             ("/closed/up", Ok("/work")),
             ("-s out", Ok("/closed/home/out")),
+            ("self/a.txt", Ok("/closed/home/a.txt")),
+            ("self/../home/self", Ok("/closed/home")),
             // what follows a refused parent decides, and `..` needs its real path
-            ("/work/sealed", Ok("/work/sealed")),
+            ("/work/sealed", Err(refused)),
             ("-e /work/sealed", Err(refused)),
+            ("-m /work/sealed", Ok("/work/sealed")),
             ("/work/sealed/x/y", Err(refused)),
             ("-s /work/sealed/x/y", Ok("/work/sealed/x/y")),
             ("/closed/../work", Err(refused)),

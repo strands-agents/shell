@@ -101,9 +101,10 @@ pub(super) async fn resolve(os: &dyn Kernel, path: &str) -> Option<String> {
 /// Fails when `mode` requires a component that is missing, a non-directory
 /// is used as a directory, or symlinks loop.
 ///
-/// A parent that the kernel refuses to look up counts as a directory, and the
-/// first directory below it gives the real path of both. With no such
-/// directory, a refused parent keeps its name, even where it is a symlink.
+/// A component that the kernel refuses to look up takes the real path that the
+/// kernel gives for it, or else counts as a directory, and the first directory
+/// below it gives the real path of both. With no such directory, it keeps its
+/// name, even where it is a symlink. It is an error as the last component.
 ///
 /// With `follow_links` false, symlinks are kept as they are, but each one
 /// is still checked through its target, like `stat`, to see whether it
@@ -210,6 +211,15 @@ pub(super) async fn canonicalize(
                 st
             }
         };
+        if follow_links
+            && (st.refused || unseen && st.is_dir)
+            && let Ok(real) = io::canonicalize(os, &candidate).await
+        {
+            resolved = components(&real.to_string_lossy());
+            is_dir = io::stat(os, &candidate).await.is_dir;
+            unseen = false;
+            continue;
+        }
         let is_last = only_dots(&pending);
         if st.refused && !is_last {
             resolved.push(comp);
@@ -220,9 +230,7 @@ pub(super) async fn canonicalize(
         if !st.exists {
             match mode {
                 Mode::Missing => {}
-                _ if st.refused && !lexical && (unseen || mode == Mode::Existing) => {
-                    return Err(CanonError::Refused);
-                }
+                _ if st.refused && !lexical => return Err(CanonError::Refused),
                 Mode::AllButLast if is_last || lexical => {}
                 _ => return Err(CanonError::NotFound),
             }
@@ -260,14 +268,6 @@ pub(super) async fn canonicalize(
         }
         resolved.push(comp);
         is_dir = st.is_dir;
-        if unseen
-            && is_dir
-            && follow_links
-            && let Ok(real) = io::canonicalize(os, &candidate).await
-        {
-            resolved = components(&real.to_string_lossy());
-            unseen = false;
-        }
     }
 
     Ok(join(&[], &resolved.join("/")))
