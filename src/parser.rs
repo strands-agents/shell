@@ -208,6 +208,15 @@ fn heredoc_delimiter(word: &Word) -> String {
         .unwrap_or_default()
 }
 
+/// A here-document whose body is not read yet.
+fn heredoc(fd: Option<u32>, word: &Word, strip_tabs: bool) -> Redirect {
+    let quoted = word
+        .iter()
+        .any(|part| matches!(part, WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_)));
+    let delim = heredoc_delimiter(word);
+    Redirect::HereDoc(fd.unwrap_or(0), delim, String::new(), strip_tabs, quoted)
+}
+
 /// Parse a full input line into a command line.
 pub fn parse(input: &str) -> Result<CommandLine, String> {
     parse_with_aliases(input, &mut |_| None, &std::collections::HashMap::new())
@@ -1552,14 +1561,8 @@ fn collect_compound_pipe(
                 });
                 Redirect::DupWrite(2, vec![WordPart::Literal("1".into())])
             }
-            Token::HereDoc | Token::HereDocStrip => {
-                let delim = heredoc_delimiter(&word);
-                let strip = tok == Token::HereDocStrip;
-                let quoted = word
-                    .iter()
-                    .any(|p| matches!(p, WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_)));
-                Redirect::HereDoc(fd_prefix.unwrap_or(0), delim, String::new(), strip, quoted)
-            }
+            Token::HereDoc => heredoc(fd_prefix, &word, false),
+            Token::HereDocStrip => heredoc(fd_prefix, &word, true),
             _ => break,
         };
         redirects.push(redir);
@@ -2331,32 +2334,8 @@ fn build_pipeline(tokens: &[&Token]) -> Result<Pipeline, String> {
                         });
                         Redirect::DupWrite(2, vec![WordPart::Literal("1".into())])
                     }
-                    Token::HereDoc => {
-                        let delim = word_to_str(&word).unwrap_or_default();
-                        let quoted = word.iter().any(|p| {
-                            matches!(p, WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_))
-                        });
-                        Redirect::HereDoc(
-                            fd_prefix.unwrap_or(0),
-                            delim,
-                            String::new(),
-                            false,
-                            quoted,
-                        )
-                    }
-                    Token::HereDocStrip => {
-                        let delim = word_to_str(&word).unwrap_or_default();
-                        let quoted = word.iter().any(|p| {
-                            matches!(p, WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_))
-                        });
-                        Redirect::HereDoc(
-                            fd_prefix.unwrap_or(0),
-                            delim,
-                            String::new(),
-                            true,
-                            quoted,
-                        )
-                    }
+                    Token::HereDoc => heredoc(fd_prefix, &word, false),
+                    Token::HereDocStrip => heredoc(fd_prefix, &word, true),
                     _ => unreachable!(),
                 };
                 redirects.push(redir);
