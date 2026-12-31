@@ -691,6 +691,46 @@ lua_expect!(
     "3\t4"
 );
 
+lua_expect!(
+    lua_io_open_append_makes_a_missing_file,
+    "lua -e 'local f=io.open(\"/tmp/new.txt\",\"a\") f:write(\"c\") f:close()'; cat /tmp/new.txt",
+    "c"
+);
+lua_expect!(
+    lua_a_closed_file_takes_no_more_writes,
+    "echo a > /tmp/lc.txt; lua -e 'local f=io.open(\"/tmp/lc.txt\",\"a\") f:write(\"b\") f:close() for _, use in ipairs{f.close, f.write} do local ok, e = pcall(use, f, \"c\") print(ok, (tostring(e):match(\"attempt to use a closed file\"))) end'; cat /tmp/lc.txt",
+    "false\tattempt to use a closed file\nfalse\tattempt to use a closed file\na\nb"
+);
+
+/// A host file takes its content from a task that can outlive the writer.
+#[cfg(unix)]
+#[test]
+fn lua_reads_back_the_host_file_that_it_closed() {
+    let dir = std::env::temp_dir().join(format!("lsh_lua_read_back_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (rt, local) = rt();
+    let out = rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/t")
+            .build()
+            .unwrap();
+        let script = r#"for i = 1, 50 do
+            local name = "/t/f" .. i % 25
+            local f = io.open(name, "w") f:write(string.rep(i, 5000)) f:close()
+            assert(io.open(name):read("*a") == string.rep(i, 5000), name)
+        end
+        print(pcall(function() local f = io.open("/t/none/f", "w") f:write("x") f:close() end))"#;
+        shell.run(&format!("lua -e '{script}'")).await
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((out.status, out.stderr.as_str()), (0, ""));
+    assert!(
+        out.stdout.starts_with("false\t/t/none/f: "),
+        "{}",
+        out.stdout
+    );
+}
+
 // ── io.open error paths ─────────────────────────────────────────────
 
 lua_status!(
