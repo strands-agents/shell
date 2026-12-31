@@ -19,7 +19,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::os::FileStat;
+use crate::os::{DirEntry, FileStat};
 
 /// The most symbolic links one walk follows, as `MAXSYMLINKS` on Linux.
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -240,7 +240,7 @@ pub(crate) fn stat(target: &Target) -> io::Result<libc::stat> {
 
 /// The entries of the target directory, other than `.` and `..`, with whether each is a
 /// directory.
-pub(crate) fn list(target: Target) -> io::Result<Vec<(String, bool)>> {
+pub(crate) fn list(target: Target) -> io::Result<Vec<DirEntry>> {
     // A fresh descriptor, because a duplicate of the pinned root shares its read offset.
     let directory = match target {
         Target::Dir(directory) => open_dir(directory.as_raw_fd(), &c_name(OsStr::new("."))?, true)?,
@@ -277,10 +277,11 @@ pub(crate) fn list(target: Target) -> io::Result<Vec<(String, bool)>> {
             libc::DT_UNKNOWN => lstat_at(descriptor, &name).is_ok_and(|stat| is_dir(&stat)),
             _ => false,
         };
-        entries.push((
-            String::from_utf8_lossy(name.as_bytes()).into_owned(),
+        entries.push(DirEntry {
+            name: String::from_utf8_lossy(name.as_bytes()).into_owned(),
             is_dir,
-        ));
+            is_file: kind == libc::DT_REG,
+        });
     }
     // SAFETY: stream came from fdopendir and is closed once.
     unsafe { libc::closedir(stream) };

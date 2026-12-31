@@ -1,0 +1,18 @@
+status: 0
+stderr: empty
+--- stdout
+no
+yes
+yes
+no
+no
+no
+yes
+yes
+no
+yes
+yes
+no
+yes
+a-b !x x] ^y
+[x]-y

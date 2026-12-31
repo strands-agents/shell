@@ -1,0 +1,37 @@
+status: 0
+stderr: empty
+--- stdout
+b1
+!x
+!x
+!x
+^x
+!x
+-x [x ]x ^x b1 c1 z1
+-x c1
+-x c1
+-x
+-x c1
+]x b1
+]x
+]x
+!x -x [x ^x b1 c1 z1
+!x -x [x ]x ^x b1 c1 z1
+!x -x [x ]x ^x b1 c1 z1
+b1 c1
+]x
+!x -x [x ^x b1 c1 z1
+-x
+-x
+[z-a]*
+[
+[a
+[a*
+[]
+[x
+[]*
+[!a
+[]*
+[!a]1
+!x
+-x c1

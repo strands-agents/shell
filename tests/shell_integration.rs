@@ -14497,7 +14497,7 @@ expect!(
     "x"
 );
 
-// ── glob matching (vfs_kernel.rs glob_vfs, glob_match) ──────────────
+// ── glob matching (exec.rs glob_expand, glob_match) ──────────────
 
 expect!(
     glob_star_v3,
@@ -15870,6 +15870,12 @@ expect!(
     find_empty_file,
     "mkdir -p /tmp/fe && touch /tmp/fe/empty && echo x > /tmp/fe/notempty && find /tmp/fe -empty -type f",
     "/tmp/fe/empty"
+);
+expect!(
+    find_matches_the_name_of_a_start_folder_that_ends_in_a_slash,
+    "mkdir -p /tmp/fs/api /tmp/fs/web; cd /tmp/fs; touch web/w.c; \
+     find */ -name 'w*'; find api/ -name api",
+    "web/\nweb/w.c\napi/"
 );
 
 // ── rm additional coverage ──────────────────────────────────────────
@@ -18192,5 +18198,187 @@ fn yes_stops_at_the_output_limit() {
         // A capture over the limit also ends; what it keeps is up to the shell.
         let out = run_with_max_output(100, "x=$(yes); echo done").await;
         assert!(out.stdout.ends_with("done\n"), "stdout={:?}", out.stdout);
+    }));
+}
+
+#[test]
+fn a_wildcard_stops_at_the_time_limit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        for i in 0..9_000 {
+            let path = format!("/tmp/{}{i}", "a".repeat(250));
+            shell.write_file(&path, b"").await.unwrap();
+        }
+        // Each name is slow to rule out, so the time limit has to be checked during the matching.
+        // The check between names and the one inside a match are each enough here.
+        let pattern = format!("/tmp/*{}b", "a".repeat(125));
+        let start = std::time::Instant::now();
+        let out = shell.run(&format!("echo {pattern}; echo later")).await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!((out.status, out.stdout.as_str()), (1, ""));
+        assert_eq!(out.stderr, "strands-shell: execution timeout exceeded\n");
+    }));
+}
+
+#[test]
+fn a_wildcard_stops_at_the_time_limit_within_one_long_name() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let path = format!("/tmp/{}", "a".repeat(60_000));
+        shell.write_file(&path, b"").await.unwrap();
+        let pattern = format!("/tmp/*{}b", "a".repeat(30_000));
+        for command in [
+            format!("echo {pattern}; echo later"),
+            // A `for` loop takes the words without checking the limit itself.
+            format!("for f in {pattern}; do echo $f; done"),
+        ] {
+            let start = std::time::Instant::now();
+            let out = shell.run(&command).await;
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
+            assert_eq!((out.status, out.stdout.as_str()), (1, ""));
+            assert_eq!(out.stderr, "strands-shell: execution timeout exceeded\n");
+        }
+    }));
+}
+
+// Differences from bash that `docs/command-compatibility.md` lists.
+expect!(
+    a_backslash_from_a_variable_is_literal_in_a_file_pattern,
+    r"mkdir /tmp/bs; cd /tmp/bs; touch 'a\b' ab; x='a\b*'; printf '%s\n' $x; \
+      touch b1 '\x'; p='[\!a]*'; printf '%s\n' $p",
+    "a\\b\n\\x\na\\b\nab"
+);
+expect!(
+    an_escaped_minus_in_an_index_is_not_an_assignment,
+    r"m[\-1]=5; echo $?",
+    "127"
+);
+
+/// Wildcards in a `direct` bind read the host folder.
+#[test]
+fn wildcards_expand_in_a_direct_bind() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_wildcard_direct");
+        for folder in ["open", "shut"] {
+            std::fs::create_dir(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("k"), b"").unwrap();
+        }
+        for file in [".env", "a.txt", "b.txt", "note"] {
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/w")
+            .build()
+            .unwrap();
+        let out = shell.run("cd /w; echo *; echo */; echo */k").await;
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            (
+                "a.txt b.txt note open shut\nopen/ shut/\nopen/k shut/k\n",
+                ""
+            )
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            symlink("open", dir.join("link")).unwrap();
+            let shut = dir.join("shut");
+            let mode = |mode| std::fs::set_permissions(&shut, PermissionsExt::from_mode(mode));
+            mode(0o000).unwrap();
+            // Root can list the folder all the same.
+            let refused = std::fs::read_dir(&shut).is_err();
+            let folders = shell.run("cd /w; echo */").await;
+            let out = shell.run("cd /w; echo */k").await;
+            mode(0o755).unwrap();
+            assert_eq!(folders.stdout, "link/ open/ shut/\n");
+            assert_eq!(folders.stderr, "");
+            if refused {
+                assert_eq!(
+                    (out.stdout.as_str(), out.stderr.as_str()),
+                    (
+                        "link/k open/k\n",
+                        "strands-shell: */k: 1 path left out, permission denied (shut/)\n"
+                    )
+                );
+            }
+        }
+
+        let out = shell.run("cd /w; rm -f *.txt; echo *.txt n*").await;
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            ("*.txt note\n", "")
+        );
+        assert!(!dir.join("a.txt").exists() && dir.join(".env").exists());
+    }));
+}
+
+/// The matches of `*/` end in a slash, which is not part of the folder's name.
+#[test]
+fn mv_and_cp_keep_the_name_of_each_folder_that_a_wildcard_matches() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let dir = TestDir::new("lsh_wildcard_mv_cp");
+        let mut shell = Shell::builder()
+            .bind_direct(dir.to_str().unwrap(), "/w")
+            .build()
+            .unwrap();
+        for folder in ["/tmp/m", "/w"] {
+            for (command, left) in [("cp -r", "../src/api ../src/web"), ("mv", "../src/*")] {
+                let out = shell
+                    .run(&format!(
+                        "mkdir -p {folder}/src/api {folder}/src/web {folder}/dst; cd {folder}/src; \
+                         echo a > api/a.c; echo w > web/w.c; {command} */ ../dst; echo $?; \
+                         cd ../dst; echo */*; echo ../src/*; cd ..; rm -r src dst"
+                    ))
+                    .await;
+                assert_eq!(
+                    (out.stdout.as_str(), out.stderr.as_str()),
+                    (format!("0\napi/a.c web/w.c\n{left}\n").as_str(), ""),
+                    "{command} in {folder}"
+                );
+            }
+        }
+    }));
+}
+
+#[test]
+fn a_file_pattern_with_a_named_class_stays_as_typed() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let files = "1a '[a]x' a1 'a]x' 'd]x'";
+        shell
+            .run(&format!("mkdir /tmp/c; cd /tmp/c; touch {files}"))
+            .await;
+        for pattern in ["[[:digit:]]*", "[[=a=]]*", "[[.-.]a]*", "*[!x[:digit:]]*"] {
+            let out = shell
+                .run(&format!("echo {pattern}; rm -f {pattern}; echo *"))
+                .await;
+            let expected = format!("{pattern}\n1a [a]x a1 a]x d]x\n");
+            assert_eq!(out.stdout, expected, "{pattern}");
+        }
+        // These hold the same characters, but no class.
+        let out = shell
+            .run("echo [:d]*; echo [d:]]*; echo [[a:]*; echo \"[[:digit:]\"]*")
+            .await;
+        assert_eq!(out.stdout, "d]x\nd]x\n[a]x a1 a]x\n[[:digit:]]*\n");
     }));
 }
