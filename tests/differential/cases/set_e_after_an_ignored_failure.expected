@@ -1,0 +1,48 @@
+status: 0
+stderr: empty
+--- stdout
+next
+0: if true; then false && true; fi
+next
+0: if true; then [ -f none ] && echo found; fi
+next
+0: if true; then ! true; fi
+next
+0: if false; then :; else false && true; fi
+next
+0: { false && true; }
+next
+0: for i in 1; do false && true; done
+next
+0: n=0; while [ $n -lt 1 ]; do n=1; false && true; done
+next
+0: n=0; until [ $n -gt 0 ]; do n=1; false && true; done
+next
+0: case x in x) false && true ;; esac
+next
+0: echo x > f; while read x; do [ $x = y ] && echo y; done < f
+next
+0: if true; then { for i in 1; do false && true; done; }; fi
+1: f() { false && true; }; f
+1: ( false && true )
+next
+0: { false && true; } | cat
+1: echo | { false && true; }
+1: eval "false && true"
+1: if true; then false; fi
+1: if true; then true && false; fi
+1: if true; then (false && true); fi
+1: { echo; false; } > /dev/null
+1: { echo; } > none/x
+1: { cat; } < none
+1: if true; then { echo; } > none/x; fi
+or
+next
+0: { echo; } > none/x || echo or
+next
+0: ! { echo; } > none/x
+next
+0: if { echo; } > none/x; then :; fi
+1: [[ a = b ]]
+next
+0: false && true
