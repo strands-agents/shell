@@ -33,6 +33,7 @@ next
 1: if true; then true && false; fi
 1: if true; then (false && true); fi
 1: { echo; false; } > /dev/null
+1: echo > f; { cat; false; } < f > g
 1: { echo; } > none/x
 1: { cat; } < none
 1: if true; then { echo; } > none/x; fi
@@ -43,6 +44,8 @@ next
 0: ! { echo; } > none/x
 next
 0: if { echo; } > none/x; then :; fi
+1: readonly i=1; for i in 2; do false && true; done
+1: readonly i=1; for i in 2; do echo $i; done > f
 1: [[ a = b ]]
 next
 0: false && true

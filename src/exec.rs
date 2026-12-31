@@ -2392,7 +2392,10 @@ async fn run_capturing_status(
                     let mut s = String::new();
                     let mut exit = 0;
                     for val in &expanded {
-                        proc.set_env(var, val);
+                        if !proc.set_env(var, val) {
+                            exit = 1;
+                            break;
+                        }
                         let (out, result) =
                             Box::pin(run_capturing_status(os.clone(), proc, body)).await;
                         s.push_str(&out);
@@ -2639,8 +2642,8 @@ async fn execute_command_line_inner(
             if matches!(connector, Some(Connector::Background)) {
                 if proc.max_bg_jobs > 0 && proc.bg_jobs.len() >= proc.max_bg_jobs {
                     proc.err_msg("strands-shell: too many background jobs");
-                    last_exit = 1;
                     proc.last_exit = 1;
+                    last_exit = failed(proc, 1)?;
                     continue;
                 }
                 let os2 = os.clone();
@@ -3093,7 +3096,9 @@ async fn execute_for(
     let expanded = expand_words(os.clone(), proc, words).await;
     let mut last_exit = 0;
     for val in &expanded {
-        proc.set_env(var, val);
+        if !proc.set_env(var, val) {
+            return failed(proc, 1);
+        }
         match execute_command_line_inner(os.clone(), proc, body).await {
             Ok(exit) => last_exit = exit,
             Err(control) => {
