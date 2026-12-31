@@ -1,0 +1,14 @@
+status: 0
+stderr: empty
+--- stdout
+.
+a
+a
+a/b
+/
+/
+/
+/
+.
+/a
+.
