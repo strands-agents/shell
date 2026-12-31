@@ -10,6 +10,8 @@ b) nested )
 it's "$HOME", in double quotes
 
 1) blank line
+a b
+c d
 esac
 1 f(x)
 g(x) ) )

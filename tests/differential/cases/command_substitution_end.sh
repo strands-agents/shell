@@ -20,6 +20,8 @@ echo "$(cat <<-"f("
 
 	1) blank line
 	f()"
+echo $(case x in (x) { echo a; } esac) $(case x in x) case y in y) echo b ;; esac esac)
+echo $(case x in x) if true; then for i in c; do echo $i; done fi esac) $(case x in x) (echo d) esac)
 echo $(case a in a) echo esac ;; b) :;; esac)
 printf 'f(x)\ng(x)\n' > f
 echo "$(grep -Fc 'f(' f) $(grep -F ')' f) $(echo \)) $(echo ")")"

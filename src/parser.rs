@@ -983,6 +983,9 @@ const KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "while", "until", "do", "in", "{", "!",
 ];
 
+/// The words that end a compound command. Another one can follow, as in `fi fi`.
+const CLOSERS: &[&str] = &["fi", "done", "}", "esac"];
+
 /// A construct that a `)` belongs to.
 #[derive(Clone, Copy, PartialEq)]
 enum Open {
@@ -1035,7 +1038,7 @@ impl Tracker {
                         }
                         _ => {}
                     }
-                    self.after_command = *tok != Token::RParen;
+                    self.after_command = *tok != Token::RParen && !is_word("esac");
                     continue;
                 }
                 Some(open @ Open::CaseArm) if *tok == Token::DoubleSemi => {
@@ -1060,8 +1063,11 @@ impl Tracker {
             self.after_keyword = (command_start || is_third)
                 && matches!(tok, Token::Word(w) if KEYWORDS.contains(&w.as_str()));
             self.in_conditional = command_start && is_word("[[");
+            let closes =
+                command_start && matches!(tok, Token::Word(w) if CLOSERS.contains(&w.as_str()));
             // A list follows `in`, not a command
             self.after_command = (!self.after_keyword || is_word("in"))
+                && !closes
                 && !matches!(
                     tok,
                     Token::Semi
@@ -1653,9 +1659,11 @@ fn parse_command_line<'a>(
     }
 
     while i < tokens.len() {
-        let at_start = pipeline_tokens.is_empty() && result.last().is_none_or(|(_, c)| c.is_some());
+        let after_word = !pipeline_tokens.is_empty();
+        let at_start = !after_word && result.last().is_none_or(|(_, c)| c.is_some());
 
-        if is_stop(&tokens[i], stop, at_start) {
+        // A compound command with no separator can stand before a stop word: `fi fi`
+        if is_stop(&tokens[i], stop, !after_word) {
             break;
         }
 
