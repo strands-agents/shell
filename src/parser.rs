@@ -719,8 +719,14 @@ fn collect_var_name(chars: &mut std::iter::Peekable<std::str::Chars>) -> String 
 }
 
 /// Whether `ch` is a pattern character, which a backslash quotes so that it matches only itself.
-fn is_wildcard(ch: char) -> bool {
+/// Four of them are special only after a `[`, in the unquoted text of the word so far.
+fn is_wildcard(ch: char, parts: &[WordPart], literal: &str) -> bool {
     matches!(ch, '*' | '?' | '[')
+        || matches!(ch, ']' | '!' | '^' | '-')
+            && (literal.contains('[')
+                || parts
+                    .iter()
+                    .any(|p| matches!(p, WordPart::Literal(s) if s.contains('['))))
 }
 
 /// Collect the word inside ${var op WORD} up to the closing `}`.
@@ -762,7 +768,7 @@ fn collect_brace_word_until(
         } else if ch == '\\' {
             chars.next();
             match chars.next() {
-                Some(next) if is_wildcard(next) => {
+                Some(next) if is_wildcard(next, &parts, &lit) => {
                     if !lit.is_empty() {
                         parts.push(WordPart::Literal(std::mem::take(&mut lit)));
                     }
@@ -1207,7 +1213,7 @@ fn tokenize_source(input: &str, more_input: bool) -> Result<(Vec<Token>, Vec<Str
                             chars.next();
                             match chars.next() {
                                 Some('\n') => {}
-                                Some(next) if is_wildcard(next) => {
+                                Some(next) if is_wildcard(next, &parts, &literal) => {
                                     if !literal.is_empty() {
                                         parts.push(WordPart::Literal(std::mem::take(&mut literal)));
                                     }

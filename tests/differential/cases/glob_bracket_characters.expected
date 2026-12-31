@@ -1,0 +1,19 @@
+status: 0
+stderr: empty
+--- stdout
+a1
+za
+ña
+ña
+a1 za
+a1
+a1 za ña
+ña
+za ña
+za ña
+a1 za ña
+a1 za zé ña
+za zé ña
+no
+match
+match
