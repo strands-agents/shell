@@ -48,11 +48,7 @@ async fn cmd_cut(os: &dyn Kernel, args: &[String]) -> CommandResult {
             Short('f') => field_spec = parser.value()?.string()?,
             Short('c') => char_spec = parser.value()?.string()?,
             Short('s') => suppress = true,
-            Short('h') | Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Short('h') | Long("help") => return super::print_help(HELP).await,
             Value(val) => files.push(val.string()?),
             _ => return Err(arg.unexpected().into()),
         }
@@ -68,13 +64,7 @@ async fn cmd_cut(os: &dyn Kernel, args: &[String]) -> CommandResult {
     });
     let by_field = !field_spec.is_empty();
 
-    let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if files.is_empty() {
-        Box::new(io::stdin()?)
-    } else {
-        let fd = io::open(os, &files[0], OpenFlags::read()).await?;
-        Box::new(io::take_reader(fd)?)
-    };
-    let mut reader = BufReader::new(reader);
+    let mut reader = BufReader::new(io::open_or_stdin(os, files.first()).await?);
     let mut w = io::stdout()?;
     let mut line = String::new();
     loop {

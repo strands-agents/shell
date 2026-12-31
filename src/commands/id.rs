@@ -24,11 +24,7 @@ async fn cmd_id(_os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut name = false;
     while let Some(arg) = parser.next()? {
         let choice = match arg {
-            Long("help") => {
-                let mut w = io::stdout()?;
-                wprintln!(w, "{}", HELP)?;
-                return Ok(0);
-            }
+            Long("help") => return super::print_help(HELP).await,
             Short('u') | Long("user") => Only::User,
             Short('g') | Long("group") => Only::Group,
             Short('n') | Long("name") => {

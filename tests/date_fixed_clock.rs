@@ -1,7 +1,8 @@
 //! `date` formats the time the kernel's clock reports. `ClockKernel`
 //! forwards everything to the default kernel except `now`, which returns a
 //! fixed instant, so each test can check the calendar math for a known date.
-//! The expected strings come from GNU `date -u -d @SECONDS`.
+//! The expected strings come from GNU `date -u -d @SECONDS`. `ls -l` compares
+//! a file's time with the same clock.
 
 use std::io;
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use strands_shell::Shell;
 use strands_shell::os::{
-    DirEntry, Fd, FileStat, HttpRequest, HttpResponse, Kernel, OpenFlags, Process,
+    DirEntry, Fd, FileStat, FileTimes, HttpRequest, HttpResponse, Kernel, OpenFlags, Process,
 };
 
 struct ClockKernel {
@@ -93,6 +94,10 @@ impl Kernel for ClockKernel {
         self.inner.set_permissions(proc, path, mode).await
     }
 
+    async fn set_times(&self, proc: &Process, path: &str, times: FileTimes) -> io::Result<()> {
+        self.inner.set_times(proc, path, times).await
+    }
+
     fn check_url(&self, url: &str) -> io::Result<()> {
         self.inner.check_url(url)
     }
@@ -106,8 +111,8 @@ impl Kernel for ClockKernel {
     }
 }
 
-/// Runs `date '+FORMAT'` with the clock fixed `secs` seconds after the epoch.
-fn date_at(secs: u64, format: &str) -> String {
+/// Runs `script` with the clock fixed `secs` seconds after the epoch.
+fn run_at(secs: u64, script: &str) -> String {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -119,10 +124,15 @@ fn date_at(secs: u64, format: &str) -> String {
             inner,
             now: UNIX_EPOCH + Duration::from_secs(secs),
         }));
-        shell.run(&format!("date -u '+{format}'")).await
+        shell.run(script).await
     }));
-    assert_eq!(out.status, 0, "date at {secs}: {}", out.stderr);
+    assert_eq!(out.status, 0, "{script} at {secs}: {}", out.stderr);
     out.stdout
+}
+
+/// Runs `date '+FORMAT'` with the clock fixed `secs` seconds after the epoch.
+fn date_at(secs: u64, format: &str) -> String {
+    run_at(secs, &format!("date -u '+{format}'"))
 }
 
 const FORMAT: &str = "%F %T %a %j %u %s";
@@ -177,4 +187,20 @@ fn twelve_hour_fields_and_month_names_at_a_fixed_instant() {
         date_at(4107542400, "%A %B %e %I %p %y %D %R"),
         "Monday March  1 12 AM 00 03/01/00 00:00\n"
     );
+}
+
+#[test]
+fn ls_shows_the_time_within_180_days_and_the_year_beyond() {
+    const MODIFIED: u64 = 981173106; // 2001-02-03 04:05:06
+    const LIMIT: u64 = 180 * 86400;
+    for (now, expected) in [
+        (MODIFIED, "Feb  3 04:05"),
+        (MODIFIED + LIMIT, "Feb  3 04:05"),
+        (MODIFIED + LIMIT + 1, "Feb  3  2001"),
+        (MODIFIED - LIMIT, "Feb  3 04:05"),
+        (MODIFIED - LIMIT - 1, "Feb  3  2001"),
+    ] {
+        let line = run_at(now, &format!("cd /tmp; touch -d @{MODIFIED} f; ls -l f"));
+        assert!(line.ends_with(&format!(" {expected} f\n")), "{now}: {line}");
+    }
 }

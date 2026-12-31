@@ -1,7 +1,4 @@
-use std::future::Future;
 use std::pin::Pin;
-
-use tokio::io::AsyncWriteExt;
 
 use crate::commands::CommandResult;
 use crate::os::{Kernel, Process};
@@ -240,9 +237,6 @@ fn parse_unary(args: &[String], pos: &mut usize) -> Result<Expr, String> {
 }
 
 fn parse_primary(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    if *pos >= args.len() {
-        return Ok(Expr::True);
-    }
     let tok = &args[*pos];
     match tok.as_str() {
         "-name" => {
@@ -326,73 +320,57 @@ fn need_arg(args: &[String], pos: &mut usize) -> Result<String, String> {
     Ok(v)
 }
 
-fn eval_expr(
-    expr: &Expr,
+fn eval_expr<'a>(
+    expr: &'a Expr,
     path: &str,
     name: &str,
     st: &crate::os::FileStat,
     is_empty_dir: bool,
-    delete_hit: &mut bool,
-) -> (bool, bool) {
-    // Returns (matched, has_action), and sets `delete_hit` when evaluation
-    // reaches -delete.
+    reached: &mut Vec<&'a Expr>,
+) -> bool {
+    // Returns whether `expr` matched, and adds each action that evaluation
+    // reaches to `reached`, in order.
     match expr {
-        Expr::True => (true, false),
-        Expr::Name(pat) => (glob_match(pat.as_bytes(), name.as_bytes()), false),
-        Expr::IName(pat) => (glob_match_icase(pat, name), false),
-        Expr::Path(pat) => (glob_match(pat.as_bytes(), path.as_bytes()), false),
-        Expr::Type(c) => {
-            let m = match c {
-                'f' => st.is_file,
-                'd' => st.is_dir,
-                'l' => st.is_symlink,
-                'p' => st.is_fifo,
-                's' => st.is_socket,
-                _ => false,
-            };
-            (m, false)
-        }
+        Expr::True => true,
+        Expr::Name(pat) => glob_match(pat.as_bytes(), name.as_bytes()),
+        Expr::IName(pat) => glob_match_icase(pat, name),
+        Expr::Path(pat) => glob_match(pat.as_bytes(), path.as_bytes()),
+        Expr::Type(c) => match c {
+            'f' => st.is_file,
+            'd' => st.is_dir,
+            'l' => st.is_symlink,
+            'p' => st.is_fifo,
+            's' => st.is_socket,
+            _ => false,
+        },
         Expr::Empty => {
-            let m = if st.is_file {
+            if st.is_file {
                 st.len == 0
             } else if st.is_dir {
                 is_empty_dir
             } else {
                 false
-            };
-            (m, false)
-        }
-        Expr::Not(inner) => {
-            let (m, p) = eval_expr(inner, path, name, st, is_empty_dir, delete_hit);
-            (!m, p)
-        }
-        Expr::And(a, b) => {
-            let (ma, pa) = eval_expr(a, path, name, st, is_empty_dir, delete_hit);
-            if !ma {
-                return (false, pa);
             }
-            let (mb, pb) = eval_expr(b, path, name, st, is_empty_dir, delete_hit);
-            (mb, pa || pb)
+        }
+        Expr::Not(inner) => !eval_expr(inner, path, name, st, is_empty_dir, reached),
+        Expr::And(a, b) => {
+            eval_expr(a, path, name, st, is_empty_dir, reached)
+                && eval_expr(b, path, name, st, is_empty_dir, reached)
         }
         Expr::Or(a, b) => {
-            let (ma, pa) = eval_expr(a, path, name, st, is_empty_dir, delete_hit);
-            if ma {
-                return (true, pa);
-            }
-            let (mb, pb) = eval_expr(b, path, name, st, is_empty_dir, delete_hit);
-            (mb, pa || pb)
+            eval_expr(a, path, name, st, is_empty_dir, reached)
+                || eval_expr(b, path, name, st, is_empty_dir, reached)
         }
         Expr::Size(cmp, n, unit) => {
             let units = st.len.div_ceil(*unit);
-            let m = match cmp {
+            match cmp {
                 Cmp::Lt => units < *n,
                 Cmp::Eq => units == *n,
                 Cmp::Gt => units > *n,
-            };
-            (m, false)
+            }
         }
         Expr::Age(cmp, base, window, now) => {
-            let m = matches!((st.modified, now), (Some(mtime), Some(now)) if {
+            matches!((st.modified, now), (Some(mtime), Some(now)) if {
                 let age = match now.duration_since(mtime) {
                     Ok(d) => d.as_secs_f64(),
                     Err(e) => -e.duration().as_secs_f64(),
@@ -402,17 +380,17 @@ fn eval_expr(
                     Cmp::Eq => age > *base - *window && age <= *base,
                     Cmp::Gt => age > *base,
                 }
-            });
-            (m, false)
+            })
         }
         Expr::Newer(_, reference) => {
-            let m = matches!((st.modified, reference), (Some(t), Some(r)) if t > *r);
-            (m, false)
+            matches!((st.modified, reference), (Some(t), Some(r)) if t > *r)
         }
-        Expr::Print | Expr::Print0 | Expr::Exec(..) => (true, true),
-        Expr::Delete => {
-            *delete_hit = true;
-            (true, true)
+        // Every action counts as true, even one that fails, so `visit` can run
+        // them after evaluation. To use an action's result here, it would have
+        // to run during evaluation.
+        Expr::Print | Expr::Print0 | Expr::Exec(..) | Expr::Delete => {
+            reached.push(expr);
+            true
         }
     }
 }
@@ -433,6 +411,22 @@ fn has_action(expr: &Expr) -> bool {
         Expr::Not(e) => has_action(e),
         Expr::And(a, b) | Expr::Or(a, b) => has_action(a) || has_action(b),
         _ => false,
+    }
+}
+
+/// Each `-exec ... {} +` command of an expression, with the paths that reached it.
+type ExecPlus<'a> = Vec<(&'a Vec<String>, Vec<String>)>;
+
+/// Add the `-exec ... {} +` commands in `expr` to `out`, in expression order.
+fn collect_exec_plus<'a>(expr: &'a Expr, out: &mut ExecPlus<'a>) {
+    match expr {
+        Expr::Exec(cmd, true) => out.push((cmd, Vec::new())),
+        Expr::Not(e) => collect_exec_plus(e, out),
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            collect_exec_plus(a, out);
+            collect_exec_plus(b, out);
+        }
+        _ => {}
     }
 }
 
@@ -561,8 +555,8 @@ pub fn builtin_find<'a>(
         let mut failed = false;
         let mut w = io::stdout()?;
         let mut ew = io::stderr().ok();
-        let mut exec_plus_matches: Vec<String> = Vec::new();
-        let mut exec_plus_cmd: Option<Vec<String>> = None;
+        let mut exec_plus = ExecPlus::new();
+        collect_exec_plus(&expr, &mut exec_plus);
 
         for start_path in &paths {
             walk(
@@ -577,20 +571,20 @@ pub fn builtin_find<'a>(
                 0,
                 default_print,
                 depth_first,
-                &mut exec_plus_matches,
-                &mut exec_plus_cmd,
+                &mut exec_plus,
                 &mut failed,
             )
             .await?;
         }
 
-        if let Some(cmd_template) = &exec_plus_cmd
-            && !exec_plus_matches.is_empty()
-        {
+        for (cmd_template, matches) in &exec_plus {
+            if matches.is_empty() {
+                continue;
+            }
             let mut parts: Vec<String> = Vec::new();
-            for a in cmd_template {
+            for a in *cmd_template {
                 if a == "{}" {
-                    parts.extend(exec_plus_matches.iter().cloned());
+                    parts.extend(matches.iter().cloned());
                 } else {
                     parts.push(a.clone());
                 }
@@ -626,8 +620,7 @@ fn walk<'a>(
     depth: usize,
     default_print: bool,
     depth_first: bool,
-    exec_plus_matches: &'a mut Vec<String>,
-    exec_plus_cmd: &'a mut Option<Vec<String>>,
+    exec_plus: &'a mut ExecPlus<'_>,
     failed: &'a mut bool,
 ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + 'a>> {
     Box::pin(async move {
@@ -646,8 +639,7 @@ fn walk<'a>(
                 &st,
                 expr,
                 default_print,
-                exec_plus_matches,
-                exec_plus_cmd,
+                exec_plus,
                 failed,
             )
             .await?;
@@ -678,8 +670,7 @@ fn walk<'a>(
                     depth + 1,
                     default_print,
                     depth_first,
-                    exec_plus_matches,
-                    exec_plus_cmd,
+                    exec_plus,
                     failed,
                 )
                 .await?;
@@ -696,8 +687,7 @@ fn walk<'a>(
                 &st,
                 expr,
                 default_print,
-                exec_plus_matches,
-                exec_plus_cmd,
+                exec_plus,
                 failed,
             )
             .await?;
@@ -718,8 +708,7 @@ async fn visit(
     st: &crate::os::FileStat,
     expr: &Expr,
     default_print: bool,
-    exec_plus_matches: &mut Vec<String>,
-    exec_plus_cmd: &mut Option<Vec<String>>,
+    exec_plus: &mut ExecPlus<'_>,
     failed: &mut bool,
 ) -> std::io::Result<()> {
     let name = path
@@ -738,25 +727,14 @@ async fn visit(
         false
     };
 
-    let mut delete_hit = false;
-    let (matched, has_act) = eval_expr(expr, path, name, st, is_empty_dir, &mut delete_hit);
-    if matched {
-        if has_act {
-            do_actions(
-                os,
-                proc,
-                w,
-                ew,
-                expr,
-                path,
-                exec_plus_matches,
-                exec_plus_cmd,
-            )
-            .await?;
-        } else if default_print {
-            w.write_all(path.as_bytes()).await?;
-            w.write_all(b"\n").await?;
-        }
+    let mut reached = Vec::new();
+    let matched = eval_expr(expr, path, name, st, is_empty_dir, &mut reached);
+    for action in &reached {
+        do_actions(proc, w, ew, action, path, exec_plus).await?;
+    }
+    if matched && default_print {
+        w.write_all(path.as_bytes()).await?;
+        w.write_all(b"\n").await?;
     }
 
     // Like GNU find, -delete leaves the starting point "." in place and
@@ -765,6 +743,7 @@ async fn visit(
         path.trim_end_matches('/').rsplit('/').next(),
         Some("." | "..")
     );
+    let delete_hit = reached.iter().any(|a| matches!(a, Expr::Delete));
     if delete_hit && path != "." {
         let removed = if dot {
             Err(std::io::Error::other("Invalid argument"))
@@ -781,16 +760,13 @@ async fn visit(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn do_actions<'a>(
-    os: &'a dyn Kernel,
     proc: &'a mut Process,
     w: &'a mut crate::os::FdWriter,
     ew: &'a mut Option<crate::os::FdWriter>,
     expr: &'a Expr,
     path: &'a str,
-    exec_plus_matches: &'a mut Vec<String>,
-    exec_plus_cmd: &'a mut Option<Vec<String>>,
+    exec_plus: &'a mut ExecPlus<'_>,
 ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + 'a>> {
     Box::pin(async move {
         match expr {
@@ -804,8 +780,11 @@ fn do_actions<'a>(
             }
             Expr::Exec(cmd_template, plus) => {
                 if *plus {
-                    *exec_plus_cmd = Some(cmd_template.clone());
-                    exec_plus_matches.push(path.to_string());
+                    for (cmd, matches) in exec_plus.iter_mut() {
+                        if std::ptr::eq(*cmd, cmd_template) {
+                            matches.push(path.to_string());
+                        }
+                    }
                 } else {
                     let parts: Vec<String> = cmd_template
                         .iter()
@@ -830,23 +809,6 @@ fn do_actions<'a>(
                         ew.write_all(sub.captured_stderr.as_bytes()).await?;
                     }
                 }
-            }
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                do_actions(os, proc, w, ew, a, path, exec_plus_matches, exec_plus_cmd).await?;
-                do_actions(os, proc, w, ew, b, path, exec_plus_matches, exec_plus_cmd).await?;
-            }
-            Expr::Not(inner) => {
-                do_actions(
-                    os,
-                    proc,
-                    w,
-                    ew,
-                    inner,
-                    path,
-                    exec_plus_matches,
-                    exec_plus_cmd,
-                )
-                .await?;
             }
             _ => {}
         }
