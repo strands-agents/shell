@@ -1,6 +1,7 @@
 status: 7
 stderr: empty
 --- stdout
+kept
 bye 3
 child 3
 top
