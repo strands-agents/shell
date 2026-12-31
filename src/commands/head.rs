@@ -1,3 +1,4 @@
+use crate::os::FdReader;
 use crate::prelude::*;
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -36,28 +37,28 @@ async fn cmd_head(os: &dyn Kernel, args: &[String]) -> CommandResult {
     let mut w = io::stdout()?;
     if let Some(path) = &file {
         let fd = io::open(os, path, OpenFlags::read()).await?;
-        let reader = io::take_reader(fd)?;
-        return write_head(reader, n, bytes, all_but_last, &mut w).await;
+        let mut reader = io::take_reader(fd)?;
+        return write_head(&mut reader, n, bytes, all_but_last, &mut w).await;
     }
 
     // `io::stdin` takes fd 0 out of the process. Put the remaining input back so a later
     // command (or the rest of a substitution's caller) can still read it. `take(c)` requests
-    // only `c` bytes; leftover channel data stays in the reader and is restored with it.
+    // only `c` bytes and `read_line_bytes` stops after each line; leftover channel data stays in the
+    // reader and is restored with it.
     let mut reader = io::stdin()?;
     let status = write_head(&mut reader, n, bytes, all_but_last, &mut w).await;
     io::with_process(|p| p.restore_fd(0, reader.into_fd_kind()));
     status
 }
 
-async fn write_head<R, W>(
-    reader: R,
+async fn write_head<W>(
+    reader: &mut FdReader,
     n: usize,
     bytes: Option<u64>,
     all_but_last: bool,
     w: &mut W,
 ) -> CommandResult
 where
-    R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     if let Some(c) = bytes {
@@ -67,17 +68,16 @@ where
         tokio::io::copy(&mut reader.take(c), &mut *w).await?;
         return Ok(0);
     }
-    let mut reader = BufReader::new(reader);
     if all_but_last {
-        return write_all_but_last_lines(reader, n, w).await;
+        return write_all_but_last_lines(BufReader::new(reader), n, w).await;
     }
-    let mut line = String::new();
+    let mut line = Vec::new();
     for _ in 0..n {
         line.clear();
-        if reader.read_line(&mut line).await? == 0 {
+        if reader.read_line_bytes(&mut line).await? == 0 {
             break;
         }
-        w.write_all(line.as_bytes()).await?;
+        w.write_all(&line).await?;
     }
     Ok(0)
 }

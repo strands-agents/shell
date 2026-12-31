@@ -1347,6 +1347,31 @@ impl FdReader {
         self
     }
 
+    /// Read through the next `\n` onto `line` and return the number of bytes read, 0 at end of
+    /// input. The bytes after the `\n` stay unread, so the next user of the fd gets them.
+    pub(crate) async fn read_line_bytes(&mut self, line: &mut Vec<u8>) -> io::Result<usize> {
+        let start = line.len();
+        loop {
+            if let FdKind::ChannelReader { buf, .. } = &mut self.kind {
+                let end = buf.iter().position(|b| *b == b'\n').map(|i| i + 1);
+                line.extend_from_slice(&buf.split_to(end.unwrap_or(buf.len())));
+                if end.is_some() {
+                    break;
+                }
+            }
+            // One byte at a time waits for the next chunk, whose rest is then in `buf`.
+            let mut byte = [0];
+            if tokio::io::AsyncReadExt::read(self, &mut byte).await? == 0 {
+                break;
+            }
+            line.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        Ok(line.len() - start)
+    }
+
     /// Consume this reader and return the underlying FdKind.
     pub fn into_fd_kind(self) -> FdKind {
         self.kind

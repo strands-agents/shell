@@ -6629,6 +6629,16 @@ expect!(
     "abcd"
 );
 expect!(
+    head_lines_leave_rest_of_redirected_file,
+    "printf '1\\n2\\n3\\n' > /tmp/hs; { head -n 1; echo --; cat; } < /tmp/hs",
+    "1\n--\n2\n3"
+);
+expect!(
+    head_lines_keep_invalid_utf8,
+    "printf '\\377x\\ny\\n' | head -n 1 | wc -c | tr -d ' '",
+    "3"
+);
+expect!(
     head_lines_all_but_last_from_file,
     "printf 'a\\nb\\nc\\nd\\n' > /tmp/hn; head -n -2 /tmp/hn",
     "a\nb"
