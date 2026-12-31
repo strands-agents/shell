@@ -176,7 +176,7 @@ shell = strands_shell.Shell(
 | `access` | URLs not in `allowed_urls` |
 |---|---|
 | `"deny"` | Refused. With no `allowed_urls`, the shell has no network access. |
-| `"public"` (default) | Public addresses only. Private, loopback, link-local and cloud metadata addresses are refused. |
+| `"public"` (default) | Public addresses only. Private addresses, RFC 6598 shared addresses (`100.64.0.0/10`), loopback, link-local and cloud metadata addresses are refused. |
 | `"all"` | Every `http://` and `https://` URL, with no address checks. Use it only when something outside the shell limits what it can reach. It takes no `allowed_urls`. |
 
 ```python
