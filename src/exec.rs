@@ -2945,6 +2945,10 @@ async fn execute_item(
                     }
                 }
                 aside.capture();
+                // `2>&1` leaves both streams at one sink, which then takes their writes in order.
+                if sinks[0] == sinks[1] {
+                    aside.merge_streams();
+                }
                 let inner_cl = vec![(*item.clone(), None)];
                 let (captured, result) =
                     Box::pin(run_capturing_status(os.clone(), aside.proc, &inner_cl)).await;
@@ -3646,6 +3650,58 @@ async fn run_special_redirected(
     .unwrap_or(Ok(1))
 }
 
+/// Where a redirection leaves one of a command's two output streams.
+#[derive(Clone, Copy, PartialEq)]
+enum StreamSink {
+    /// fd 1's destination before any redirection.
+    Stdout,
+    /// fd 2's destination before any redirection.
+    Stderr,
+    /// The `n`th target the redirections open.
+    Opened(usize),
+}
+
+/// The place of `fd` among the two output streams, or `None` for another fd.
+fn stream_index(fd: os::Fd) -> Option<usize> {
+    match fd {
+        STDOUT => Some(0),
+        STDERR => Some(1),
+        _ => None,
+    }
+}
+
+/// Whether `redirects` leave stdout and stderr at one sink, as `2>&1` does. A boundary that
+/// buffers the two streams then keeps their writes in order.
+fn merged_streams(redirects: &[(Redirect, String)]) -> bool {
+    let mut sinks = [StreamSink::Stdout, StreamSink::Stderr];
+    let mut opened = 0;
+    for (redirect, target) in redirects {
+        match redirect {
+            Redirect::Write(fd, _) | Redirect::Append(fd, _) | Redirect::Clobber(fd, _) => {
+                if let Some(index) = stream_index(*fd) {
+                    sinks[index] = StreamSink::Opened(opened);
+                }
+                opened += 1;
+            }
+            // `>&word` opens `word` and sends both streams there.
+            Redirect::DupWrite(fd, _) if names_file(target) => {
+                if *fd == STDOUT {
+                    sinks = [StreamSink::Opened(opened), StreamSink::Opened(opened)];
+                }
+                opened += 1;
+            }
+            Redirect::DupWrite(fd, _) | Redirect::DupRead(fd, _) => {
+                let source = target.parse::<os::Fd>().ok().and_then(stream_index);
+                if let (Some(index), Some(source)) = (stream_index(*fd), source) {
+                    sinks[index] = sinks[source];
+                }
+            }
+            _ => {}
+        }
+    }
+    sinks[0] == sinks[1]
+}
+
 /// Run `body` in the current shell with expanded redirections applied to its I/O.
 ///
 /// Returns `None`, without running `body`, when a redirection fails.
@@ -3703,6 +3759,10 @@ where
     aside.fd(STDERR);
     aside.err_tx();
     aside.capture();
+    // `2>&1` leaves both streams at one sink, which then takes their writes in order.
+    if merged_streams(&redirects) {
+        aside.merge_streams();
+    }
     // A stream that ends at a writer streams there while the body runs. One that ends at a
     // stand-in is captured, within the output limit, and passed on after the body ends.
     for fd in [STDOUT, STDERR] {
@@ -3773,6 +3833,7 @@ struct SetAside<'p> {
     fds: Vec<(os::Fd, Option<TakenFd>)>,
     err_tx: Option<Option<tokio::sync::mpsc::Sender<Bytes>>>,
     capture: Option<(bool, String, String)>,
+    stderr_with_stdout: Option<bool>,
 }
 
 impl<'p> SetAside<'p> {
@@ -3782,6 +3843,7 @@ impl<'p> SetAside<'p> {
             fds: Vec::new(),
             err_tx: None,
             capture: None,
+            stderr_with_stdout: None,
         }
     }
 
@@ -3802,6 +3864,11 @@ impl<'p> SetAside<'p> {
         let output = std::mem::take(&mut self.proc.captured_output);
         let stderr = std::mem::take(&mut self.proc.captured_stderr);
         self.capture = Some((capture, output, stderr));
+    }
+
+    /// Send stderr to stdout's sink while the body runs, so the two streams keep one order.
+    fn merge_streams(&mut self) {
+        self.stderr_with_stdout = Some(std::mem::replace(&mut self.proc.stderr_with_stdout, true));
     }
 
     /// Put everything back, and return the stdout and stderr captured meanwhile.
@@ -3829,6 +3896,9 @@ impl Drop for SetAside<'_> {
             self.proc.capture = capture;
             self.proc.captured_output = output;
             self.proc.captured_stderr = stderr;
+        }
+        if let Some(stderr_with_stdout) = self.stderr_with_stdout.take() {
+            self.proc.stderr_with_stdout = stderr_with_stdout;
         }
     }
 }
@@ -4446,11 +4516,26 @@ async fn run_pipeline(
             } else {
                 io_proc.set_channel_writer(STDOUT, out_tx);
             }
-            let caller_stderr = shell_proc.inherit_channel_writer(STDERR, &mut io_proc);
-            if !caller_stderr {
-                io_proc.set_channel_writer(STDERR, err_tx.clone());
-            }
-            shell_proc.set_err_tx(err_tx);
+            let caller_stderr = if shell_proc.stderr_with_stdout {
+                // fd 2 ends where fd 1 does: both streams share fd 1's channel, so the drain
+                // sees their writes in one order.
+                match io_proc.channel_writer(STDOUT) {
+                    Some(tx) => {
+                        io_proc.set_channel_writer(STDERR, tx.clone());
+                        shell_proc.set_err_tx(tx);
+                    }
+                    None => shell_proc.clear_err_tx(),
+                }
+                drop(err_tx);
+                false
+            } else {
+                let caller_stderr = shell_proc.inherit_channel_writer(STDERR, &mut io_proc);
+                if !caller_stderr {
+                    io_proc.set_channel_writer(STDERR, err_tx.clone());
+                }
+                shell_proc.set_err_tx(err_tx);
+                caller_stderr
+            };
 
             // Apply redirects to the io_proc so builtins see them
             if let Err(e) = apply_redirects(&os, &mut io_proc, &expanded_redirects[0]).await {
@@ -4704,6 +4789,11 @@ async fn run_pipeline(
         if let Some(tx) = procs[i].stderr_channel() {
             procs[i].set_err_tx(tx);
         }
+        // `2>&1` on the stage leaves both streams at one sink, which then takes their writes in
+        // order, whichever way the stage buffers them.
+        if merged_streams(redirs) {
+            procs[i].stderr_with_stdout = true;
+        }
     }
 
     // Spawn each stage as a tokio task with CURRENT_PROCESS set
@@ -4824,6 +4914,11 @@ async fn run_pipeline(
                             state_proc.depth += 1;
                         }
                         state_proc.capture = true;
+                        // A stage whose fd 2 ends at fd 1's sink writes both streams to one
+                        // buffer, so they reach the sink in the order they were written.
+                        if state_proc.stderr_with_stdout {
+                            state_proc.clear_err_tx();
+                        }
                         // Transfer stdin from child (CURRENT_PROCESS) so the
                         // function body's commands can read pipeline input.
                         CURRENT_PROCESS.with(|p| {

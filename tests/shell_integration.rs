@@ -1342,6 +1342,58 @@ fn redir_dup_write_to_stderr() {
     }));
 }
 
+// With `2>&1`, a stream that buffers its output must keep the order its writes were made in,
+// as bash does, at whichever boundary the redirect sits: a group, a function, a subshell, a
+// loop, a child shell. Expected outputs are bash's.
+#[test]
+fn redir_stderr_shares_stdout_order() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (cmd, stdout) in [
+            ("{ echo o1; echo e1 >&2; echo o2; } 2>&1", "o1\ne1\no2\n"),
+            (
+                "{ echo o1; echo e1 >&2; echo o2; } 2>&1 | cat",
+                "o1\ne1\no2\n",
+            ),
+            (
+                "f(){ echo o1; echo e1 >&2; echo o2; }; f > out 2>&1; cat out",
+                "o1\ne1\no2\n",
+            ),
+            (
+                r#"f(){ echo o1; echo e1 >&2; echo o2; }; x=$(f 2>&1); echo "$x""#,
+                "o1\ne1\no2\n",
+            ),
+            (
+                "( echo o1; echo e1 >&2; echo o2 ) 2>&1 | cat",
+                "o1\ne1\no2\n",
+            ),
+            (
+                "for i in 1 2; do echo o$i; echo e$i >&2; done 2>&1 | cat",
+                "o1\ne1\no2\ne2\n",
+            ),
+            (
+                r#"sh -c "echo o1; echo e1 >&2; echo o2" 2>&1 | cat"#,
+                "o1\ne1\no2\n",
+            ),
+            (
+                "{ echo o1; echo e1 >&2; echo o2; } > out 2>&1; cat out",
+                "o1\ne1\no2\n",
+            ),
+            // A later redirect still wins: `2>&1 > out` sends stderr to the caller and stdout to
+            // the file, and `> out` alone leaves stderr with the caller.
+            (
+                "{ echo o1; echo e1 >&2; echo o2; } 2>&1 > out; cat out",
+                "e1\no1\no2\n",
+            ),
+        ] {
+            let out = Shell::builder().build().unwrap().run(cmd).await;
+            assert_eq!(out.stdout, stdout, "stdout of {cmd}");
+            assert_eq!(out.stderr, "", "stderr of {cmd}");
+            assert_eq!(out.status, 0, "status of {cmd}");
+        }
+    }));
+}
+
 // Fd close: 1>&-
 #[test]
 fn redir_fd_close() {

@@ -312,6 +312,9 @@ pub struct Process {
     pub captured_output: String,
     /// Captured stderr output (populated when capture=true).
     pub captured_stderr: String,
+    /// Whether fd 2 ends at fd 1's destination, as `2>&1` leaves it. Both streams then take one
+    /// route — the captured stdout, or the channel fd 1 writes to — so their writes keep one order.
+    pub(crate) stderr_with_stdout: bool,
     /// Trap handlers (signal name → command string).
     pub traps: HashMap<String, String>,
     /// File creation mask.
@@ -538,6 +541,7 @@ impl Process {
             capture: false,
             captured_output: String::new(),
             captured_stderr: String::new(),
+            stderr_with_stdout: false,
             traps: HashMap::new(),
             umask: 0o022,
             host_writes: Default::default(),
@@ -594,6 +598,7 @@ impl Process {
             capture: false,
             captured_output: String::new(),
             captured_stderr: String::new(),
+            stderr_with_stdout: false,
             traps: HashMap::new(),
             umask: 0o022,
             host_writes: Default::default(),
@@ -710,6 +715,7 @@ impl Process {
             capture: self.capture,
             captured_output: String::new(),
             captured_stderr: String::new(),
+            stderr_with_stdout: self.stderr_with_stdout,
             traps: self.traps.clone(),
             umask: self.umask,
             host_writes: self.host_writes.clone(),
@@ -923,6 +929,10 @@ impl Process {
     pub(crate) fn write_stderr(&mut self, text: &str) {
         if let Some(tx) = &self.err_tx {
             let _ = tx.try_send(Bytes::from(text.to_string()));
+        } else if self.stderr_with_stdout {
+            // fd 2 ends where fd 1 does, so the text takes fd 1's route and the two streams keep
+            // the order they were written in.
+            self.write_stdout(text);
         } else if self.capture {
             self.captured_stderr.push_str(text);
         } else {
