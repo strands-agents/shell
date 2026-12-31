@@ -752,13 +752,15 @@ fn collect_var_name(chars: &mut Input) -> String {
     if !name.is_empty() && chars.peek() == Some(&'[') {
         let mut lookahead = chars.clone();
         let mut subscript = String::new();
+        let mut open_brackets = 0;
         for ch in lookahead.by_ref() {
             subscript.push(ch);
-            if ch == ']' {
+            open_brackets += i32::from(ch == '[') - i32::from(ch == ']');
+            if open_brackets == 0 {
                 break;
             }
         }
-        if subscript.ends_with(']') {
+        if open_brackets == 0 {
             name.push_str(&subscript);
             *chars = lookahead;
         }

@@ -44,3 +44,4 @@ EOF
 cat <<EOF
 EOF)
 EOF
+echo "[$(echo ${unset[$((${#unset[@]} + 1))]})]"
