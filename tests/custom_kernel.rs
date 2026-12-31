@@ -32,7 +32,8 @@ struct Tree {
 
 /// An in-memory backend. Paths under `/ro` refuse writes. Paths under
 /// `/work/sealed` refuse lookups and writes, and paths under `/work/blind`
-/// refuse lookups only.
+/// refuse lookups only. `/closed` refuses a lookup of itself, not of what is
+/// below it, and `/alias` is a symlink to it.
 struct MemKernel {
     tree: Arc<Mutex<Tree>>,
 }
@@ -40,13 +41,14 @@ struct MemKernel {
 impl MemKernel {
     fn new() -> Arc<Self> {
         let mut tree = Tree::default();
-        for dir in ["/", "/work", "/ro"] {
+        for dir in ["/", "/work", "/ro", "/closed", "/closed/home"] {
             tree.dirs.insert(dir.to_string());
         }
         tree.files
             .insert("/work/notes.txt".into(), b"alpha\nbeta\n".to_vec());
         tree.files
             .insert("/ro/fixed.txt".into(), b"fixed\n".to_vec());
+        tree.files.insert("/closed/home/a.txt".into(), Vec::new());
         Arc::new(Self {
             tree: Arc::new(Mutex::new(tree)),
         })
@@ -78,7 +80,16 @@ fn under(path: &str, root: &str) -> bool {
 }
 
 fn lookup_refused(path: &str) -> bool {
-    under(path, "/work/sealed") || under(path, "/work/blind")
+    under(path, "/work/sealed") || under(path, "/work/blind") || path == "/closed"
+}
+
+/// The absolute path that `path` names, with `/alias` followed.
+fn located(proc: &Process, path: &str) -> io::Result<String> {
+    let abs = vfs::absolute(&proc.cwd, path)?;
+    if under(&abs, "/alias") {
+        return Ok(abs.replacen("/alias", "/closed", 1));
+    }
+    Ok(abs)
 }
 
 fn refused(path: &str) -> io::Error {
@@ -181,7 +192,7 @@ impl Kernel for MemKernel {
     }
 
     async fn stat(&self, proc: &Process, path: &str) -> FileStat {
-        let Ok(abs) = vfs::absolute(&proc.cwd, path) else {
+        let Ok(abs) = located(proc, path) else {
             return FileStat::default();
         };
         let tree = self.tree.lock().unwrap();
@@ -216,7 +227,7 @@ impl Kernel for MemKernel {
     }
 
     async fn canonicalize(&self, proc: &Process, path: &str) -> io::Result<PathBuf> {
-        let abs = vfs::absolute(&proc.cwd, path)?;
+        let abs = located(proc, path)?;
         if lookup_refused(&abs) {
             Err(refused(&abs))
         } else if self.stat(proc, &abs).await.exists {
@@ -290,8 +301,14 @@ impl Kernel for MemKernel {
         Err(io::Error::new(io::ErrorKind::Unsupported, "no symlinks"))
     }
 
-    async fn read_link(&self, _proc: &Process, _path: &str) -> io::Result<String> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "no symlinks"))
+    async fn read_link(&self, proc: &Process, path: &str) -> io::Result<String> {
+        match located(proc, path)?.as_str() {
+            path if lookup_refused(path) => Err(refused(path)),
+            "/closed/home/link" => Ok("a.txt".into()),
+            "/closed/home/out" => Ok("/work/sealed/x".into()),
+            "/closed/up" => Ok("/../work".into()),
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, "no symlinks")),
+        }
     }
 
     async fn set_permissions(&self, _proc: &Process, _path: &str, _mode: u32) -> io::Result<()> {
@@ -766,6 +783,58 @@ fn mkdir_p_looks_up_each_ancestor_once() {
         assert_eq!(kernel.lookups_of(path), 1, "{kind} {path}");
     }
     assert_eq!(kernel.lookups_of("/work"), 2, "existing /work");
+}
+
+#[test]
+fn a_refused_parent_is_not_a_missing_one() {
+    let kernel = MemKernel::new();
+    let mut shell = shell_over(&kernel);
+    let refused = "Permission denied";
+    let missing = "No such file or directory";
+    block_on(async {
+        for (args, printed) in [
+            ("a.txt", Ok("/closed/home/a.txt")),
+            ("-e link", Ok("/closed/home/a.txt")),
+            ("-m link/x", Ok("/closed/home/a.txt/x")),
+            ("../home/new", Ok("/closed/home/new")),
+            ("-e new", Err(missing)),
+            ("new/x", Err(missing)),
+            // the real path of a refused parent that is a symlink
+            ("/alias/home/a.txt", Ok("/closed/home/a.txt")),
+            ("-s /alias/home/link", Ok("/alias/home/link")),
+            // a symlink to a refused path
+            ("link out", Err(refused)),
+            ("/closed/up", Ok("/work")),
+            ("-s out", Ok("/closed/home/out")),
+            // what follows a refused parent decides, and `..` needs its real path
+            ("/work/sealed", Ok("/work/sealed")),
+            ("-e /work/sealed", Err(refused)),
+            ("/work/sealed/x/y", Err(refused)),
+            ("-s /work/sealed/x/y", Ok("/work/sealed/x/y")),
+            ("/closed/../work", Err(refused)),
+            ("-m /closed/../work", Ok("/work")),
+        ] {
+            let out = shell
+                .run(&format!("cd /closed/home && realpath {args}"))
+                .await;
+            match printed {
+                Ok(path) => assert_eq!(
+                    (out.status, out.stdout.trim_end(), out.stderr.as_str()),
+                    (0, path, ""),
+                    "{args}"
+                ),
+                Err(why) => {
+                    assert_eq!(out.status, 1, "{args}");
+                    assert!(out.stderr.contains(why), "{args}: {}", out.stderr);
+                }
+            }
+        }
+
+        let out = shell
+            .run("cd /closed/home && cd \"$(dirname \"$(readlink -f /alias/home/a.txt)\")\" && pwd")
+            .await;
+        assert_eq!((out.status, out.stdout.as_str()), (0, "/closed/home\n"));
+    });
 }
 
 #[test]

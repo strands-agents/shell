@@ -29,6 +29,7 @@ pub(super) enum CanonError {
     NotFound,
     NotDir,
     Loop,
+    Refused,
 }
 
 impl std::fmt::Display for CanonError {
@@ -37,6 +38,7 @@ impl std::fmt::Display for CanonError {
             CanonError::NotFound => "No such file or directory",
             CanonError::NotDir => "Not a directory",
             CanonError::Loop => "Too many levels of symbolic links",
+            CanonError::Refused => "Permission denied",
         })
     }
 }
@@ -99,6 +101,10 @@ pub(super) async fn resolve(os: &dyn Kernel, path: &str) -> Option<String> {
 /// Fails when `mode` requires a component that is missing, a non-directory
 /// is used as a directory, or symlinks loop.
 ///
+/// A parent that the kernel refuses to look up counts as a directory, and the
+/// first directory below it gives the real path of both. With no such
+/// directory, a refused parent keeps its name, even where it is a symlink.
+///
 /// With `follow_links` false, symlinks are kept as they are, but each one
 /// is still checked through its target, like `stat`, to see whether it
 /// exists and is a directory.
@@ -130,6 +136,8 @@ pub(super) async fn canonicalize(
     // How many trailing components of `resolved` do not exist. Past the first
     // one nothing below can exist, so (in Missing mode) they are not looked up.
     let mut missing = 0usize;
+    // Whether `resolved` holds a refused parent, which may be a symlink.
+    let mut unseen = false;
     // Lookups by absolute path, so a link met again costs no kernel call.
     let mut lookups: HashMap<String, Lookup> = HashMap::new();
     // Without following links, like GNU, the default mode needs a missing
@@ -155,6 +163,9 @@ pub(super) async fn canonicalize(
             continue;
         }
         if comp == ".." {
+            if unseen && mode != Mode::Missing {
+                return Err(CanonError::Refused);
+            }
             if !is_dir && mode != Mode::Missing {
                 return Err(not_dir_or_missing(missing));
             }
@@ -186,7 +197,9 @@ pub(super) async fn canonicalize(
                             is_dir: io::stat(os, &target).await.is_dir,
                             ..Lookup::default()
                         },
-                        Err(e) if e != CanonError::NotFound && mode != Mode::Missing => {
+                        Err(e @ (CanonError::NotDir | CanonError::Loop))
+                            if mode != Mode::Missing =>
+                        {
                             return Err(e);
                         }
                         // A dangling link counts as a missing component.
@@ -197,10 +210,19 @@ pub(super) async fn canonicalize(
                 st
             }
         };
+        let is_last = only_dots(&pending);
+        if st.refused && !is_last {
+            resolved.push(comp);
+            unseen = true;
+            is_dir = true;
+            continue;
+        }
         if !st.exists {
-            let is_last = only_dots(&pending);
             match mode {
                 Mode::Missing => {}
+                _ if st.refused && !lexical && (unseen || mode == Mode::Existing) => {
+                    return Err(CanonError::Refused);
+                }
                 Mode::AllButLast if is_last || lexical => {}
                 _ => return Err(CanonError::NotFound),
             }
@@ -228,6 +250,7 @@ pub(super) async fn canonicalize(
             let target = st.link_target.ok_or(CanonError::NotFound)?;
             if target.starts_with('/') {
                 resolved.clear();
+                unseen = false;
             }
             for c in components(&target).into_iter().rev() {
                 pending.push_front(c);
@@ -237,6 +260,14 @@ pub(super) async fn canonicalize(
         }
         resolved.push(comp);
         is_dir = st.is_dir;
+        if unseen
+            && is_dir
+            && follow_links
+            && let Ok(real) = io::canonicalize(os, &candidate).await
+        {
+            resolved = components(&real.to_string_lossy());
+            unseen = false;
+        }
     }
 
     Ok(join(&[], &resolved.join("/")))
@@ -263,6 +294,8 @@ struct Lookup {
     exists: bool,
     is_dir: bool,
     is_symlink: bool,
+    /// Whether the kernel refuses to look the path up.
+    refused: bool,
     /// The link's target; `None` if it is not a link or cannot be read.
     link_target: Option<String>,
 }
@@ -270,10 +303,14 @@ struct Lookup {
 async fn lookup(os: &dyn Kernel, path: &str) -> Lookup {
     let st = io::lstat(os, path).await;
     // Direct-bind metadata follows links, but read_link returns their stored target.
-    let link_target = io::read_link(os, path).await.ok();
+    let link = io::read_link(os, path).await;
+    let refused = matches!(&link, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+    let link_target = link.ok();
     let is_symlink = st.is_symlink || link_target.is_some();
+    let exists = st.exists || is_symlink;
     Lookup {
-        exists: st.exists || is_symlink,
+        exists,
+        refused: refused && !exists,
         is_dir: st.is_dir && !is_symlink,
         is_symlink,
         link_target,

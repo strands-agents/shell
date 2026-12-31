@@ -1622,6 +1622,10 @@ pub trait Kernel: Send + Sync {
     /// Create a symbolic link at `link` pointing to `target`.
     async fn symlink(&self, proc: &Process, target: &str, link: &str) -> io::Result<()>;
     /// Read the target of a symbolic link.
+    ///
+    /// `realpath` and `readlink -f` ask this of each folder of a path. They pass a folder that
+    /// fails with [`io::ErrorKind::PermissionDenied`], and take the real path of the first
+    /// folder below it from [`Kernel::canonicalize`]. Any other error means it is no link.
     async fn read_link(&self, proc: &Process, path: &str) -> io::Result<String>;
     /// Set Unix permission mode bits on a path.
     async fn set_permissions(&self, proc: &Process, path: &str, mode: u32) -> io::Result<()>;
