@@ -1653,8 +1653,10 @@ fn parse_command_line<'a>(
         let after_word = !pipeline_tokens.is_empty();
         let at_start = !after_word && result.last().is_none_or(|(_, c)| c.is_some());
 
-        // A compound command with no separator can stand before a stop word: `fi fi`
-        if is_stop(&tokens[i], stop, !after_word) {
+        // A compound command with no separator can stand before a stop word: `fi fi`, not `fi >f fi`
+        let after_target =
+            i >= 2 && is_redirect_token(&tokens[i - 2]) && is_word_token(&tokens[i - 1]);
+        if is_stop(&tokens[i], stop, !after_word && !after_target) {
             break;
         }
 

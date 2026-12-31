@@ -3989,7 +3989,7 @@ expect_streams!(
     a_substitution_that_does_not_parse_says_why,
     "x=$(echo a | ); echo \"[$x] $?\"",
     "[] 1\n",
-    "strands-shell: expected command after '|'\n"
+    "strands-shell: expected command\n"
 );
 
 expect_output!(
