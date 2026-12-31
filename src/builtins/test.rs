@@ -1,6 +1,7 @@
 use std::pin::Pin;
 
 use crate::commands::CommandResult;
+use crate::exec::MAX_EXPRESSION_NESTING;
 use crate::os::{ACCESS_R, ACCESS_W, ACCESS_X, Kernel, Process};
 
 pub fn builtin_test<'a>(
@@ -107,7 +108,7 @@ async fn parse_whole(
     proc: &Process,
 ) -> Result<Option<bool>, String> {
     let mut pos = 0;
-    let result = parse_or(args, &mut pos, os, proc).await?;
+    let result = parse_or(args, &mut pos, 0, os, proc).await?;
     if pos == args.len() {
         Ok(Some(result))
     } else if is_unsupported_unary_op(&args[pos - 1]) {
@@ -147,17 +148,19 @@ fn is_unsupported_unary_op(s: &str) -> bool {
     matches!(s, "-v" | "-R" | "-N" | "-o")
 }
 
+/// `depth` is how many `(` are open around this part of the expression.
 fn parse_or<'a>(
     args: &'a [String],
     pos: &'a mut usize,
+    depth: usize,
     os: &'a dyn Kernel,
     proc: &'a Process,
 ) -> Pin<Box<dyn Future<Output = Eval> + 'a>> {
     Box::pin(async move {
-        let mut result = parse_and(args, pos, os, proc).await?;
+        let mut result = parse_and(args, pos, depth, os, proc).await?;
         while *pos < args.len() && args[*pos] == "-o" {
             *pos += 1;
-            let rhs = parse_and(args, pos, os, proc).await?;
+            let rhs = parse_and(args, pos, depth, os, proc).await?;
             result = result || rhs;
         }
         Ok(result)
@@ -167,14 +170,15 @@ fn parse_or<'a>(
 fn parse_and<'a>(
     args: &'a [String],
     pos: &'a mut usize,
+    depth: usize,
     os: &'a dyn Kernel,
     proc: &'a Process,
 ) -> Pin<Box<dyn Future<Output = Eval> + 'a>> {
     Box::pin(async move {
-        let mut result = parse_not(args, pos, os, proc).await?;
+        let mut result = parse_not(args, pos, depth, os, proc).await?;
         while *pos < args.len() && args[*pos] == "-a" {
             *pos += 1;
-            let rhs = parse_not(args, pos, os, proc).await?;
+            let rhs = parse_not(args, pos, depth, os, proc).await?;
             result = result && rhs;
         }
         Ok(result)
@@ -184,20 +188,22 @@ fn parse_and<'a>(
 async fn parse_not<'a>(
     args: &'a [String],
     pos: &mut usize,
+    depth: usize,
     os: &'a dyn Kernel,
     proc: &'a Process,
 ) -> Eval {
     if *pos < args.len() && args[*pos] == "!" {
         *pos += 1;
-        Ok(!parse_primary(args, pos, os, proc).await?)
+        Ok(!parse_primary(args, pos, depth, os, proc).await?)
     } else {
-        parse_primary(args, pos, os, proc).await
+        parse_primary(args, pos, depth, os, proc).await
     }
 }
 
 async fn parse_primary<'a>(
     args: &'a [String],
     pos: &mut usize,
+    depth: usize,
     os: &'a dyn Kernel,
     proc: &'a Process,
 ) -> Eval {
@@ -206,8 +212,11 @@ async fn parse_primary<'a>(
     }
 
     if args[*pos] == "(" {
+        if depth == MAX_EXPRESSION_NESTING {
+            return Err("too many parentheses".to_string());
+        }
         *pos += 1;
-        let result = parse_or(args, pos, os, proc).await?;
+        let result = parse_or(args, pos, depth + 1, os, proc).await?;
         if *pos < args.len() && args[*pos] == ")" {
             *pos += 1;
         }

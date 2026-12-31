@@ -17912,6 +17912,580 @@ shell_test!(
     }
 );
 
+// ── expression nesting ──────────────────────────────────────────────
+
+const ARITH_TOO_DEEP: &str = "strands-shell: arithmetic: nesting too deep\n";
+
+/// Each arithmetic form nested `levels` deep, with its value.
+fn nested_arithmetic(levels: usize) -> Vec<(String, &'static str)> {
+    let nest = |open: &str, inner: &str, close: &str| {
+        format!("{}{inner}{}", open.repeat(levels), close.repeat(levels))
+    };
+    let odd = !levels.is_multiple_of(2);
+    vec![
+        (nest("(", "7", ")"), "7"),
+        (nest("- ", "7", ""), if odd { "-7" } else { "7" }),
+        (nest("+ ", "7", ""), "7"),
+        (nest("! ", "7", ""), if odd { "0" } else { "1" }),
+        (nest("~", "7", ""), if odd { "-8" } else { "7" }),
+        (nest("1**", "7", ""), "1"),
+        (nest("a=", "7", ""), "7"),
+        (nest("1?", "7", ":0"), "7"),
+        (nest("0?0:", "7", ""), "7"),
+        (nest("$((", "7", "))"), "7"),
+    ]
+}
+
+#[test]
+fn expression_nesting_arithmetic_over_the_limit_is_an_error() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (expr, _) in nested_arithmetic(33) {
+            let mut shell = Shell::builder().build().unwrap();
+            let out = shell.run(&format!("echo $(({expr})); echo after")).await;
+            assert_eq!(out.stderr, ARITH_TOO_DEEP, "{expr}");
+            assert_eq!(out.stdout, "", "{expr}");
+            assert_eq!(out.status, 2, "{expr}");
+            let out = shell.run("echo \"next a=[$a]\"").await;
+            assert_eq!(
+                (out.stdout.as_str(), out.status),
+                ("next a=[]\n", 0),
+                "{expr}"
+            );
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_arithmetic_at_the_limit_evaluates() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for (expr, value) in nested_arithmetic(32) {
+            let mut shell = Shell::builder().build().unwrap();
+            let out = shell.run(&format!("echo $(({expr}))")).await;
+            assert_eq!(out.stderr, "", "{expr}");
+            assert_eq!(out.stdout, format!("{value}\n"), "{expr}");
+            assert_eq!(out.status, 0, "{expr}");
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_applies_to_arithmetic_outside_dollar_parens() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let one = |levels: usize| format!("{}1{}", "(".repeat(levels), ")".repeat(levels));
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run(&format!(
+                "v=abc; echo ${{v:{0}}}; [[ 1 -eq \"{0}\" ]]; echo rc=$?",
+                one(32)
+            ))
+            .await;
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            ("bc\nrc=0\n", "")
+        );
+        let deep = one(33);
+        for cmd in [
+            format!("v=abc; echo ${{v:{deep}}}; echo after"),
+            format!("[[ 1 -eq \"{deep}\" ]]; echo after"),
+            format!("[[ 0 -eq \"{deep}\" ]] && [[ a == a ]]"),
+            format!("[[ 0 -eq \"{deep}\" ]]"),
+        ] {
+            let out = shell.run(&cmd).await;
+            assert_eq!(out.stderr, ARITH_TOO_DEEP, "{cmd}");
+            assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{cmd}");
+            let out = shell.run("echo next").await;
+            assert_eq!((out.stdout.as_str(), out.status), ("next\n", 0), "{cmd}");
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_applies_to_a_here_document() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let body =
+            |levels: usize| format!("$(({}7{}))\nE\n", "(".repeat(levels), ")".repeat(levels));
+        let refused = format!("{ARITH_TOO_DEEP}strands-shell: here-document: expansion failed\n");
+        let mut shell = Shell::builder().build().unwrap();
+        // An external command, a pipeline, redirected stderr, a group and a builtin.
+        for (cmd, output, status) in [
+            ("cat <<E", "7\n", 1),
+            ("cat <<E | cat", "7\n", 1),
+            ("cat 2>/tmp/err <<E", "7\n", 1),
+            ("{ echo ran; cat; } <<E", "ran\n7\n", 2),
+            ("read x <<E && echo \"x=$x\"", "x=7\n", 1),
+        ] {
+            let out = shell.run(&format!("{cmd}\n{}", body(32))).await;
+            assert_eq!(
+                (out.stdout.as_str(), out.stderr.as_str()),
+                (output, ""),
+                "{cmd}"
+            );
+            let out = shell.run(&format!("{cmd}\n{}", body(33))).await;
+            assert_eq!(out.stderr, refused, "{cmd}");
+            assert_eq!((out.stdout.as_str(), out.status), ("", status), "{cmd}");
+            let out = shell.run("echo next").await;
+            assert_eq!((out.stdout.as_str(), out.status), ("next\n", 0), "{cmd}");
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_here_document_reports_a_parameter_error() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run("cat <<E\n${v:?msg}\nE\necho rc=$?").await;
+        assert_eq!(
+            out.stderr,
+            "strands-shell: msg\nstrands-shell: here-document: expansion failed\n"
+        );
+        assert_eq!(out.stdout, "rc=1\n");
+    }));
+}
+
+#[test]
+fn expression_nesting_over_the_limit_in_exit_or_return_is_a_failure() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let nested = format!("{}0{}", "(".repeat(33), ")".repeat(33));
+        let deep = format!("$(({nested}))");
+        let mut shell = Shell::builder().build().unwrap();
+        for (cmd, exits) in [
+            (format!("exit {deep}"), true),
+            (format!("v=0; exit ${{v:{nested}}}"), true),
+            (format!("f() {{ return {deep}; }}; f"), false),
+            (format!("v=0; f() {{ return ${{v:{nested}}}; }}; f"), false),
+        ] {
+            let out = shell.run(&cmd).await;
+            assert_eq!(out.stderr, ARITH_TOO_DEEP, "{cmd}");
+            assert_ne!(out.status, 0, "{cmd}");
+            assert!(!exits || out.status == 2, "{cmd}: {}", out.status);
+            let out = shell.run("echo next").await;
+            assert_eq!((out.stdout.as_str(), out.status), ("next\n", 0), "{cmd}");
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_over_the_limit_assigns_no_default() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let deep = format!("$(({}7{}))", "(".repeat(33), ")".repeat(33));
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell.run(&format!("echo ${{u:={deep}}}")).await;
+        assert_eq!((out.stdout.as_str(), out.status), ("", 2));
+        assert_eq!(shell.run("echo \"u=[$u]\"").await.stdout, "u=[]\n");
+    }));
+}
+
+#[test]
+fn expression_nesting_here_document_error_on_a_loop_stops_the_script() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("set -u; while read x; do echo ran; done <<E\n$missing\nE\necho after")
+            .await;
+        assert_eq!((out.stdout.as_str(), out.status), ("", 2));
+        assert_eq!(shell.run("echo next").await.stdout, "next\n");
+    }));
+}
+
+#[test]
+fn expression_nesting_here_document_error_on_a_group_stops_a_substitution() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let deep = format!("$(({}7{}))", "(".repeat(33), ")".repeat(33));
+        let mut shell = Shell::builder().build().unwrap();
+        let cmd = format!("x=$({{ cat; }} <<E\n{deep}\nE\necho more); echo \"rc=$? x=[$x]\"");
+        assert_eq!(shell.run(&cmd).await.stdout, "rc=2 x=[]\n");
+        assert_eq!(shell.run(&format!("exec <<E\n{deep}\nE")).await.status, 2);
+    }));
+}
+
+#[test]
+fn expression_nesting_double_bracket_stops_at_the_error() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let deep = format!("{}0{}", "(".repeat(33), ")".repeat(33));
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run(&format!(
+                "[[ 0 -eq \"{deep}\" && -n $(echo ran > /tmp/ran) ]]"
+            ))
+            .await;
+        assert_eq!((out.stderr.as_str(), out.status), (ARITH_TOO_DEEP, 2));
+        assert_eq!(
+            shell.run("[ -e /tmp/ran ] || echo absent").await.stdout,
+            "absent\n"
+        );
+    }));
+}
+
+/// Each command, as the last one, gives status 2, and the shell takes the next command.
+fn assert_last_command_fails(commands: &[String], message: &str) {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for cmd in commands {
+            let out = shell.run(cmd).await;
+            assert_eq!(out.stderr, message, "{cmd}");
+            assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{cmd}");
+            let out = shell.run("echo next").await;
+            assert_eq!((out.stdout.as_str(), out.status), ("next\n", 0), "{cmd}");
+        }
+    }));
+}
+
+/// A `case` with `word` as its subject, then as a pattern.
+fn case_commands(word: &str) -> [String; 2] {
+    [
+        format!("case {word} in 6) echo ran ;; esac"),
+        format!("case 5 in {word}) echo ran ;; esac"),
+    ]
+}
+
+#[test]
+fn expression_nesting_over_the_limit_in_a_last_for_fails_the_run() {
+    let deep = format!("$(({}7{}))", "(".repeat(33), ")".repeat(33));
+    let cmd = format!("for i in {deep}; do echo ran; done");
+    assert_last_command_fails(&[cmd], ARITH_TOO_DEEP);
+}
+
+#[test]
+fn expression_nesting_over_the_limit_in_a_last_case_fails_the_run() {
+    let deep = format!("$(({}7{}))", "(".repeat(33), ")".repeat(33));
+    assert_last_command_fails(&case_commands(&deep), ARITH_TOO_DEEP);
+}
+
+#[test]
+fn parameter_error_in_a_last_for_fails_the_run() {
+    let cmd = "for i in ${v:?msg}; do echo ran; done".to_string();
+    assert_last_command_fails(&[cmd], "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_a_last_for_of_a_function_fails_the_run() {
+    let cmd = "f() { for i in ${v:?msg}; do :; done; }; f; echo after".to_string();
+    assert_last_command_fails(&[cmd], "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_a_last_case_fails_the_run() {
+    assert_last_command_fails(&case_commands("${v:?msg}"), "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_a_last_redirected_double_bracket_fails_the_run() {
+    let cmd = "[[ \"${v:?msg}\" ]] > /tmp/out".to_string();
+    assert_last_command_fails(&[cmd], "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_the_redirect_of_a_last_subshell_fails_the_run() {
+    let cmd = "(true) > \"/tmp/o${v:?msg}\"".to_string();
+    assert_last_command_fails(&[cmd], "strands-shell: msg\n");
+}
+
+#[test]
+fn parameter_error_in_an_exit_trap_does_not_reach_the_next_run() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("trap 'for i in ${v:?msg}; do :; done' EXIT")
+            .await;
+        assert_eq!(
+            (out.stderr.as_str(), out.status),
+            ("strands-shell: msg\n", 0)
+        );
+        let out = shell.run("echo next").await;
+        assert_eq!((out.stdout.as_str(), out.status), ("next\n", 0));
+    }));
+}
+
+#[test]
+fn parameter_error_in_a_last_for_sets_the_status_for_the_exit_trap() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("trap 'echo $?' EXIT; for i in ${v:?msg}; do :; done")
+            .await;
+        assert_eq!((out.stdout.as_str(), out.status), ("2\n", 2));
+    }));
+}
+
+#[test]
+fn parameter_error_in_an_if_condition_keeps_errexit() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run("set -e; if [[ \"${v:?msg}\" ]]; then :; fi")
+            .await;
+        assert_eq!(
+            (out.stderr.as_str(), out.status),
+            ("strands-shell: msg\n", 2)
+        );
+        let out = shell.run("false; echo after").await;
+        assert_eq!((out.stdout.as_str(), out.status), ("", 1));
+    }));
+}
+
+#[test]
+fn expression_nesting_here_document_on_a_function_shows_the_reason() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let deep = format!("$(({}7{}))", "(".repeat(33), ")".repeat(33));
+        let mut shell = Shell::builder().build().unwrap();
+        let out = shell
+            .run(&format!("f() {{ cat; }}; f <<E\n{deep}\nE"))
+            .await;
+        assert_eq!(
+            out.stderr,
+            format!("{ARITH_TOO_DEEP}strands-shell: here-document: expansion failed\n")
+        );
+        assert_eq!((out.stdout.as_str(), out.status), ("", 1));
+    }));
+}
+
+#[test]
+fn expression_nesting_double_bracket_parentheses() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        // The `)` after `!=` is an operand, so it closes nothing.
+        for open in ["( ", "( a != ) && "] {
+            let group =
+                |levels: usize| format!("{}a == a {}", open.repeat(levels), ") ".repeat(levels));
+            for (prefix, status) in [
+                ("", 0),
+                ("a == a || ", 0),
+                ("a == b && ", 1),
+                ("a == a || a == b && ", 0),
+                ("a == b && a == b || ", 0),
+            ] {
+                let cmd = format!("[[ {prefix}{}]]", group(32));
+                let out = shell.run(&cmd).await;
+                assert_eq!((out.stderr.as_str(), out.status), ("", status), "{cmd}");
+                let cmd = format!("[[ {prefix}{}]] && echo ran", group(33));
+                let out = shell.run(&cmd).await;
+                assert_eq!(
+                    out.stderr, "strands-shell: [[: too many parentheses\n",
+                    "{cmd}"
+                );
+                assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{cmd}");
+                assert_eq!(shell.run("echo next").await.stdout, "next\n", "{cmd}");
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_double_bracket_flat_groups_are_not_limited() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for count in [33, 1000] {
+            // Each item is evaluated, then each is skipped.
+            for (first, item, status) in [
+                ("a == b", " || ( a = b )", 1),
+                ("a == a", " && ( a = a )", 0),
+                ("a == a", " || ( a = b )", 0),
+                ("a == b", " && ( a = a )", 1),
+            ] {
+                let cmd = format!("[[ {first}{} ]]", item.repeat(count));
+                let out = shell.run(&cmd).await;
+                assert_eq!(
+                    (out.stderr.as_str(), out.status),
+                    ("", status),
+                    "{count} of {item}"
+                );
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_double_bracket_negations_are_not_limited() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for (count, status) in [(32, 0), (33, 1)] {
+            let out = shell
+                .run(&format!("[[ {}a == a ]]", "! ".repeat(count)))
+                .await;
+            assert_eq!((out.stderr.as_str(), out.status), ("", status), "{count}");
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_test_parentheses() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for (name, close) in [("test", ""), ("[", "]")] {
+            // The `)` after `!=` is an operand, so it closes nothing.
+            for open in ["\\( ", "\\( a != \\) -a "] {
+                let cmd = |levels: usize| {
+                    format!(
+                        "{name} {}a = a {}{close}",
+                        open.repeat(levels),
+                        "\\) ".repeat(levels)
+                    )
+                };
+                let out = shell.run(&cmd(32)).await;
+                assert_eq!((out.stderr.as_str(), out.status), ("", 0), "{name} {open}");
+                let out = shell.run(&format!("{} && echo ran", cmd(33))).await;
+                assert_eq!(
+                    out.stderr,
+                    format!("strands-shell: {name}: too many parentheses\n")
+                );
+                assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{name} {open}");
+                assert_eq!(shell.run("echo next").await.stdout, "next\n");
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_test_flat_groups_are_not_limited() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for (name, close) in [("test", ""), ("[", " ]")] {
+            for count in [33, 1000] {
+                for (first, item, status) in [
+                    ("a = b", " -o \\( a = b \\)", 1),
+                    ("a = a", " -a \\( a = a \\)", 0),
+                ] {
+                    let cmd = format!("{name} {first}{}{close}", item.repeat(count));
+                    let out = shell.run(&cmd).await;
+                    assert_eq!(
+                        (out.stderr.as_str(), out.status),
+                        ("", status),
+                        "{name}: {count} of {item}"
+                    );
+                }
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_find_levels() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("mkdir /tmp/fl; touch /tmp/fl/hit").await;
+        for (open, close) in [
+            ("\\( ", " \\)"),
+            ("! ", ""),
+            ("-not ", ""),
+            // Lists of both kinds on each level.
+            ("-name x -o -type f \\( ", " \\)"),
+        ] {
+            let cmd = |levels: usize| {
+                format!(
+                    "find /tmp/fl {}-name hit{}",
+                    open.repeat(levels),
+                    close.repeat(levels)
+                )
+            };
+            let out = shell.run(&cmd(32)).await;
+            assert_eq!(
+                (out.stdout.as_str(), out.stderr.as_str(), out.status),
+                ("/tmp/fl/hit\n", "", 0),
+                "{open}"
+            );
+            let out = shell.run(&cmd(33)).await;
+            assert_eq!(
+                (out.stdout.as_str(), out.stderr.as_str(), out.status),
+                ("", "find: expression nested too deeply\n", 1),
+                "{open}"
+            );
+            assert_eq!(shell.run("echo next").await.stdout, "next\n", "{open}");
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_find_flat_lists_are_not_limited() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("mkdir /tmp/ff; touch /tmp/ff/hit").await;
+        for (count, action) in [(86, ""), (2000, ""), (2000, " -print")] {
+            for item in ["-name x -o ", "-type f -a ", "-type f "] {
+                let list = item.repeat(count - 1);
+                let out = shell
+                    .run(&format!("find /tmp/ff {list}-name hit{action}"))
+                    .await;
+                assert_eq!(
+                    (out.stdout.as_str(), out.stderr.as_str(), out.status),
+                    ("/tmp/ff/hit\n", "", 0),
+                    "{count} of {item}{action}"
+                );
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_find_flat_list_runs_an_action_only_in_its_branch() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell
+            .run("mkdir /tmp/fb; touch /tmp/fb/hit /tmp/fb/other")
+            .await;
+        for at in [0, 1000, 1999] {
+            for end in ["\\;", "+"] {
+                let branch = format!("-name hit -exec echo ran {{}} {end}");
+                // The other branches match the other file, and the first of them prints it.
+                let mut list = vec!["-name other"; 2000];
+                list[usize::from(at == 0)] = "-name other -print";
+                list[at] = &branch;
+                let out = shell
+                    .run(&format!("find /tmp/fb {}", list.join(" -o ")))
+                    .await;
+                let mut lines: Vec<&str> = out.stdout.lines().collect();
+                lines.sort();
+                assert_eq!(
+                    (lines, out.stderr.as_str(), out.status),
+                    (vec!["/tmp/fb/other", "ran /tmp/fb/hit"], "", 0),
+                    "branch {at} {end}"
+                );
+            }
+        }
+    }));
+}
+
+#[test]
+fn expression_nesting_find_exec_words_are_not_limited() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        shell.run("touch /tmp/fe").await;
+        for count in [250, 1000] {
+            let words = " w".repeat(count);
+            for end in ["\\;", "+"] {
+                let out = shell
+                    .run(&format!("find /tmp/fe -exec echo{words} {{}} {end}"))
+                    .await;
+                assert_eq!((out.stderr.as_str(), out.status), ("", 0), "{count} {end}");
+                assert_eq!(out.stdout, format!("{} /tmp/fe\n", words.trim_start()));
+            }
+        }
+    }));
+}
+
 // ── comm ────────────────────────────────────────────────────────────
 
 const COMM_FILES: &str = "printf 'a\\nb\\nd\\n' > /tmp/c1; printf 'b\\nc\\nd\\ne\\n' > /tmp/c2; ";

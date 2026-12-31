@@ -1,6 +1,7 @@
 use std::pin::Pin;
 
 use crate::commands::CommandResult;
+use crate::exec::MAX_EXPRESSION_NESTING;
 use crate::os::{Kernel, Process};
 use crate::prelude::*;
 
@@ -79,8 +80,8 @@ enum Expr {
     Type(char),
     Empty,
     Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
     Print,
     Print0,
     Exec(Vec<String>, bool), // (cmd_template, plus_mode)
@@ -173,9 +174,10 @@ fn resolve_times<'a>(
                 *reference = Some(st.modified.unwrap_or(std::time::UNIX_EPOCH));
             }
             Expr::Not(e) => resolve_times(os, e, now).await?,
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                resolve_times(os, a, now).await?;
-                resolve_times(os, b, now).await?;
+            Expr::And(list) | Expr::Or(list) => {
+                for e in list {
+                    resolve_times(os, e, now).await?;
+                }
             }
             _ => {}
         }
@@ -184,21 +186,30 @@ fn resolve_times<'a>(
 }
 
 fn parse_expr(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    parse_or(args, pos)
+    parse_or(args, pos, 0)
 }
 
-fn parse_or(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    let mut left = parse_and(args, pos)?;
+/// `list` joined by `join`, or its only item.
+fn join_list(mut list: Vec<Expr>, join: fn(Vec<Expr>) -> Expr) -> Expr {
+    if list.len() == 1 {
+        list.remove(0)
+    } else {
+        join(list)
+    }
+}
+
+/// `depth` is how many `(` and `!` this part of the expression is inside.
+fn parse_or(args: &[String], pos: &mut usize, depth: usize) -> Result<Expr, String> {
+    let mut list = vec![parse_and(args, pos, depth)?];
     while *pos < args.len() && args[*pos] == "-o" {
         *pos += 1;
-        let right = parse_and(args, pos)?;
-        left = Expr::Or(Box::new(left), Box::new(right));
+        list.push(parse_and(args, pos, depth)?);
     }
-    Ok(left)
+    Ok(join_list(list, Expr::Or))
 }
 
-fn parse_and(args: &[String], pos: &mut usize) -> Result<Expr, String> {
-    let mut left = parse_unary(args, pos)?;
+fn parse_and(args: &[String], pos: &mut usize, depth: usize) -> Result<Expr, String> {
+    let mut list = vec![parse_unary(args, pos, depth)?];
     loop {
         if *pos < args.len() && args[*pos] == "-a" {
             *pos += 1;
@@ -210,24 +221,26 @@ fn parse_and(args: &[String], pos: &mut usize) -> Result<Expr, String> {
         if next == "-o" || next == ")" {
             break;
         }
-        let right = parse_unary(args, pos)?;
-        left = Expr::And(Box::new(left), Box::new(right));
+        list.push(parse_unary(args, pos, depth)?);
     }
-    Ok(left)
+    Ok(join_list(list, Expr::And))
 }
 
-fn parse_unary(args: &[String], pos: &mut usize) -> Result<Expr, String> {
+fn parse_unary(args: &[String], pos: &mut usize, depth: usize) -> Result<Expr, String> {
     if *pos >= args.len() {
         return Ok(Expr::True);
     }
+    if depth == MAX_EXPRESSION_NESTING && matches!(args[*pos].as_str(), "!" | "-not" | "(") {
+        return Err("find: expression nested too deeply".into());
+    }
     if args[*pos] == "!" || args[*pos] == "-not" {
         *pos += 1;
-        let inner = parse_unary(args, pos)?;
+        let inner = parse_unary(args, pos, depth + 1)?;
         return Ok(Expr::Not(Box::new(inner)));
     }
     if args[*pos] == "(" {
         *pos += 1;
-        let inner = parse_or(args, pos)?;
+        let inner = parse_or(args, pos, depth + 1)?;
         if *pos < args.len() && args[*pos] == ")" {
             *pos += 1;
         }
@@ -353,14 +366,13 @@ fn eval_expr<'a>(
             }
         }
         Expr::Not(inner) => !eval_expr(inner, path, name, st, is_empty_dir, reached),
-        Expr::And(a, b) => {
-            eval_expr(a, path, name, st, is_empty_dir, reached)
-                && eval_expr(b, path, name, st, is_empty_dir, reached)
-        }
-        Expr::Or(a, b) => {
-            eval_expr(a, path, name, st, is_empty_dir, reached)
-                || eval_expr(b, path, name, st, is_empty_dir, reached)
-        }
+        // `-a` stops at the first false item, `-o` at the first true one.
+        Expr::And(list) => list
+            .iter()
+            .all(|e| eval_expr(e, path, name, st, is_empty_dir, reached)),
+        Expr::Or(list) => list
+            .iter()
+            .any(|e| eval_expr(e, path, name, st, is_empty_dir, reached)),
         Expr::Size(cmp, n, unit) => {
             let units = st.len.div_ceil(*unit);
             match cmp {
@@ -400,7 +412,7 @@ fn contains(expr: &Expr, want: fn(&Expr) -> bool) -> bool {
     want(expr)
         || match expr {
             Expr::Not(e) => contains(e, want),
-            Expr::And(a, b) | Expr::Or(a, b) => contains(a, want) || contains(b, want),
+            Expr::And(list) | Expr::Or(list) => list.iter().any(|e| contains(e, want)),
             _ => false,
         }
 }
@@ -409,7 +421,7 @@ fn has_action(expr: &Expr) -> bool {
     match expr {
         Expr::Print | Expr::Print0 | Expr::Exec(..) | Expr::Delete => true,
         Expr::Not(e) => has_action(e),
-        Expr::And(a, b) | Expr::Or(a, b) => has_action(a) || has_action(b),
+        Expr::And(list) | Expr::Or(list) => list.iter().any(has_action),
         _ => false,
     }
 }
@@ -422,9 +434,10 @@ fn collect_exec_plus<'a>(expr: &'a Expr, out: &mut ExecPlus<'a>) {
     match expr {
         Expr::Exec(cmd, true) => out.push((cmd, Vec::new())),
         Expr::Not(e) => collect_exec_plus(e, out),
-        Expr::And(a, b) | Expr::Or(a, b) => {
-            collect_exec_plus(a, out);
-            collect_exec_plus(b, out);
+        Expr::And(list) | Expr::Or(list) => {
+            for e in list {
+                collect_exec_plus(e, out);
+            }
         }
         _ => {}
     }
