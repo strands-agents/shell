@@ -349,6 +349,7 @@ impl VfsKernel {
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
                 buf: bytes::Bytes::new(),
+                end: None,
             })
         } else if flags.write {
             let append = flags.append;
@@ -438,6 +439,7 @@ impl VfsKernel {
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
                 buf: bytes::Bytes::new(),
+                end: None,
             })
         } else if flags.write {
             let (tx, rx) = crate::os::pipe(8192);
@@ -496,6 +498,7 @@ impl VfsKernel {
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
                 buf: bytes::Bytes::new(),
+                end: None,
             })
         } else if flags.write {
             let (tx, rx) = crate::os::pipe(8192);
@@ -659,6 +662,7 @@ impl Kernel for VfsKernel {
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
                 buf: bytes::Bytes::new(),
+                end: None,
             })
         } else if flags.read && flags.write {
             // Read-write (<>): provide existing data as a reader.
@@ -670,6 +674,7 @@ impl Kernel for VfsKernel {
             proc.alloc_fd(FdKind::ChannelReader {
                 rx,
                 buf: bytes::Bytes::new(),
+                end: None,
             })
         } else if flags.write {
             // For writes, we use a channel that collects data and flushes to VFS
@@ -1717,6 +1722,7 @@ fn make_dev_null_fd(proc: &mut Process, flags: &OpenFlags) -> io::Result<Fd> {
         proc.alloc_fd(FdKind::ChannelReader {
             rx,
             buf: bytes::Bytes::new(),
+            end: None,
         })
     } else {
         let (tx, _rx) = crate::os::pipe(8192);
@@ -1745,6 +1751,7 @@ fn make_dev_zero_fd(proc: &mut Process, flags: &OpenFlags) -> io::Result<Fd> {
     proc.alloc_fd(FdKind::ChannelReader {
         rx,
         buf: bytes::Bytes::new(),
+        end: None,
     })
 }
 
@@ -1798,6 +1805,7 @@ fn make_dev_urandom_fd(proc: &mut Process, flags: &OpenFlags) -> io::Result<Fd> 
     proc.alloc_fd(FdKind::ChannelReader {
         rx,
         buf: bytes::Bytes::new(),
+        end: None,
     })
 }
 

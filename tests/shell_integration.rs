@@ -12295,6 +12295,63 @@ fn the_shells_own_stdin_reaches_a_substitution() {
     }));
 }
 
+/// A channel's sender that fails partway ends the input with its error, so the command reading it
+/// fails as it would on a real file, instead of taking the prefix it got for the whole input.
+#[test]
+fn a_channel_ended_with_a_read_error_fails_the_command_that_reads_it() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        for outside in [false, true] {
+            let mut shell = Shell::builder().build().unwrap();
+            let (tx, rx, end) = strands_shell::os::pipe_with_end(4);
+            if outside {
+                shell.proc.set_outside_reader_with_end(0, rx, end.clone());
+            } else {
+                shell.proc.set_channel_reader_with_end(0, rx, end.clone());
+            }
+            tx.send(bytes::Bytes::from_static(b"first part"))
+                .await
+                .unwrap();
+            end.fail(std::io::Error::other("host read failed"));
+            drop(tx);
+            let out = shell.run("cat > /tmp/copied; echo status=$?").await;
+            assert_eq!(out.stdout, "status=1\n", "outside={outside}");
+            assert!(
+                out.stderr.contains("host read failed"),
+                "outside={outside}: stderr {:?}",
+                out.stderr
+            );
+            // What the command read before the error still reaches its output.
+            let out = shell.run("cat /tmp/copied").await;
+            assert_eq!(out.stdout, "first part", "outside={outside}");
+        }
+    }));
+}
+
+#[test]
+fn a_channel_read_error_ends_read_with_a_nonzero_status() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        let (tx, rx, end) = strands_shell::os::pipe_with_end(4);
+        shell.proc.set_channel_reader_with_end(0, rx, end.clone());
+        tx.send(bytes::Bytes::from_static(b"a line\nrest"))
+            .await
+            .unwrap();
+        // The first line arrives before the error, so this read succeeds.
+        assert_eq!(
+            shell.run("read line; echo \"[$line] $?\"").await.stdout,
+            "[a line] 0\n"
+        );
+        end.fail(std::io::Error::other("host read failed"));
+        drop(tx);
+        assert_eq!(
+            shell.run("read line; echo \"[$line] $?\"").await.stdout,
+            "[rest] 1\n"
+        );
+    }));
+}
+
 /// The ways to give the shell a stdin that stays open.
 #[derive(Clone, Copy, Debug)]
 enum OpenStdin {

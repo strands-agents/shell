@@ -180,12 +180,39 @@ impl OpenFlags {
     }
 }
 
+/// The error a channel's sending side ends its input with, shared with the reader.
+///
+/// The writer side of a channel has `error_flag`; this is the reader's counterpart. Without it a
+/// sender whose read fails partway can only close the channel, which the command reads as the end
+/// of its input and may treat as success.
+#[derive(Clone, Default)]
+pub struct ChannelEnd(Arc<std::sync::Mutex<Option<io::Error>>>);
+
+impl ChannelEnd {
+    /// End the input with `error`: a read that would otherwise reach end of file fails with it, as
+    /// a failed read of a real file does. Drop the channel's sender afterwards.
+    pub fn fail(&self, error: io::Error) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+    }
+
+    /// The error the input ended with, if it ended with one.
+    fn error(&self) -> Option<io::Error> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|e| io::Error::new(e.kind(), e.to_string()))
+    }
+}
+
 /// The backing storage for a file descriptor.
 pub enum FdKind {
     ChannelReader {
         rx: mpsc::Receiver<Bytes>,
         /// Bytes received but not read yet. A `Bytes`, so taking from the front is cheap.
         buf: Bytes,
+        /// Set by the sending side to end the input with a read error rather than end of file.
+        end: Option<ChannelEnd>,
     },
     ChannelWriter {
         tx: mpsc::Sender<Bytes>,
@@ -723,12 +750,33 @@ impl Process {
     /// Install a pipe: writer on `self[writer_fd]`, reader on returned Process-less FdReader.
     /// Use `set_channel_writer` / `set_channel_reader` for cross-process pipes.
     pub fn set_channel_reader(&mut self, fd: Fd, rx: mpsc::Receiver<Bytes>) {
+        self.set_channel_reader_end(fd, rx, None);
+    }
+
+    /// Like [`Self::set_channel_reader`], for a channel whose sender can end the input with a read
+    /// error instead of end of file.
+    pub fn set_channel_reader_with_end(
+        &mut self,
+        fd: Fd,
+        rx: mpsc::Receiver<Bytes>,
+        end: ChannelEnd,
+    ) {
+        self.set_channel_reader_end(fd, rx, Some(end));
+    }
+
+    fn set_channel_reader_end(
+        &mut self,
+        fd: Fd,
+        rx: mpsc::Receiver<Bytes>,
+        end: Option<ChannelEnd>,
+    ) {
         self.outside_fds.remove(&fd);
         self.fds.insert(
             fd,
             FdKind::ChannelReader {
                 rx,
                 buf: Bytes::new(),
+                end,
             },
         );
     }
@@ -736,7 +784,27 @@ impl Process {
     /// Like [`Self::set_channel_reader`], for input fed from outside the shell that can stay open.
     /// A command that reads its whole input before it runs, such as `lua -e`, reads it as empty.
     pub fn set_outside_reader(&mut self, fd: Fd, rx: mpsc::Receiver<Bytes>) {
-        self.set_channel_reader(fd, rx);
+        self.set_outside_reader_end(fd, rx, None);
+    }
+
+    /// Like [`Self::set_outside_reader`], for a channel whose sender can end the input with a read
+    /// error instead of end of file.
+    pub fn set_outside_reader_with_end(
+        &mut self,
+        fd: Fd,
+        rx: mpsc::Receiver<Bytes>,
+        end: ChannelEnd,
+    ) {
+        self.set_outside_reader_end(fd, rx, Some(end));
+    }
+
+    fn set_outside_reader_end(
+        &mut self,
+        fd: Fd,
+        rx: mpsc::Receiver<Bytes>,
+        end: Option<ChannelEnd>,
+    ) {
+        self.set_channel_reader_end(fd, rx, end);
         self.outside_fds.insert(fd);
     }
 
@@ -1310,6 +1378,14 @@ pub fn pipe(buffer: usize) -> (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>) {
     mpsc::channel(buffer)
 }
 
+/// [`pipe`], with the handle that lets the sending side end the input with a read error rather
+/// than end of file. Give the receiver to [`Process::set_channel_reader_with_end`] or
+/// [`Process::set_outside_reader_with_end`].
+pub fn pipe_with_end(buffer: usize) -> (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>, ChannelEnd) {
+    let (tx, rx) = pipe(buffer);
+    (tx, rx, ChannelEnd::default())
+}
+
 /// An fd taken out of a process with [`Process::take_fd`].
 pub(crate) struct TakenFd {
     kind: FdKind,
@@ -1332,6 +1408,7 @@ impl FdReader {
             kind: FdKind::ChannelReader {
                 rx,
                 buf: Bytes::new(),
+                end: None,
             },
             done: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1364,7 +1441,11 @@ impl AsyncRead for FdReader {
             return Poll::Ready(Ok(()));
         }
         match &mut this.kind {
-            FdKind::ChannelReader { rx, buf: remainder } => {
+            FdKind::ChannelReader {
+                rx,
+                buf: remainder,
+                end,
+            } => {
                 // A source that has sent everything it will, such as an opened file, reads to its
                 // end; the deadline stops only one that may send more, such as a pipe or
                 // `/dev/zero`.
@@ -1392,10 +1473,16 @@ impl AsyncRead for FdReader {
                         }
                         Poll::Ready(Ok(()))
                     }
-                    Poll::Ready(None) => {
-                        this.done = true;
-                        Poll::Ready(Ok(()))
-                    }
+                    // A sender that failed to read ends the input with its error, which fails
+                    // every read that would reach end of file, as a failed read of a real file
+                    // does, so the command cannot take a shorter input for the whole.
+                    Poll::Ready(None) => match end.as_ref().and_then(ChannelEnd::error) {
+                        Some(error) => Poll::Ready(Err(error)),
+                        None => {
+                            this.done = true;
+                            Poll::Ready(Ok(()))
+                        }
+                    },
                     Poll::Pending => Poll::Pending,
                 }
             }
