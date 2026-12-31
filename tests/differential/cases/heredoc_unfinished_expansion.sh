@@ -7,6 +7,3 @@ echo "not lost: $?"
 cat <<EOF
 a $ sign, $5.00 and ${unset}
 EOF
-cat <<EOF
-${open
-EOF

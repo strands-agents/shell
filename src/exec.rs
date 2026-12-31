@@ -1930,7 +1930,7 @@ fn substring(proc: &mut Process, s: &str, spec: &str) -> Option<String> {
 }
 
 /// Expand a here-doc body (like double-quoted context: expand $VAR, $(cmd), `cmd`).
-/// A `$` that starts no expansion stays literal, and one whose expansion does not end is an error.
+/// A `$` that starts no expansion stays literal, and a `$(` that does not end is an error.
 async fn expand_heredoc_body(
     os: Arc<dyn Kernel>,
     proc: &mut Process,

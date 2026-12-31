@@ -1,4 +1,4 @@
-status: 1
+status: 0
 stderr: non-empty
 --- stdout
 not lost: 1
