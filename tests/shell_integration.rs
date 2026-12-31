@@ -838,6 +838,43 @@ fn random_in_subshell_differs_from_parent() {
 }
 
 #[test]
+fn expansion_error_in_builtin_args_does_not_skip_next_run() {
+    let (rt, local) = rt();
+    rt.block_on(local.run_until(async {
+        let mut shell = Shell::builder().build().unwrap();
+        for cmd in [
+            "exec echo \"${PORT:?PORT is required}\"",
+            "set -u; exec echo $PORT",
+            "set +u; eval \"${PORT:?}\"",
+            ". \"${PORT:?}\"",
+            "command echo \"${PORT:?}\"",
+            "exit \"${PORT:?}\"",
+            "for i in 1; do break \"${PORT:?}\"; done",
+            "for i in 1; do continue \"${PORT:?}\"; done",
+            "f() { return \"${PORT:?}\"; }; f",
+            "for i in ${PORT:?}; do :; done",
+            "case ${PORT:?} in *) ;; esac",
+            "case a in ${PORT:?}) ;; esac",
+            "set -u; for i in $PORT; do :; done",
+            "eval 'g() { :; }' \"${PORT:?}\"",
+        ] {
+            assert_eq!(shell.run(cmd).await.status, 2, "{cmd} should fail");
+            let out = shell.run("echo ok > /tmp/f; cat /tmp/f").await;
+            assert_eq!(
+                (out.stdout.as_str(), out.status),
+                ("ok\n", 0),
+                "after {cmd}"
+            );
+        }
+        assert_ne!(
+            shell.run("type g").await.status,
+            0,
+            "eval ran after the error"
+        );
+    }));
+}
+
+#[test]
 fn cd_persists_across_runs() {
     let (rt, local) = rt();
     rt.block_on(local.run_until(async {
